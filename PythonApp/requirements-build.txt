@@ -1,0 +1,5 @@
+PyInstaller==6.22.2
+MetaTrader5==5.0.6180
+numpy==2.4.6
+pandas==3.0.5
+nltk==3.10.4

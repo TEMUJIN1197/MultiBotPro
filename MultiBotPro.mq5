@@ -1,4 +1,4 @@
-//+------------------------------------------------------------------+
+﻿//+------------------------------------------------------------------+
 //|                                                  MultiBotPro.mq5 |
 //|                               Copyright 2023, Expert Advisor Pro |
 //|                                             https://www.mql5.com |
@@ -80,6 +80,71 @@ bool   G_InitInProgress = false;
 #include <Trade\HistoryOrderInfo.mqh>
 #include <Arrays\ArrayObj.mqh>
 bool MBP_ShouldAllowBlockingTradeWait(const string reason = "");
+double MBP_NormalizeBankAmount(const double amount);
+
+// FILE_COMMON is shared by every MT5 terminal installation on this machine.
+// Use the terminal data directory as an instance identity for bot-owned IPC.
+string MBP_TerminalInstanceToken()
+{
+   string dataPath = TerminalInfoString(TERMINAL_DATA_PATH);
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(dataPath); i++)
+      hash = (hash ^ (uint)StringGetCharacter(dataPath, i)) * 16777619;
+   return StringFormat("%08X", hash);
+}
+
+string MBP_TerminalCustomSymbolToken()
+{
+   string identity = TerminalInfoString(TERMINAL_PATH) + "|" +
+                     TerminalInfoString(TERMINAL_DATA_PATH);
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(identity); i++)
+      hash = (hash ^ (uint)StringGetCharacter(identity, i)) * 16777619;
+   return StringFormat("%08X", hash);
+}
+
+string MBP_TerminalSymbolAlphaToken()
+{
+   string identity = TerminalInfoString(TERMINAL_PATH) + "|" +
+                     TerminalInfoString(TERMINAL_DATA_PATH);
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(identity); i++)
+      hash = (hash ^ (uint)StringGetCharacter(identity, i)) * 16777619;
+   string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+   string token = "";
+   // Seven letters encode the full 32-bit fingerprint without visible digits.
+   for(int i = 0; i < 7; i++)
+   {
+      int letter = (int)(hash % 26);
+      token += StringSubstr(alphabet, letter, 1);
+      hash /= 26;
+   }
+   return token;
+}
+
+string MBP_TerminalCustomSymbolGroup()
+{
+   return "SynaptixPrime\\Terminal_" + MBP_TerminalSymbolAlphaToken();
+}
+
+string MBP_TerminalScopedCustomSymbolName(const string baseSymbol, string suffix)
+{
+   if(suffix == "")
+      suffix = "_Custom";
+   else if(StringSubstr(suffix, 0, 1) != "_" && StringSubstr(suffix, 0, 1) != ".")
+      suffix = "_" + suffix;
+
+   // Keep the terminal fingerprint in the group, never in the display name.
+   return baseSymbol + suffix;
+}
+
+bool MBP_OwnsCustomSymbol(const string name)
+{
+   if(!SymbolInfoInteger(name, SYMBOL_CUSTOM)) return false;
+   const string path = "\\" + SymbolInfoString(name, SYMBOL_PATH) + "\\";
+   return StringFind(path, "\\" + MBP_TerminalCustomSymbolGroup() + "\\") >= 0;
+}
+
 #include "hedgeBridge.mqh" // Ensure Bridge definitions exist
 // --- BRIDGE DECOUPLING QUEUE ---
 HedgeSignal G_SignalQueue[];
@@ -190,6 +255,7 @@ bool MBP_DetectServerGMTOffset(int &outOffsetHours, string &outReason)
 
 // 1. INCLUDE DEFINITIONS (Enums & Structs)
 #include "MultiBotPro_Defines.mqh"
+#include "MultiBotPro_RenkoV3Sizing.mqh"
 #include "MultiBotPro_SlaveRuntime.mqh" // RESTORED
 
 // Global trade object shared by Master and embedded Slave runtimes.
@@ -230,6 +296,8 @@ bool  G_InTimerCycle = false;
 string G_WorkerHeartbeatStateOverride = "";
 string G_LastWorkerTemplateSignature = "";
 string G_RuntimeCoordinatorKey = "";
+int G_RuntimeCoordinatorLeaseHandle = INVALID_HANDLE;
+bool G_WorkerCoordinatorDegraded = false;
 string G_RuntimeAssignedWorkerSymbol = "";
 string G_RuntimeAssignedChartSymbol = "";
 string G_RuntimeAssignedSymbolsCsv = "";
@@ -255,9 +323,12 @@ struct SMbpWorkerSlot
    int    assignedCount;
    long   chartId;
    ulong  lastLaunchAttemptMs;
+   ulong  lastNoHeartbeatWarningMs;
    datetime lastHeartbeat;
    long   lastLoggedChartId;
    string lastLoggedHeartbeatState;
+   bool   adoptedExternalChart;
+   string restoreTemplate;
 };
 
 SMbpWorkerSlot G_WorkerSlots[];
@@ -312,10 +383,10 @@ void ResetSystemSnapshot();
 void RefreshSystemSnapshot(bool blocked, bool tradeTime, bool newsTime, bool hardBlock, string reason);
 void TouchMasterAnalysisEngineOnTimer();
 void RefreshIndicatorOverlay(bool force);
+bool G_GridGuideDirty=true;
 void RefreshCurrentChartBoxLines(bool force);
 bool InitializeMasterAnalysisEngine();
 bool MBP_IsSyntheticChartMode(ENUM_MBP_CHART_MODE mode);
-bool MBP_IsRenkoDataMode(ENUM_MBP_DATA_MODE mode);
 string ResolveSyntheticChartSymbolName(string baseSymbol, ENUM_MBP_DATA_MODE mode);
 bool PrepareSymbolStartupChart(int symbolIndex, ENUM_MBP_DATA_MODE requestedMode, string &analysisSymbol);
 bool EnsureAssociatedChartVisibleForSymbol(const int symbolIndex, const ENUM_MBP_DATA_MODE requestedMode, string &outChartSymbol);
@@ -332,7 +403,9 @@ void ResetDashboardHeartbeat();
 void UpdateDashboard(long chart_id);
 void CreateDashboard();
 void DestroyDashboard();
-void InitReferenceEquity();
+void InitReferenceEquity(const bool clearLossLocks = false);
+void ResetPerSymbolAccountLossBaselines(const bool clearLossLocks = false);
+void RecordPerSymbolAccountLossDeal(const string symbol, const double netProfit);
 void SaveBankState(int idx);
 void WipeBankState(int idx);
 string ShadowMaster_BuildRuntimeConfigJson();
@@ -357,12 +430,14 @@ void MBP_SetCoordinatorResetting(const string coordinatorKey, const bool resetti
 bool MBP_IsCoordinatorPaused(const string coordinatorKey);
 bool MBP_IsCoordinatorResetting(const string coordinatorKey);
 bool IsBotPaused();
+bool DashboardEnabledForThisChart();
 string RuntimeRoleToText(const ENUM_MBP_RUNTIME_ROLE role);
 bool ShadowMaster_ShouldOwnRuntime();
 void MasterEnsureRuntimeWorkers();
 void WipeAllTerminalGlobalVariables();
-void CloseAllGridPositions(int symbolIndex, string reason);
-void CloseAllGlobalPositions(string reason);
+bool CloseAllGridPositions(int symbolIndex, string reason);
+bool CloseAllGlobalPositions(string reason);
+bool CloseAllBotPositionsForSymbol(const string symbol, const string reason);
 void MarkIndicatorOverlayDirty();
 int  ResolveDashboardFocusSymbolIndex();
 bool MasterIsUiPriorityWindowActive();
@@ -373,8 +448,8 @@ void MasterConsumeUiCommands();
 void MasterPollDashboardButtons();
 void MasterProcessTradeControlLane();
 bool StartAsyncControlJob(const int jobType, const int symbolIndex = -1, const string reason = "");
+void MasterRefreshDashboardActionFeedback();
 ENUM_MBP_CHART_MODE MBP_DataModeToChartMode(ENUM_MBP_DATA_MODE mode);
-ENUM_MBP_RENKO_FAMILY MBP_DataModeToRenkoFamily(ENUM_MBP_DATA_MODE mode);
 bool MBP_IsSyntheticDataMode(ENUM_MBP_DATA_MODE mode);
 string MBP_DataModeToText(ENUM_MBP_DATA_MODE mode);
 string ResolveManagedAnalysisSymbol(const int symbolIndex);
@@ -392,557 +467,624 @@ void RestoreFastChartSwitchDashboardState();
 // InpEnableCoordinator controls internal coordinator/worker execution topology.
 // Internal worker charts ignore inputs and receive configuration from the coordinator chart.
 
-// === 00. Security & License ===
-input group "=== 00. Security & License ==="
+// === 01. License & Core Mode ===
+// ============================================================================
+input group "=== 01. License & Core Mode ==="
+
+sinput string DIV_LICENSE = "--- License ---";
 input string InpLicenseKey = "testkey1"; // License key
 
-// === 01. Symbols, Timeframes & Entries ===
-input group "=== 01. Symbols, Timeframes & Entries ==="
+sinput string DIV_CORE_MODES = "--- Operating Modes ---";
+input ENUM_BOT_MODE BotSystemMode = BOT_MODE_STANDALONE; // Bridge role: Standalone, Master, or Slave
+input ENUM_OP_MODE OperationMode = MODE_MIXED; // Trade control: Bot auto, Manual semi-auto, or Mixed
+input ENUM_RISK_MODE RiskMode = RISK_MODE_GRID; // Exit/recovery mode: Normal SL/TP, Grid, or Zone Recovery
+input bool ReverseStrategy = false; // Invert entry signals (Buy <-> Sell)
+
+sinput string DIV_TRADE_IDENTITY = "--- Trade Identity & Execution ---";
+input int    MagicNumber = 12345; // Base EA magic number (workers add offset)
+input string TradeComment = "MultiBotPro"; // Order comment prefix (used for basket/grid/stack tags)
+input int    Slippage = 3; // Max order slippage (points)
+
+
+// ============================================================================
+// === 02. Markets, Timeframes & Multi-Basket ===
+// ============================================================================
+input group "=== 02. Markets, Timeframes & Multi-Basket ==="
+
 sinput string DIV_SYMBOLS = "--- Traded Symbols ---";
-input string ManualSymbols = "AUDNZD,CHFJPY,EURGBP,USDCAD"; // Manual symbol list
-input bool TradeAllMarketWatch = false; // Use all Market Watch symbols
-input bool UseChartSymbol = true; // Include current chart symbol
-input string ExcludeSymbols = ""; // Symbols to exclude
+input string ManualSymbols = "AUDNZD,CHFJPY,EURGBP,USDCAD"; // Comma-separated symbols to trade
+input bool   TradeAllMarketWatch = false; // Trade all symbols in Market Watch
+input bool   UseChartSymbol = false; // Include the chart symbol where the EA is attached
+input string ExcludeSymbols = ""; // Comma-separated symbols to ignore
 
-sinput string DIV_TIMEFRAMES = "--- Active Timeframes ---";
-input bool UseM1  = true; // Enable M1
-input bool UseM3  = false; // Enable M3
-input bool UseM15 = false; // Enable M15
-input bool UseH1  = false; // Enable H1
-input bool UseH4  = false; // Enable H4
-input bool UseD1  = false; // Enable D1
-input bool UseW1  = false; // Enable W1
+sinput string DIV_TIMEFRAMES = "--- Signal Timeframes ---";
+input bool UseM1 = true; // Analyze M1 timeframe
+input bool UseM3 = false; // Analyze M3 timeframe
+input bool UseM15 = true; // Analyze M15 timeframe
+input bool UseH1 = false; // Analyze H1 timeframe
+input bool UseH4 = false; // Analyze H4 timeframe
+input bool UseD1 = false; // Analyze D1 timeframe
+input bool UseW1 = false; // Analyze W1 timeframe
 
-sinput string DIV_TRADE_OPS = "--- Trade Operations ---";
-input int    MagicNumber          = 12345; // Magic number
-input string TradeComment         = "MultiBotPro"; // Order comment
-input int    Slippage             = 3; // Max slippage (points)
-input bool   ReverseStrategy      = false; // Reverse buy and sell signals
+sinput string DIV_SIGNAL_TIMING = "--- Signal Cadence ---";
+input bool InpProcessSignalsPerBar = true; // Evaluate entry signals once per closed bar (false = every tick)
 
-sinput string DIV_SIGNAL_OPS = "--- Signal Timing ---";
-input bool   InpProcessSignalsPerBar = false; // Process once per bar
+sinput string DIV_MULTI_BASKET = "--- Multi-Basket Controls ---";
+input bool   InpEnableMultiBaskets = true; // Allow multiple concurrent baskets per symbol
+input int    InpMaxBasketsPerSymbol = 3; // Max simultaneous baskets per symbol
+input double InpMinBasketDistanceATR = 5.0; // Min price distance between baskets (x ATR)
+input bool   InpAllowOppositeDirectionBaskets = false; // Allow simultaneous Buy and Sell baskets on same symbol
 
-// === 01. Runtime, Data & Backend ===
-input group "=== 01. Runtime, Data & Backend ==="
-input ENUM_BOT_MODE BotSystemMode = BOT_MODE_STANDALONE; // Bot role
-input bool InpEnableCoordinator = false; // Coordinator only; spawn worker EAs
-input int InpParallelMaxWorkerCharts = 8; // Max worker charts (overflow stays on last worker)
-input ENUM_MBP_DATA_MODE InpDataMode = MBP_DATA_LIVE; // Price engine
-input ENUM_COMPUTE_BACKEND InpPrimaryComputeBackend = COMPUTE_BACKEND_DLL; // Primary compute backend
-input bool InpAutoFailoverToPython = true; // Auto fallback to Python
-input int InpParallelWorkerHeartbeatMs = 1000; // Worker state publish cadence (ms)
 
-// === 00A. Synthetic Chart Engines ===
-input group "=== 00A. Synthetic Chart Engines ==="
-sinput string DIV_DATA_CUSTOM_TIME = "--- Custom Time Bars ---";
-input int    InpCustomTimeValue = 45; // Bar interval value
-input bool   InpCustomTimeUseSeconds = true; // Use seconds instead of minutes
-input int    InpCustomTimeHistoryDays = 5; // History lookback (days)
-input string InpCustomTimeSuffix = "CT"; // Custom symbol suffix
+// ============================================================================
+// === 03. Entry Strategies & Filters ===
+// ============================================================================
+input group "=== 03. Entry Strategies & Filters ==="
 
-sinput string DIV_DATA_RENKO_CORE = "--- Renko Core ---";
-input ENUM_BLOCK_MODE InpRenkoBlockMode = BLOCK_MODE_ATR_PERCENT; // Brick size mode
-input double InpRenkoBlockValue = 0.4; // Brick size value
-input bool   InpRenkoShowWicks = false; // Show Renko wicks
-input ENUM_MBP_RENKO_LIVE_STYLE InpRenkoLiveStyle = MBP_RENKO_LIVE_SMALL_PHANTOM; // Live Renko mode
-input int    InpRenkoLivePoolMs = 200; // Live tick pooling (ms, 0 = realtime)
-
-sinput string DIV_DATA_RENKO_SYMBOLS = "--- Renko Symbols ---";
-input string InpRenkoSuffix = "R"; // Classic Renko suffix
-input string InpMedianRenkoSuffix = "MR"; // Median Renko suffix
-input string InpTurboRenkoSuffix = "TR"; // Turbo Renko suffix
-input string InpHybridRenkoSuffix = "HYR"; // Hybrid Renko suffix
-
-sinput string DIV_DATA_RENKO_ATR = "--- Renko ATR Sizing ---";
-input ENUM_TIMEFRAMES InpRenkoATRTimeframe = PERIOD_D1; // ATR timeframe
-input int    InpRenkoATRPeriod = 14; // ATR period
-input bool   InpRenkoAdaptiveATR = true; // Adaptive ATR sizing
-input int    InpRenkoATRRefreshMs = 250; // ATR refresh cadence (ms)
-
-sinput string DIV_DATA_RENKO_GEOM = "--- Renko Geometry ---";
-input double InpRenkoOpenOffsetPct = 50.0; // Continuation open offset (%)
-input double InpRenkoReversalShadowPct = 50.0; // Reversal shadow size (%)
-input double InpRenkoReversalPct = 150.0; // Reversal size (%)
-input bool   InpRenkoApplyOffsetToFirstBar = false; // Apply offset to first bar
-input int    InpRenkoOffsetDigits = 0; // First-bar offset digits
-input bool   InpRenkoResetOpenOnNewDay = false; // Reset open on new day
-
-sinput string DIV_DATA_RENKO_HISTORY = "--- Renko History Build ---";
-input int    InpRenkoHistoryDays = 2; // History lookback (days)
-input ENUM_START_MODE InpRenkoStartMode = MODE_DAYS_BACK; // History start mode
-input ENUM_HISTORY_DATA_TYPE InpRenkoHistType = DATA_M1; // History source data
-input datetime InpRenkoFixedDate = 0; // Fixed start date
-input bool   InpRenkoForceRebuild = false; // Force rebuild on init
-
-sinput string DIV_DATA_HEIKEN_ASHI = "--- Heiken Ashi ---";
-input string InpHeikenAshiSuffix = "HA"; // Custom symbol suffix
-input int    InpHeikenAshiHistoryDays = 5; // History lookback (days)
-
-sinput string DIV_DATA_HEIKEN_RENKO = "--- Heiken Renko ---";
-input int    InpHeikenRenkoBlockSizePoints = 100; // Block size (points)
-input string InpHeikenRenkoSuffix = "HARenko"; // Custom symbol suffix
-input int    InpHeikenRenkoHistoryDays = 5; // History lookback (days)
-
-// === 00B. Slave Mode ===
-input group "=== 00B. Slave Mode ==="
-sinput string DIV_SLAVE_CORE = "--- Slave Core ---";
-input string Slave_InpChannelName = "HEDGE_A"; // Channel name
-input string Slave_InpSymbolMap = ""; // Symbol map
-input int    Slave_InpHeartbeat = 250; // Heartbeat (ms)
-input long   Slave_InpSlaveMagic = 123456; // Slave magic number
-input int    Slave_FailsafeTimeoutSeconds = 30; // Failsafe timeout (s)
-
-sinput string DIV_SLAVE_TIME = "--- Slave Timezone ---";
-input int    Slave_InpNYManualShift = 2; // New York manual shift
-
-sinput string DIV_SLAVE_SQLITE = "--- Slave Bridge Runtime ---";
-input bool   Slave_InpV3_EnableSQLiteBridge = true; // Use SQLite bridge
-input bool   Slave_InpV3_EnableFileFallback = true; // Allow file fallback
-input string Slave_InpV3_SQLitePath = "MultiBotPro_v3.db"; // SQLite file name
-
-sinput string DIV_SLAVE_HEDGE = "--- Slave Hedge Model ---";
-input double Slave_InpEstCommCost = 8.0; // Estimated commission
-input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Late-stage symbol lock
-input int    Slave_InpMaxConcurrentSymbols = 0; // Max concurrent slave symbols (0 = unlimited)
-
-// === 03. Multi-Basket Entries ===
-input group "=== 03. Multi-Basket Entries ==="
-sinput string DIV_MULTI_BASKET = "--- Basket Controls ---";
-input bool   InpEnableMultiBaskets = false; // Enable multiple baskets
-input int    InpMaxBasketsPerSymbol = 2; // Max baskets per symbol
-input double InpMinBasketDistanceATR = 5.0; // Min ATR spacing between baskets
-input bool   InpAllowOppositeDirectionBaskets = true; // Allow buy and sell baskets together
-
-// === 04. Position Sizing & Risk ===
-input group "=== 04. Position Sizing & Risk ==="
-sinput string DIV_BASE_RISK = "--- Base Risk Settings ---";
-input ENUM_RISK_TYPE RiskType     = RISK_FIXED_MONEY;  // Risk model
-input double RiskPercent          = 2.0; // Risk percent
-input double FixedLot             = 0.01; // Fixed lot size
-input double RiskMoney            = 50.0; // Fixed money risk
-
-sinput string DIV_SAFETY_CAPS = "--- Safety Caps ---";
-input double MaxLotSizePerTrade   = 50.0; // Max lot per trade
-input int    MaxSplitTrades       = 10; // Max split orders
-input double MaxSpreadATR         = 0.5; // Max spread (xATR, 0 = off)
-
-// === 05. Exits, Stops & Trailing ===
-input group "=== 05. Exits, Stops & Trailing ==="
-sinput string DIV_SL_MAIN = "--- Stop Loss Core ---";
-input ENUM_SL_TYPE StopLossType   = SL_ATR; // Stop-loss model
-input ENUM_TIMEFRAMES ATR_Timeframe = PERIOD_CURRENT; // Stop-loss ATR timeframe
-
-sinput string DIV_TP = "--- Take Profit ---";
-input ENUM_TP_TYPE TakeProfitType = TP_ATR; // Take-profit model
-input double TP_Ratio             = 1.5; // Risk/reward ratio
-input double FixedTP              = 100.0; // Fixed take profit (points)
-input double TP_ATR_Multiplier    = 5.0; // ATR take-profit multiplier
-
-sinput string DIV_SL_ATR = "--- ATR Stop ---";
-input int    ATR_Period           = 100; // ATR period
-input double ATR_Multiplier       = 5.0; // ATR multiplier
-
-sinput string DIV_SL_BOX = "--- Box Pivot Stop ---";
-input int    Box_Lookback         = 2; // Pivot lookback
-input int    Box_SL_Levels        = 2; // Box levels to keep
-input ENUM_BOX_BREAKOUT_SRC BoxBreakoutMethod = BOX_BREAK_HIGHLOW; // Box breakout source
-
-sinput string DIV_SL_MA = "--- MA Stop ---";
-input int    MA_SL_Period         = 20; // Stop MA period
-input ENUM_MY_MA_METHOD MA_SL_Method = MY_MODE_EMA; // Stop MA method
-input ENUM_MY_MA_SOURCE MA_SL_Source = MY_SRC_CLOSE; // Stop MA source
-
-sinput string DIV_TRAIL_STOP = "--- Trailing Stop ---";
-input bool   UseTrailing          = true; // Enable trailing stop
-input ENUM_TRAIL_TYPE TrailType   = TRAIL_ATR; // Trailing model
-input int    TrailBox_Levels      = 2; // Trail box levels
-input int    TrailBox_StepLevels  = 1; // Box trail step levels
-input double TrailATR_Multiplier  = 1.5; // Trail ATR multiplier
-input double TrailATR_Update      = 0.5; // Trail step (ATR multiplier)
-input double TrailPoints          = 500.0; // Trail distance (points)
-input double TrailPointsStep      = 250.0; // Trail step (points)
-input ENUM_LOCK_TRAIL LockTrail   = LOCK_TRAIL_TP_HIT; // Lock trailing until
-
-// === 06. Strategy Filters & Indicators ===
-input group "=== 06. Strategy Filters & Indicators ==="
-sinput string DIV_MA_1 = "--- Moving Average 1 ---";
-input ENUM_MY_MA_SOURCE MA1_Source = MY_SRC_CLOSE; // MA1 source
-input int MA1_Period = 5; // MA1 period
-input ENUM_MY_MA_METHOD MA1_Method = MY_MODE_EMA; // MA1 method
+sinput string DIV_MA_1 = "--- Moving Average 1 (Fastest) ---";
+input ENUM_MY_MA_SOURCE MA1_Source = MY_SRC_CLOSE; // MA1 price source
+input int               MA1_Period = 5; // MA1 period (bars)
+input ENUM_MY_MA_METHOD MA1_Method = MY_MODE_EMA; // MA1 smoothing method
 
 sinput string DIV_MA_2 = "--- Moving Average 2 ---";
-input ENUM_MY_MA_SOURCE MA2_Source = MY_SRC_CLOSE; // MA2 source
-input int MA2_Period = 10; // MA2 period
-input ENUM_MY_MA_METHOD MA2_Method = MY_MODE_EMA; // MA2 method
+input ENUM_MY_MA_SOURCE MA2_Source = MY_SRC_CLOSE; // MA2 price source
+input int               MA2_Period = 10; // MA2 period (bars)
+input ENUM_MY_MA_METHOD MA2_Method = MY_MODE_EMA; // MA2 smoothing method
 
 sinput string DIV_MA_3 = "--- Moving Average 3 ---";
-input ENUM_MY_MA_SOURCE MA3_Source = MY_SRC_CLOSE; // MA3 source
-input int MA3_Period = 20; // MA3 period
-input ENUM_MY_MA_METHOD MA3_Method = MY_MODE_EMA; // MA3 method
+input ENUM_MY_MA_SOURCE MA3_Source = MY_SRC_CLOSE; // MA3 price source
+input int               MA3_Period = 20; // MA3 period (bars)
+input ENUM_MY_MA_METHOD MA3_Method = MY_MODE_EMA; // MA3 smoothing method
 
 sinput string DIV_MA_4 = "--- Moving Average 4 ---";
-input ENUM_MY_MA_SOURCE MA4_Source = MY_SRC_CLOSE; // MA4 source
-input int MA4_Period = 50; // MA4 period
-input ENUM_MY_MA_METHOD MA4_Method = MY_MODE_EMA; // MA4 method
+input ENUM_MY_MA_SOURCE MA4_Source = MY_SRC_CLOSE; // MA4 price source
+input int               MA4_Period = 50; // MA4 period (bars)
+input ENUM_MY_MA_METHOD MA4_Method = MY_MODE_EMA; // MA4 smoothing method
 
-sinput string DIV_MA_5 = "--- Moving Average 5 ---";
-input ENUM_MY_MA_SOURCE MA5_Source = MY_SRC_CLOSE; // MA5 source
-input int MA5_Period = 200; // MA5 period
-input ENUM_MY_MA_METHOD MA5_Method = MY_MODE_EMA; // MA5 method
+sinput string DIV_MA_5 = "--- Moving Average 5 (Trend) ---";
+input ENUM_MY_MA_SOURCE MA5_Source = MY_SRC_CLOSE; // MA5 price source
+input int               MA5_Period = 200; // MA5 period (bars)
+input ENUM_MY_MA_METHOD MA5_Method = MY_MODE_EMA; // MA5 smoothing method
 
-sinput string DIV_MACRO = "--- Macro Strength Filter ---";
-input bool   UseCurrencyStrength       = false; // Enable strength matrix
-input double CurrencyStrengthDelta     = 5.0; // Min base-vs-quote delta
+sinput string DIV_VWAP_MAIN = "--- VWAP Entry & Confirmation ---";
+input bool UseVWAP = false; // Enable VWAP-based entry signals
+input bool RequireVWAPConfirmation = true; // Require MA signals to align with VWAP bias
 
-sinput string DIV_ADX = "--- ADX Filter ---";
-input bool   UseADX               = false; // Enable ADX filter
-input int    ADX_Period           = 14; // ADX period
-input double ADX_MinLevel         = 25.0; // ADX threshold
-input bool   ADX_TradeAbove       = true; // Trade when ADX is above threshold
+sinput string DIV_VWAP_CONT = "--- Continuous VWAP (VWAP1) ---";
+input bool               UseVWAP1 = true; // Enable continuous resetting VWAP
+input ENUM_APPLIED_PRICE VWAP1_PriceSource = PRICE_WEIGHTED; // Continuous VWAP price source
+input int                VWAP1_ResetHour = 18; // Daily reset hour (New York time)
+input int                VWAP1_ResetMinute = 0; // Daily reset minute (New York time)
 
-sinput string DIV_BOX_TREND = "--- Box Trend Filter ---";
-input bool   UseBoxTrendFilter    = false; // Enable box trend filter
-input int    BoxTrend_TFs_Count   = 2; // Timeframes to compare
-input bool   BoxTrend_ReqBreakout = false; // Require breakout on lowest timeframe
+sinput string DIV_VWAP_ANCH = "--- Anchored High/Low VWAP (VWAP2) ---";
+input bool               UseVWAP2 = true; // Enable day high/low anchored VWAP bands
+input ENUM_APPLIED_PRICE VH_Source = PRICE_LOW; // High-anchor VWAP price source
+input ENUM_APPLIED_PRICE VL_Source = PRICE_MEDIAN; // Low-anchor VWAP price source
 
-// === 07. VWAP Strategy ===
-input group "=== 07. VWAP Strategy ==="
-sinput string DIV_VWAP_MAIN = "--- Global VWAP ---";
-input bool   UseVWAP              = false; // Enable VWAP signals
-input bool   RequireVWAPConfirmation = true; // Require VWAP confirmation
+sinput string DIV_VWAP_SESS = "--- Session VWAP (VWAP3) ---";
+input bool               UseVWAP3 = false; // Enable session-start anchored VWAP
+input ENUM_APPLIED_PRICE VWAP3_PriceSource = PRICE_WEIGHTED; // Session VWAP price source
+input int                VWAP3_StartHour = 9; // Session start hour (New York time)
+input int                VWAP3_StartMinute = 30; // Session start minute (New York time)
 
-sinput string DIV_VWAP_CONT = "--- Continuous VWAP ---";
-input bool   UseVWAP1             = true; // Enable continuous VWAP
-input ENUM_APPLIED_PRICE VWAP1_PriceSource = PRICE_TYPICAL; // Continuous VWAP price source
-input int    VWAP1_ResetHour      = 18; // Reset hour (NY)
-input int    VWAP1_ResetMinute    = 0; // Reset minute (NY)
-
-sinput string DIV_VWAP_ANCH = "--- Anchored VWAP (High/Low) ---";
-input bool   UseVWAP2             = true; // Enable anchored VWAP
-input ENUM_APPLIED_PRICE VH_Source = PRICE_HIGH; // High anchor source
-input ENUM_APPLIED_PRICE VL_Source = PRICE_LOW; // Low anchor source
-
-sinput string DIV_VWAP_SESS = "--- Session VWAP ---";
-input bool   UseVWAP3             = false; // Enable session VWAP
-input ENUM_APPLIED_PRICE VWAP3_PriceSource = PRICE_TYPICAL; // Session VWAP price source
-input int    VWAP3_StartHour      = 9; // Session start hour (NY)
-input int    VWAP3_StartMinute    = 30; // Session start minute (NY)
-
-// === 08. Opening Range Reversal ===
-input group "=== 08. Opening Range Reversal ==="
 sinput string DIV_OR_REVERSAL = "--- Opening Range Reversal ---";
-input bool   UseORReversal        = false; // Enable OR reversal
-input ENUM_TIMEFRAMES OR_EntryTF  = PERIOD_M5; // Entry timeframe
-input int    OR_StartHour         = 9; // Start hour (NY)
-input int    OR_StartMinute       = 30; // Start minute (NY)
-input int    OR_WindowMinutes     = 60; // Trading window (minutes)
-input double OR_ATR_Threshold     = 0.2; // Min range vs daily ATR
+input bool            UseORReversal = false; // Use Opening Range Reversal instead of MA/VWAP entries
+input ENUM_TIMEFRAMES OR_EntryTF = PERIOD_M5; // Entry candle timeframe for OR breakout/reversal
+input int             OR_StartHour = 9; // Opening range start hour (New York time)
+input int             OR_StartMinute = 30; // Opening range start minute (New York time)
+input int             OR_WindowMinutes = 60; // Active OR trading window length (minutes)
+input double          OR_ATR_Threshold = 0.2; // Min opening range size vs Daily ATR (x ATR)
 
-// === 09. Sessions, Time & News ===
-input group "=== 09. Sessions, Time & News ==="
+sinput string DIV_ADX = "--- ADX Trend Strength Filter ---";
+input bool   UseADX = false; // Filter entries by ADX trend strength
+input int    ADX_Period = 14; // ADX calculation period (bars)
+input double ADX_MinLevel = 25.0; // ADX threshold level
+input bool   ADX_TradeAbove = true; // True = require ADX above threshold (trending); False = below (ranging)
+
+sinput string DIV_MACRO = "--- Currency Strength Matrix ---";
+input bool   UseCurrencyStrength = false; // Filter FX entries by relative currency strength
+input double CurrencyStrengthDelta = 5.0; // Min strength difference between base and quote currencies
+
+sinput string DIV_BOX_TREND = "--- Box Structure Trend Filter ---";
+input bool UseBoxTrendFilter = false; // Require multi-timeframe swing box trend alignment
+input int  BoxTrend_TFs_Count = 2; // Number of active timeframes that must align
+input bool BoxTrend_ReqBreakout = false; // Also require a fresh box breakout on the lowest active TF
+
+
+// ============================================================================
+// === 04. Position Sizing & Order Safety ===
+// ============================================================================
+input group "=== 04. Position Sizing & Order Safety ==="
+
+sinput string DIV_BASE_RISK = "--- Base Lot Sizing (Normal Mode) ---";
+input ENUM_RISK_TYPE RiskType = RISK_FIXED_MONEY; // Normal-mode lot sizing method
+input double RiskPercent = 2.0; // Risk per trade (% of balance/equity, when RiskType = Percent)
+input double RiskMoney = 50.0; // Risk per trade in account currency (when RiskType = Fixed Money)
+input double FixedLot = 0.01; // Fixed lot size (when RiskType = Fixed Lot)
+
+sinput string DIV_DYN_STAKE = "--- Dynamic Equity Staking ---";
+input bool   UseDynamicStake = false; // Scale lot multiplier up/down as equity changes from baseline
+input double EquityThreshold = 2.0; // Equity change step (%) to trigger multiplier adjustment
+input double StakeMultiplier = 2.0; // Growth multiplier applied per equity threshold step
+input double MaxStakeMultiplier = 20.0; // Upper cap on dynamic stake multiplier
+input double lotCap = 50.0; // Max lot cap multiplier applied to base sizing
+
+sinput string DIV_SAFETY_CAPS = "--- Order & Spread Safety Caps ---";
+input double MaxLotSizePerTrade = 50.0; // Max volume per single broker ticket (larger orders split)
+input int    MaxSplitTrades = 10; // Max split tickets allowed for one logical order
+input double MaxSpreadATR = 0.5; // Max allowed spread relative to ATR (0 = spread filter off)
+
+
+// ============================================================================
+// === 05. Stop Loss, Take Profit & Trailing ===
+// ============================================================================
+input group "=== 05. Stop Loss, Take Profit & Trailing ==="
+
+sinput string DIV_SHARED_ATR = "--- Shared ATR Reference (SL/TP/Trail/Grid/Zone/Stack) ---";
+input ENUM_TIMEFRAMES ATR_Timeframe = PERIOD_M1; // Shared ATR timeframe used across stops, trailing, grid, zone, and stacking
+input int             ATR_Period = 100; // Shared ATR period (bars)
+
+sinput string DIV_SL_MAIN = "--- Initial Stop Loss (Normal Mode) ---";
+input ENUM_SL_TYPE          StopLossType = SL_ATR; // Initial SL method (Normal mode)
+input double                ATR_Multiplier = 5.0; // ATR stop-loss distance (x ATR, when StopLossType = ATR)
+input int                   Box_Lookback = 2; // Swing pivot lookback bars per side (Box SL & visuals)
+input int                   Box_SL_Levels = 2; // Number of recent swing levels scanned for Box SL
+input ENUM_BOX_BREAKOUT_SRC BoxBreakoutMethod = BOX_BREAK_HIGHLOW; // Price source for swing box levels (Close vs High/Low wicks)
+input int                   MA_SL_Period = 20; // Moving average SL period (when StopLossType = MA)
+input ENUM_MY_MA_METHOD     MA_SL_Method = MY_MODE_EMA; // Moving average SL smoothing method
+input ENUM_MY_MA_SOURCE     MA_SL_Source = MY_SRC_CLOSE; // Moving average SL price source
+
+sinput string DIV_TP = "--- Initial Take Profit (Normal Mode) ---";
+input ENUM_TP_TYPE TakeProfitType = TP_ATR; // Initial TP method (Normal mode; hidden if trailing is on)
+input double       TP_ATR_Multiplier = 5.0; // ATR take-profit distance (x ATR, when TakeProfitType = ATR)
+input double       TP_Ratio = 1.5; // Reward-to-risk ratio vs SL (when TakeProfitType = R/R)
+input double       FixedTP = 100.0; // Fixed take-profit distance in points (when TakeProfitType = Fixed)
+
+sinput string DIV_TRAIL_STOP = "--- Trailing Stop (Normal & Grid/Zone Phase 2) ---";
+input bool            UseTrailing = true; // Enable trailing stop (Normal mode + Grid/Zone Phase 2)
+input ENUM_TRAIL_TYPE TrailType = TRAIL_ATR; // Trailing model (Grid/Zone Phase 2 supports ATR or Box; Normal adds Points)
+input ENUM_LOCK_TRAIL LockTrail = LOCK_TRAIL_TP_HIT; // Normal mode only: delay trailing until Break-Even or TP is reached
+input double          TrailATR_Multiplier = 1.2; // ATR trail distance (also hard floor for progressive stack trail)
+input double          TrailATR_Update = 3.6; // Min favorable ATR move per trail update (also starting gap if progressive)
+input double          TrailPoints = 500.0; // Normal mode only: trail distance in points (when TrailType = Points)
+input double          TrailPointsStep = 250.0; // Normal mode only: min favorable move in points per update (TrailType = Points)
+input int             TrailBox_Levels = 2; // [Currently unused] Box trail derives lookback from TrailATR_Multiplier * 0.5
+input int             TrailBox_StepLevels = 1; // [Currently unused] Box trail derives step from TrailATR_Update * 0.5
+
+
+// ============================================================================
+// === 06. Stacking (Pyramiding Winners) ===
+// ============================================================================
+input group "=== 06. Stacking (Pyramiding Winners) ==="
+
+sinput string DIV_STACK_CORE = "--- Stack Trigger & Spacing ---";
+input bool   StackMode = true; // Pyramid extra trades into winning trends (Normal + Grid/Zone Phase 2)
+input int    StackStart = 1; // Profitable SL moves required before opening first stack
+input bool   UseStackMinSpacing = true; // Gate each stack by minimum favorable travel from previous fill
+input double StackMinSpacingATR = 3.0; // Min favorable distance from last fill (x ATR; or rounded x 0.5 box levels)
+
+sinput string DIV_STACK_LOTS = "--- Stack Lot Progression ---";
+input double StackInitial = 1.0; // 1st stack lot as multiple of Master/initial basket lot
+input double StackBoost = 0.25; // Growth per later stack (0.25 = multiply previous stack lot by 1.25)
+input double MinStackMultiplier = 0.1; // Min stack lot relative to initial basket lot
+input double MaxStackMultiplier = 64.0; // Max stack lot relative to initial basket lot
+
+sinput string DIV_STACK_TRAIL = "--- Progressive Trail Tightening (Grid/Zone Phase 2) ---";
+input bool UseProgressiveStackTrail = false; // Tighten Phase 2 basket trail distance by 25% per stack
+input int  StackTrailTightenStartLevel = 3; // First stack level where Phase 2 trail begins tightening
+
+
+// ============================================================================
+// === 07. Grid Recovery Mode ===
+// ============================================================================
+input group "=== 07. Grid Recovery Mode ==="
+
+sinput string DIV_GRID_CORE = "--- Grid Strategy & Phase 1->2 Transition ---";
+input ENUM_GRID_STRATEGY      GridStrategy = GRID_STRAT_CONSERVATIVE; // Grid math: Conservative (fixed mult) or Aggressive (retracement target)
+input bool                    GridCloseOnTP = false; // Close entire grid at Phase 1 target (false = lock SL & trail in Phase 2)
+input ENUM_TARGET_PROFIT_TYPE GridTargetType = TARGET_PROFIT_ATR; // Phase 1 multi-trade target basis (Dollars or ATR)
+input double                  GridTP_Amount = 5.0; // Target profit ($) for multi-leg grid & aggressive recovery math
+input double                  GridTargetATR = 1.0; // Favorable move target (x ATR) when GridTargetType = ATR
+input bool                    UseDynamicProfitScaling = true; // Multiply dollar target by grid level count
+input double                  GridImpulseATR = 2.0; // Single-leg Phase 1 impulse target (x ATR) when GridTargetType = Dollars
+input ENUM_GRID_DISTANCE_TYPE GridTransitionType = GRID_DIST_ATR; // Unit for Phase 1->2 confirmation buffer (ATR or Points)
+input double                  GridTransitionDist = 1.0; // Extra favorable buffer past target before locking Phase 2 SL
+
+sinput string DIV_GRID_LOTS = "--- Grid Opening Leg Lot Sizing ---";
+input bool           UseGridLotPerEquity = false; // Size opening grid leg proportionally to account balance
+input double         GridLot_Per_Equity_Size = 0.01; // Lot chunk per balance step (when UseGridLotPerEquity = true)
+input double         GridLot_Per_Equity_Step = 10000.0; // Account balance step size (when UseGridLotPerEquity = true)
+input ENUM_RISK_TYPE GridRiskType = RISK_FIXED_MONEY; // Fallback/standard grid leg sizing model (when Lot-Per-Equity is off)
+input double         GridRiskMoney = 10.0; // Money risk per opening grid leg (when GridRiskType = Fixed Money)
+input double         GridRiskPercent = 0.2; // Risk % per opening grid leg (when GridRiskType = Percent)
+input double         GridFixedLot = 0.01; // Fixed opening grid lot (when GridRiskType = Fixed Lot)
+
+sinput string DIV_GRID_DIST = "--- Grid Level Spacing & Caps ---";
+input ENUM_GRID_DISTANCE_TYPE GridDistanceType = GRID_DIST_ATR; // Unit for spacing between grid levels (ATR or Points)
+input double                  GridDistance = 5.0; // Base distance between grid legs (ATR multiple or points)
+input double                  GridMultiplier = 1.5; // Spacing growth multiplier per level
+input int                     GridDistanceStartLevel = 3; // First grid level where spacing multiplier applies
+input double                  MinGridDistance = 20.0; // Hard floor for grid spacing (points)
+input int                     MaxGridDistanceATRPeriod = 14; // Daily (D1) ATR period used solely for max spacing cap
+input double                  MaxGridDistanceDailyATR = 5.0; // Max grid spacing cap (x D1 ATR; 0 = uncapped)
+
+sinput string DIV_GRID_AGGR = "--- Aggressive Grid Recovery Target ---";
+input ENUM_GRID_DISTANCE_TYPE GridAggressiveDistType = GRID_DIST_ATR; // Unit for aggressive recovery retracement target
+input double                  GridAggressiveRecovDist = 4.0; // Assumed retracement distance solved by aggressive lot sizing
+input double                  GridAggressiveRecovMult = 1.2; // Multiplier applied to aggressive recovery distance per level
+
+sinput string DIV_GRID_CONS = "--- Conservative Grid Progression & Stake Cap ---";
+input double GridStakeMultiplier = 1.25; // Lot multiplier per level (Conservative grid)
+input int    GridStakeStartLevel = 1; // First grid level where stake multiplier applies
+input double GridMaxStake = 0.0; // Hard lot cap per grid/stack leg (0 = no cap)
+
+sinput string DIV_FRACTAL_GRID = "--- Fractal Elastic Grid (Hurst Volatility) ---";
+input bool   InpUseFractalGrid = false; // Dynamically stretch/contract grid spacing using Hurst exponent
+input int    InpHurstPeriod = 30; // Hurst exponent lookback (bars)
+input double InpHurstTrendingThreshold = 0.6; // Hurst above this = trending regime (stretches spacing)
+input double InpHurstRangingThreshold = 0.4; // Hurst below this = ranging regime (contracts spacing)
+input double InpHurstStretchMult = 1.5; // Grid distance multiplier when market is trending
+input double InpHurstContractMult = 0.8; // Grid distance multiplier when market is ranging
+
+
+// ============================================================================
+// === 08. Zone Recovery Mode ===
+// ============================================================================
+input group "=== 08. Zone Recovery Mode ==="
+
+sinput string DIV_ZONE_GEOM = "--- Zone Boundaries & Target Geometry ---";
+input ENUM_ZONE_GAP_TYPE ZoneGapType = ZONE_GAP_ATR; // Unit for hedge zone width (ATR or Points)
+input double             ZoneGapATR = 5.0; // Zone width between Buy and Sell triggers (x ATR)
+input double             ZoneGapPoints = 50.0; // Zone width in points (when ZoneGapType = Points)
+input double             ZoneTargetMult = 2.0; // Assumed breakout distance (x zone gap) used to solve hedge lots
+
+sinput string DIV_ZONE_TARGET = "--- Zone Profit Target & Phase 1->2 Transition ---";
+input bool                    ZoneCloseOnTP = false; // Close zone basket at target (false = lock common exit & trail Phase 2)
+input ENUM_TARGET_PROFIT_TYPE ZoneTargetType = TARGET_PROFIT_DOLLARS; // Multi-hedge Phase 1 target basis (Dollars or ATR)
+input double                  ZoneTP_Amount = 2.0; // Target profit ($) for multi-leg zone & hedge lot solver
+input double                  ZoneTargetATR = 1.0; // Favorable move target (x ATR) when ZoneTargetType = ATR
+input double                  ZoneImpulseATR = 2.0; // Single-leg Phase 1 impulse target (x ATR) when ZoneTargetType = Dollars
+input double                  ZoneTransitionDist = 2.0; // Extra favorable buffer (x ATR) past target before locking Phase 2
+
+
+// ============================================================================
+// === 09. Pruning & Loss Debt Recovery ===
+// ============================================================================
+input group "=== 09. Pruning & Loss Debt Recovery ==="
+
+sinput string DIV_PRUNE_CORE = "--- FIFO Pruning & Debt Recovery Bank ---";
+input bool               UseGridPruning = false; // Close oldest/all legs when Grid/Zone depth exceeds PruningLevel
+input ENUM_PRUNING_STYLE PruningStyle = PRUNING_SOFT; // Soft = close oldest leg (FIFO); Hard = close entire sequence
+input int                PruningLevel = 5; // Sequence leg count threshold that triggers pruning
+input bool               UsePruningRecovery = false; // Bank pruned/closed losses and add recovery target to later cycles
+input double             PruningRecovPercent = 25.0; // Share (%) of banked debt targeted per recovery cycle
+
+
+// ============================================================================
+// === 10. Sessions, Schedule & News Filter ===
+// ============================================================================
+input group "=== 10. Sessions, Schedule & News Filter ==="
+
+sinput string DIV_TIMEZONE = "--- Clock & Timezone Calibration ---";
+input int InpServerGMTOffset = 2; // Fallback broker server UTC offset (hours, used if auto-detect fails)
+input int InpNYManualShift = 0; // Manual New York time shift (hours) for VWAP/OR/session clocks
+
 sinput string DIV_SESSION_MAIN = "--- Trading Sessions ---";
-input bool   UseTimeFilter        = false; // Enable session filter
-input bool   CloseTradesOnSessionExit = false; // Close trades when session ends
+input bool UseTimeFilter = false; // Restrict new entries to configured trading sessions
+input bool CloseTradesOnSessionExit = false; // Close open positions when active session ends
 
 sinput string DIV_SESS_1 = "--- Session 1 ---";
-input bool   UseSession1          = true; // Enable session 1
-input int    Session1_StartHour   = 8; // Start hour
-input int    Session1_StartMinute = 0; // Start minute
-input int    Session1_EndHour     = 12; // End hour
-input int    Session1_EndMinute   = 0; // End minute
+input bool UseSession1 = true; // Enable trading Session 1
+input int  Session1_StartHour = 8; // Session 1 start hour
+input int  Session1_StartMinute = 0; // Session 1 start minute
+input int  Session1_EndHour = 12; // Session 1 end hour
+input int  Session1_EndMinute = 0; // Session 1 end minute
 
 sinput string DIV_SESS_2 = "--- Session 2 ---";
-input bool   UseSession2          = false; // Enable session 2
-input int    Session2_StartHour   = 13; // Start hour
-input int    Session2_StartMinute = 0; // Start minute
-input int    Session2_EndHour     = 16; // End hour
-input int    Session2_EndMinute   = 0; // End minute
+input bool UseSession2 = false; // Enable trading Session 2
+input int  Session2_StartHour = 13; // Session 2 start hour
+input int  Session2_StartMinute = 0; // Session 2 start minute
+input int  Session2_EndHour = 16; // Session 2 end hour
+input int  Session2_EndMinute = 0; // Session 2 end minute
 
 sinput string DIV_SESS_3 = "--- Session 3 ---";
-input bool   UseSession3          = false; // Enable session 3
-input int    Session3_StartHour   = 19; // Start hour
-input int    Session3_StartMinute = 0; // Start minute
-input int    Session3_EndHour     = 23; // End hour
-input int    Session3_EndMinute   = 0; // End minute
+input bool UseSession3 = false; // Enable trading Session 3
+input int  Session3_StartHour = 19; // Session 3 start hour
+input int  Session3_StartMinute = 0; // Session 3 start minute
+input int  Session3_EndHour = 23; // Session 3 end hour
+input int  Session3_EndMinute = 0; // Session 3 end minute
 
-sinput string DIV_DAYS = "--- Days of Week ---";
-input bool   TradeMonday          = true; // Monday
-input bool   TradeTuesday         = true; // Tuesday
-input bool   TradeWednesday       = true; // Wednesday
-input bool   TradeThursday        = true; // Thursday
-input bool   TradeFriday          = true; // Friday
-input bool   TradeSaturday        = true; // Saturday
-input bool   TradeSunday          = true; // Sunday
+sinput string DIV_DAYS = "--- Allowed Trading Days ---";
+input bool TradeMonday = true; // Allow trading on Monday
+input bool TradeTuesday = true; // Allow trading on Tuesday
+input bool TradeWednesday = true; // Allow trading on Wednesday
+input bool TradeThursday = true; // Allow trading on Thursday
+input bool TradeFriday = true; // Allow trading on Friday
+input bool TradeSaturday = true; // Allow trading on Saturday
+input bool TradeSunday = true; // Allow trading on Sunday
 
-sinput string DIV_HARD_STOPS = "--- Scheduled Hard Stops ---";
-input bool   ClosePositionsAtBlockStart = false; // Close positions at block start
-input bool   UseCloseBlock        = false; // Enable daily hard-stop block
-input bool   HideSLTPDuringCloseBlock = false; // Hide SL/TP during block
-input int    CloseBlock_StartHour = 16; // Block start hour
-input int    CloseBlock_StartMinute = 30; // Block start minute
-input int    CloseBlock_EndHour   = 18; // Block end hour
-input int    CloseBlock_EndMinute = 0; // Block end minute
-input bool   UseFridayHardStop    = false; // Enable Friday hard-stop block
-input int    FridayStop_StartHour = 16; // Friday start hour
-input int    FridayStop_StartMinute = 30; // Friday start minute
-input int    FridayStop_EndHour   = 18; // Friday end hour
-input int    FridayStop_EndMinute = 0; // Friday end minute
+sinput string DIV_HARD_STOPS = "--- Scheduled Hard-Stop Windows ---";
+input bool ClosePositionsAtBlockStart = false; // Flatten positions as soon as a hard-stop block begins
+input bool UseCloseBlock = false; // Enable daily hard-stop blackout window
+input bool HideSLTPDuringCloseBlock = false; // Suppress broker SL/TP modifications & closes during daily block
+input int  CloseBlock_StartHour = 16; // Daily block start hour
+input int  CloseBlock_StartMinute = 30; // Daily block start minute
+input int  CloseBlock_EndHour = 18; // Daily block end hour
+input int  CloseBlock_EndMinute = 0; // Daily block end minute
+input bool UseFridayHardStop = false; // Enable Friday-specific blackout window
+input int  FridayStop_StartHour = 16; // Friday block start hour
+input int  FridayStop_StartMinute = 30; // Friday block start minute
+input int  FridayStop_EndHour = 18; // Friday block end hour
+input int  FridayStop_EndMinute = 0; // Friday block end minute
 
 sinput string DIV_NEWS_MAIN = "--- Economic Calendar Filter ---";
-input bool   UseNewsFilter        = true; // Enable news filter
-input bool   NewsIncludeHigh      = true; // Include high-impact news
-input bool   NewsIncludeMedium    = true; // Include medium-impact news
-input bool   NewsIncludeLow       = false; // Include low-impact news
-input bool   NewsIncludeHolidays  = true; // Include holidays
-input bool   NewsFilterSymbolCurrency = true; // Limit to symbol currencies
-input int    NewsMinutesBefore    = 5; // Pause before news (minutes)
-input int    NewsMinutesAfter     = 5; // Resume after news (minutes)
-input bool   CloseOnNews          = false; // Close positions for news
+input bool UseNewsFilter = true; // Pause new entries around economic calendar events
+input bool NewsIncludeHigh = true; // Block around high-impact events
+input bool NewsIncludeMedium = true; // Block around medium-impact events
+input bool NewsIncludeLow = false; // Block around low-impact events
+input bool NewsIncludeHolidays = true; // Block around bank/market holidays
+input bool NewsFilterSymbolCurrency = true; // Filter events to only currencies in the traded symbol
+input int  NewsMinutesBefore = 5; // Minutes before news event to block entries
+input int  NewsMinutesAfter = 5; // Minutes after news event before resuming entries
+input bool CloseOnNews = false; // Close open positions when a filtered news window starts
 
-sinput string DIV_NEWS_VISUAL = "--- News Visuals ---";
-input bool   ShowNewsLines        = true; // Draw news lines
-input color  NewsColorHigh        = (color)255; // High-impact color
-input color  NewsColorMed         = (color)42495; // Medium-impact color
-input color  NewsColorLow         = (color)65535; // Low-impact color
-input color  NewsColorHoliday     = (color)16777215; // Holiday color
-input ENUM_LINE_STYLE NewsLineStyle = STYLE_DASHDOTDOT; // News line style
-input bool   NewsWindowColorEnable = true; // Tint chart during news window
-input color  NewsWindowColor      = (color)16711935; // News window color
 
-// === 10. Recovery, Grid & Stacking ===
-input group "=== 10. Recovery, Grid & Stacking ==="
-sinput string DIV_GRID_CORE = "--- Grid/Zone Core ---";
-input ENUM_RISK_MODE RiskMode     = RISK_MODE_GRID;    // Recovery mode
-input ENUM_GRID_STRATEGY GridStrategy = GRID_STRAT_AGGRESSIVE; // Grid strategy
-input bool   UseDynamicProfitScaling = true;           // Dynamic profit scaling
-input double GridTP_Amount        = 2.0; // Grid target profit ($)
-input double GridImpulseATR       = 2.0; // Phase 1 distance (ATR)
-input double GridTransitionDist   = 1.0; // Phase 2 distance (ATR)
+// ============================================================================
+// === 11. Account Limits & Circuit Breakers ===
+// ============================================================================
+input group "=== 11. Account Limits & Circuit Breakers ==="
 
-sinput string DIV_GRID_AGGR = "--- Aggressive Grid Mode ---";
-input ENUM_GRID_DISTANCE_TYPE GridAggressiveDistType = GRID_DIST_ATR; // Distance unit
-input double GridAggressiveRecovDist = 2.0; // Base recovery distance
-input double GridAggressiveRecovMult = 1.5; // Distance multiplier
+sinput string DIV_MONEY_LIMITS = "--- Hard Money & Equity Limits ---";
+input double                  GlobalTP_Amount = 0.0; // Floating profit ($) across bot trades to close all (0 = off)
+input double                  GlobalSL_Amount = 0.0; // Floating loss ($) across bot trades to close all (0 = off)
+input bool                    UseAccountLimits = true; // Enable % equity profit/loss circuit breakers
+input double                  AccountProfitLimitPct = 10.0; // Close all & stop/cooldown when equity rises by (%)
+input double                  AccountLossLimitPct = 1.0; // Close & stop/cooldown when equity drops by (%)
+input ENUM_ACCOUNT_LOSS_SCOPE AccountLossScope = ACCOUNT_LOSS_PER_SYMBOL; // Evaluate loss cap account-wide or per symbol
+input bool                    RestartAfterLimit = true; // Automatically resume after cooldown when a limit is hit
+input int                     AccountLimitCooldownMinutes = 2; // Cooldown duration (minutes) before restarting
 
-sinput string DIV_GRID_CONS = "--- Conservative Grid Mode ---";
-input ENUM_GRID_DISTANCE_TYPE GridTransitionType = GRID_DIST_ATR; // Transition distance unit
-input double GridStakeMultiplier  = 2.0; // Stake multiplier per level
-input int    GridStakeStartLevel  = 1; // Stake start level
-input double GridMaxStake         = 0.0; // Max stake (0 = no limit)
+sinput string DIV_PERF_FILTER = "--- Trade Count & Performance Breakers ---";
+input ENUM_FILTER_RESET FilterResetMode = FILTER_RESET_DAILY; // When win/loss/streak counters reset (Daily or Session)
+input int               Filter_MaxOpenTrades = 0; // Max concurrent open trades allowed (0 = unlimited)
+input bool              Filter_GlobalTradeCount = true; // Count max open trades across whole account vs per symbol
+input bool              InpGridZoneRecycleSmallestAtMaxTrades = false; // Grid/Zone: close smallest trade to free a slot at max trades
+input int               Filter_MaxWins = 0; // Stop trading after N wins in period (0 = off)
+input int               Filter_MaxLosses = 0; // Stop trading after N losses in period (0 = off)
+input int               Filter_MaxWinStreak = 0; // Stop trading after N consecutive wins (0 = off)
+input int               Filter_MaxLossStreak = 0; // Stop trading after N consecutive losses (0 = off)
+input double            Filter_MaxPctLoss = 0.0; // Stop trading if session drawdown reaches % (0 = off)
+input double            Filter_MaxPctGain = 0.0; // Stop trading if session gain reaches % (0 = off)
+input int               Filter_BlockWins = 0; // Max wins allowed per trading block/window (0 = off)
+input int               Filter_BlockLosses = 0; // Max losses allowed per trading block/window (0 = off)
 
-sinput string DIV_GRID_DIST = "--- Grid Distances ---";
-input ENUM_GRID_DISTANCE_TYPE GridDistanceType = GRID_DIST_ATR; // Grid spacing unit
-input double GridDistance         = 5.0; // Base grid spacing
-input double GridMultiplier       = 1.5; // Grid spacing multiplier
-input int    GridDistanceStartLevel = 1; // Distance multiplier start level
-input double MinGridDistance      = 20.0; // Min grid spacing (points)
-input double MaxGridDistance      = 20000.0; // Max grid spacing (points)
+sinput string DIV_VELOCITY_PAUSE = "--- Tick Velocity Pause ---";
+input bool InpUseVelocityPause = true; // Pause new entries during extreme tick bursts
+input int  InpVelocityTicksPerSec = 80; // Tick rate threshold (ticks/sec) that triggers pause
+input int  InpVelocityPauseSeconds = 10; // Pause duration (seconds) after a velocity spike
 
-sinput string DIV_GRID_LOTS = "--- Grid Lot Sizing ---";
-input bool   UseGridLotPerEquity  = false; // Use lot-per-equity model
-input double GridLot_Per_Equity_Size = 0.01; // Lots per balance step
-input double GridLot_Per_Equity_Step = 10000.0; // Balance step size
-input ENUM_RISK_TYPE GridRiskType = RISK_FIXED_MONEY; // Fallback risk model
-input double GridRiskPercent      = 0.2; // Fallback risk percent
-input double GridFixedLot         = 0.01; // Fallback fixed lot
-input double GridRiskMoney        = 10.0; // Fallback fixed money risk
-input bool   GridCloseOnTP        = false; // Close grid at target
 
-sinput string DIV_ZONE_RECOV = "--- Zone Recovery ---";
-input ENUM_ZONE_GAP_TYPE ZoneGapType = ZONE_GAP_ATR; // Zone gap unit
-input double ZoneTP_Amount        = 2.0; // Zone target profit ($)
-input double ZoneGapPoints        = 50.0; // Zone gap (points)
-input double ZoneGapATR           = 5.0; // Zone gap (ATR)
-input double ZoneTargetMult       = 2.0; // Target distance multiplier
-input double ZoneImpulseATR       = 2.0; // Phase 1 distance (ATR)
-input double ZoneTransitionDist   = 2.0; // Phase 2 distance (ATR)
-input bool   ZoneCloseOnTP        = false; // Close zone at target
+// ============================================================================
+// === 12. Hedge Bridge: Master Settings ===
+// ============================================================================
+input group "=== 12. Hedge Bridge: Master Settings ==="
 
-sinput string DIV_DYN_STAKE = "--- Dynamic Staking ---";
-input bool   UseDynamicStake      = false; // Enable dynamic stake sizing
-input double EquityThreshold      = 2.0; // Equity change threshold (%)
-input double StakeMultiplier      = 2.0; // Stake multiplier
-input double MaxStakeMultiplier   = 20.0; // Max stake multiplier
-input double lotCap               = 50.0; // Lot cap multiplier
+sinput string DIV_BRIDGE_COMMS = "--- Master Channel & IPC Bridge ---";
+input string InpHedgeChannel = "HEDGE_A"; // Shared bridge channel ID (must match Slave_InpChannelName)
+input string InpSignalPrefix = "Signal"; // File prefix for legacy file-based signal queue
+input bool   InpV3_EnableSQLiteBridge = true; // Use SQLite IPC database for Master<->Slave communication
+input string InpV3_SQLitePath = "MultiBotPro_v3.db"; // Shared SQLite database filename (Common Files)
+input bool   InpV3_AsyncHandshake = true; // Non-blocking async Slave approval handshake before entry
+input int    InpV3_HandshakeTimeoutMs = 3000; // Max wait for Slave proposal approval (ms)
+input int    InpV3_HandshakePollMs = 100; // Polling interval while waiting for Slave reply (ms)
+input int    InpV3_AsyncExecTimeoutSec = 5; // Timeout for async execution completion (seconds)
+input int    InpV3_PauseCooldownMinutes = 2; // Cooldown after bridge stop/pause event (minutes)
+input int    InpV3_SpreadCheckMs = 1000; // Spread check cadence on Master bridge (ms)
+input int    InpV3_HeartbeatIntervalMs = 1000; // Master state publish interval to Slave (ms)
+input int    InpSlaveMirrorGraceSec = 60; // Grace window (s) for Slave mirror reconciliation before alerting
 
-sinput string DIV_STACK_MODE = "--- Stack Mode ---";
-input bool   StackMode            = true; // Enable stack mode
-input int    StackStart           = 1; // Stack start level
-input double StackInitial         = 1.0; // Initial stack multiplier
-input double StackBoost           = 0.25; // Stack boost per level
-input double MinStackMultiplier   = 0.1; // Min stack multiplier
-input double MaxStackMultiplier   = 64.0; // Max stack multiplier
+sinput string DIV_HEDGE_MAIN = "--- Master Account Drawdown & Target Limits ---";
+input ENUM_RISK_MODE_MASTER InpMasterRiskMode = RISK_TRAILING; // Master risk mode: Static drawdown or Trailing max loss
+input double                InpStartingBalance = 5000.0; // Reference starting balance for risk % math (0 = auto equity)
+input double                InpMasterRisk = 1000.0; // Max Master risk ($) when InpMasterRiskMode = Static
+input double                InpTrailPercent = 10.0; // Max Master risk (% of starting base) when InpMasterRiskMode = Trailing
+input ENUM_TRAIL_BASE       InpTrailBase = TRAIL_EQUITY; // Trailing high-water mark basis (Balance, Equity, or Max)
+input double                InpMasterTargetProfit = 800.0; // Master account target profit ($)
+input double                InpMasterDailyLoss = 300.0; // Master daily loss limit ($)
+input double                InpMasterDailyProfit = 400.0; // Master daily profit target ($)
+input double                InpSlaveGain = 100.0; // Target Slave account hedge gain ($) used for Slave lot ratio
 
-// === 11. Grid Pruning (FIFO) ===
-input group "=== 11. Grid Pruning (FIFO) ==="
-sinput string DIV_PRUNE_CORE = "--- Pruning Engine ---";
-input bool   UseGridPruning       = false; // Enable pruning
-input ENUM_PRUNING_STYLE PruningStyle = PRUNING_SOFT; // Pruning style
-input int    PruningLevel         = 5; // Start pruning after level
-input bool   UsePruningRecovery   = false; // Recover pruned losses
-input double PruningRecovPercent  = 25.0; // Recovery percent per cycle
+sinput string DIV_SMART_HEDGE = "--- Smart Hedge Auto-Release ---";
+input bool InpEnableSmartHedge = false; // Close/release Slave hedge after 2nd protected SL move on Master
 
-// === 12. Circuit Breakers & Limits ===
-input group "=== 12. Circuit Breakers & Limits ==="
-sinput string DIV_PERF_FILTER = "--- Performance Breakers ---";
-input ENUM_FILTER_RESET FilterResetMode = FILTER_RESET_DAILY; // Counter reset mode
-input int    Filter_MaxOpenTrades = 2; // Max open trades
-input bool   Filter_GlobalTradeCount = false; // Use global trade count
-input bool   InpGridZoneRecycleSmallestAtMaxTrades = false; // Grid/zone: close smallest sequence trade when max open trades is reached
-input int    Filter_MaxWins       = 0; // Max wins
-input int    Filter_MaxLosses     = 0; // Max losses
-input int    Filter_MaxWinStreak  = 0; // Max win streak
-input int    Filter_MaxLossStreak = 0; // Max loss streak
-input double Filter_MaxPctLoss    = 0.0; // Max session loss (%)
-input double Filter_MaxPctGain    = 0.0; // Max session gain (%)
-input int    Filter_BlockWins     = 0; // Max wins per block
-input int    Filter_BlockLosses   = 0; // Max losses per block
 
-sinput string DIV_MONEY_LIMITS = "--- Hard Money Limits ---";
-input double GlobalTP_Amount      = 0.0; // Global take profit ($)
-input double GlobalSL_Amount      = 0.0; // Global stop loss ($)
-input bool   UseAccountLimits     = true; // Enable equity limits
-input double AccountProfitLimitPct = 1.0; // Account profit cap (%)
-input double AccountLossLimitPct  = 2.5; // Account loss cap (%)
-input bool   RestartAfterLimit    = true; // Restart after limit hit
-input int    AccountLimitCooldownMinutes = 2; // Cooldown (minutes)
+// ============================================================================
+// === 13. Hedge Bridge: Slave Settings ===
+// ============================================================================
+input group "=== 13. Hedge Bridge: Slave Settings ==="
 
-// === 13. Engine, Bridge & Integrations ===
-input group "=== 13. Engine, Bridge & Integrations ==="
-sinput string DIV_OP_MODE = "--- Core Engine ---";
-input ENUM_OP_MODE OperationMode = MODE_MIXED; // Operation mode
-input bool ForceTimerExecution = false; // Force timer-driven execution
-#define InpCustomTimeSeconds ((InpCustomTimeUseSeconds) ? (InpCustomTimeValue) : ((InpCustomTimeValue) * 60))
-#define InpHeikenRenkoPoints InpHeikenRenkoBlockSizePoints
-#define InpShowSyntheticVisuals false
-#define InpCustomNameTag ""
+sinput string DIV_SLAVE_CORE = "--- Slave Channel, Identity & Clock ---";
+input string Slave_InpChannelName = "HEDGE_A"; // Shared bridge channel ID (must match Master InpHedgeChannel)
+input string Slave_InpSymbolMap = ""; // Symbol translation map (e.g. "USTEC=NAS100,EURUSD=EURUSD.pro")
+input long   Slave_InpSlaveMagic = 123456; // Magic number for Slave hedge orders
+input int    Slave_InpHeartbeat = 250; // Slave timer cadence (ms, clamped >= 100ms)
+input int    Slave_FailsafeTimeoutSeconds = 30; // Stale Master heartbeat failsafe timeout (seconds)
+input int    Slave_InpNYManualShift = 2; // Slave New York timezone shift (hours)
 
-sinput string DIV_TIMEZONE = "--- Timezone Adjustments ---";
-input int InpServerGMTOffset  = 2; // Server GMT offset
-input int InpNYManualShift    = 0; // New York manual shift
+sinput string DIV_SLAVE_SQLITE = "--- Slave IPC Bridge ---";
+input bool   Slave_InpV3_EnableSQLiteBridge = true; // Read Master signals/state via SQLite bridge
+input bool   Slave_InpV3_EnableFileFallback = true; // Fall back to Common/Files binary IPC if SQLite unavailable
+input string Slave_InpV3_SQLitePath = "MultiBotPro_v3.db"; // SQLite bridge database filename (must match Master)
 
-sinput string DIV_BRIDGE_COMMS = "--- Communication Bridge ---";
-input string InpSignalPrefix      = "Signal"; // Signal prefix
-input string InpHedgeChannel      = "HEDGE_A"; // Hedge channel name
+sinput string DIV_SLAVE_HEDGE = "--- Slave Hedge Sizing & Symbol Limits ---";
+input double Slave_InpEstCommCost = 8.0; // Estimated round-trip commission per lot ($) factored into Slave sizing
+input int    Slave_InpMaxConcurrentSymbols = 0; // Max simultaneously hedged symbols on Slave (0 = unlimited)
+input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Restrict Slave to a single active symbol near account limits
 
-sinput string DIV_BRIDGE_V3     = "--- Bridge V3 Runtime ---";
-input bool   InpV3_EnableSQLiteBridge = true; // Use SQLite IPC
-input string InpV3_SQLitePath    = "MultiBotPro_v3.db"; // SQLite file name
-input bool   InpV3_AsyncHandshake = true; // Async handshake
-input int    InpV3_HandshakeTimeoutMs = 3000; // Handshake timeout (ms)
-input int    InpV3_HandshakePollMs = 100; // Handshake poll (ms)
-input int    InpV3_AsyncExecTimeoutSec = 5; // Async execution timeout (s)
-input int    InpV3_PauseCooldownMinutes = 2; // Pause cooldown (minutes)
-input int    InpV3_SpreadCheckMs = 1000; // Spread check cadence (ms)
-input int    InpV3_HeartbeatIntervalMs = 1000; // Bridge heartbeat (ms)
-input int    InpSlaveMirrorGraceSec = 60; // Slave mirror grace period (s)
 
-// === 13B. Diagnostics ===
-input group "=== 13B. Diagnostics ==="
-sinput string DIV_LOG_TIERS = "--- Journal Print Tiers ---";
-input bool   InpLogCritical = true; // Tier 1: critical/safety/failure prints
-input bool   InpLogImportant = true; // Tier 2: operational/trade lifecycle prints
-input bool   InpLogDebug = true; // Tier 3: debug/trace/noisy prints
+// ============================================================================
+// === 14. Price Engine & Synthetic Charts ===
+// ============================================================================
+input group "=== 14. Price Engine & Synthetic Charts ==="
 
-sinput string DIV_HEDGE_MAIN = "--- Risk Limits ---";
-input ENUM_RISK_MODE_MASTER InpMasterRiskMode = RISK_TRAILING; // Master risk mode
-input double   InpMasterRisk       = 1000.0; // Max master risk
-input double   InpMasterTargetProfit = 800.0; // Master target profit
-input double   InpMasterDailyLoss  = 300.0; // Daily loss limit
-input double   InpMasterDailyProfit= 400.0; // Daily profit target
-input double   InpStartingBalance  = 5000.0; // Starting balance (0 = auto)
-input double   InpSlaveGain        = 100.0; // Slave gain target
+sinput string DIV_DATA_ENGINE = "--- Price Feed Mode ---";
+input ENUM_MBP_DATA_MODE InpDataMode = MBP_DATA_LIVE; // Analysis feed: live, Heiken Ashi, custom time, or Renko V3
+input int                InpSyntheticPumpIntervalMs = 100; // Synthetic tick-replay pump cadence (ms, 0 = every cycle)
 
-sinput string DIV_HEDGE_TRAIL = "--- Trailing Stop Settings ---";
-input double   InpTrailPercent     = 10.0; // Trailing percent
-input ENUM_TRAIL_BASE InpTrailBase = TRAIL_EQUITY; // Trailing base
-input bool     InpEnableSmartHedge = false; // Release slave hedge after second protected SL move
+sinput string DIV_DATA_CUSTOM_TIME = "--- Custom Time Bars ---";
+input int    InpCustomTimeValue = 45; // Custom bar duration value
+input bool   InpCustomTimeUseSeconds = true; // Interpret InpCustomTimeValue as seconds (false = minutes)
+input int    InpCustomTimeHistoryDays = 5; // Days of history to build for custom-time charts
+input string InpCustomTimeSuffix = "CT"; // Custom symbol suffix for custom-time charts
+input group "Renko V3"
+input ENUM_MBP_RENKO_V3_SIZE InpRenkoV3Sizing = MBP_RENKO_V3_ATR_PERCENT;
+input double InpRenkoV3Size = 2.0;
+input ENUM_TIMEFRAMES InpRenkoV3ATRTimeframe = PERIOD_D1;
+input int InpRenkoV3ATRPeriod = 14;
+input int InpRenkoV3HistoryDays = 5;
+input datetime InpRenkoV3FixedStart = 0; // Zero uses the lookback in days
+input bool InpRenkoV3TickHistory = false;
+input bool InpRenkoV3ForceRebuild = false;
+input bool InpRenkoV3Wicks = false;
+input bool InpRenkoV3Preview = true;
 
-sinput string DIV_SHADOW_AI = "--- AI Configuration ---";
-input bool   InpEnableShadowMaster = true; // Enable Shadow Master
-input int    InpShadowMasterCycleHours = 6; // Shadow refresh interval (hours)
-input string InpShadowConfigName   = "ShadowConfig"; // Shadow config prefix
+string MBP_RenkoV3CheckpointPath(const string output, const int history_days)
+{
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   for(int i = 0; i < StringLen(server); ++i)
+   {
+      const ushort ch = StringGetCharacter(server, i);
+      if(!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '-'))
+         StringSetCharacter(server, i, '_');
+   }
+   return StringFormat("RenkoV3_%I64d_%s_%s_%d_%s_%d_%d_%d_%d_%d_%I64d.bin",
+                       AccountInfoInteger(ACCOUNT_LOGIN), server, output,
+                       (int)InpRenkoV3Sizing, DoubleToString(InpRenkoV3Size, 8),
+                       (int)InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod,
+                       history_days, (int)InpRenkoV3TickHistory, (int)InpRenkoV3Wicks,
+                       (long)InpRenkoV3FixedStart);
+}
 
-// === 14. Visuals, UX & Defensive Filters ===
-input group "=== 14. Visuals, UX & Defensive Filters ==="
-sinput string DIV_DASHBOARD = "--- Dashboard Visuals ---";
-input bool   ShowDashboard        = true; // Show dashboard
-input bool   InpLiveDragging      = false; // Live drag dashboard
-input bool   InpOpaquePanel       = false; // Opaque panel blocks chart objects behind it
-input int    InpSyntheticPumpIntervalMs = 100; // Synthetic update cadence (ms, 0 = every cycle)
-input bool   ShowBoxLines         = true; // Show box lines
-input int    BoxLines_History     = 200; // Box-line history bars
-input color  BoxLines_ColorHigh   = (color)32768; // High box-line color
-input color  BoxLines_ColorLow    = (color)255; // Low box-line color
-input int    BoxLines_Width       = 1; // Box-line width
-input ENUM_LINE_STYLE BoxLines_Style = STYLE_DASHDOTDOT; // Box-line style
+sinput string DIV_DATA_HEIKEN_ASHI = "--- Heiken Ashi ---";
+input string InpHeikenAshiSuffix = "HA"; // Custom symbol suffix for Heiken Ashi charts
+input int    InpHeikenAshiHistoryDays = 5; // Days of history to build for Heiken Ashi charts
 
-sinput string DIV_INDICATOR_VISUALS = "--- Indicator Overlays ---";
-input bool   InpShowIndicatorOverlay = true; // Show indicator overlay
-input bool   InpOverlayUseChartSymbol = true; // Overlay source uses chart symbol
-input bool   InpShowMA1Overlay      = false; // Show MA1 overlay
-input color  InpMA1OverlayColor     = (color)65280; // MA1 color
-input ENUM_LINE_STYLE InpMA1OverlayStyle = STYLE_SOLID; // MA1 style
-input int    InpMA1OverlayWidth     = 1; // MA1 width
-input bool   InpShowMA2Overlay      = false; // Show MA2 overlay
-input color  InpMA2OverlayColor     = (color)32768; // MA2 color
-input ENUM_LINE_STYLE InpMA2OverlayStyle = STYLE_SOLID; // MA2 style
-input int    InpMA2OverlayWidth     = 1; // MA2 width
-input bool   InpShowMA3Overlay      = true; // Show MA3 overlay
-input color  InpMA3OverlayColor     = (color)16711680; // MA3 color
-input ENUM_LINE_STYLE InpMA3OverlayStyle = STYLE_SOLID; // MA3 style
-input int    InpMA3OverlayWidth     = 1; // MA3 width
-input bool   InpShowMA4Overlay      = true; // Show MA4 overlay
-input color  InpMA4OverlayColor     = (color)2330219; // MA4 color
-input ENUM_LINE_STYLE InpMA4OverlayStyle = STYLE_SOLID; // MA4 style
-input int    InpMA4OverlayWidth     = 2; // MA4 width
-input bool   InpShowMA5Overlay      = false; // Show MA5 overlay
-input color  InpMA5OverlayColor     = (color)255; // MA5 color
-input ENUM_LINE_STYLE InpMA5OverlayStyle = STYLE_SOLID; // MA5 style
-input int    InpMA5OverlayWidth     = 2; // MA5 width
-input bool   InpShowVWAP1Overlay    = false; // Show VWAP1 overlay
-input color  InpVWAP1OverlayColor   = (color)16776960; // VWAP1 color
-input ENUM_LINE_STYLE InpVWAP1OverlayStyle = STYLE_DASHDOT; // VWAP1 style
-input int    InpVWAP1OverlayWidth   = 2; // VWAP1 width
-input bool   InpShowVWAP3Overlay    = true; // Show VWAP3 overlay
-input color  InpVWAP3OverlayColor   = (color)55295; // VWAP3 color
-input ENUM_LINE_STYLE InpVWAP3OverlayStyle = STYLE_SOLID; // VWAP3 style
-input int    InpVWAP3OverlayWidth   = 2; // VWAP3 width
-input bool   InpShowVWAPHighOverlay = true; // Show high VWAP overlay
-input color  InpVWAPHighOverlayColor = (color)16711935; // High VWAP color
-input ENUM_LINE_STYLE InpVWAPHighOverlayStyle = STYLE_DOT; // High VWAP style
-input int    InpVWAPHighOverlayWidth = 1; // High VWAP width
-input bool   InpShowVWAPLowOverlay  = true; // Show low VWAP overlay
-input color  InpVWAPLowOverlayColor = (color)16711935; // Low VWAP color
-input ENUM_LINE_STYLE InpVWAPLowOverlayStyle = STYLE_DOT; // Low VWAP style
-input int    InpVWAPLowOverlayWidth = 1; // Low VWAP width
-input bool   InpShowVWAPCloud       = false; // Show VWAP cloud
-input color  InpVWAPCloudColor      = (color)16775408; // VWAP cloud color
-input bool   InpShowIndicatorOverlayLabels = true; // Show overlay labels
-input int    InpIndicatorOverlayLabelOffsetPts = 100; // Label offset (points)
-input int    InpIndicatorOverlayLabelShiftBars = 3; // Label shift (bars)
-input int    InpIndicatorOverlayLabelFontSize = 9; // Label font size
+
+// ============================================================================
+// === 15. Visuals, Dashboard & Chart Overlays ===
+// ============================================================================
+input group "=== 15. Visuals, Dashboard & Chart Overlays ==="
+
+sinput string DIV_DASHBOARD = "--- Dashboard & Visual Refresh ---";
+input bool ShowDashboard = true; // Display the interactive EA dashboard on chart
+input bool InpShowWorkerPanels = false; // Show panels on spawned coordinator worker charts
+input bool InpLiveDragging = true; // Move the full panel live while dragging
+input bool InpOpaquePanel = true; // Make panel opaque so chart objects behind it don't bleed through
+input bool InpRefreshVisualsPerBar = true; // Refresh overlays, box levels, and visuals once per bar (saves CPU)
+
+sinput string DIV_BOX_VISUALS = "--- Swing Box Lines ---";
+input bool            ShowBoxLines = true; // Draw swing high/low box lines on the chart
+input int             BoxLines_History = 2000; // Max historical bars scanned when drawing box lines
+input color           BoxLines_ColorHigh = 32768; // Upper swing box line color
+input color           BoxLines_ColorLow = 255; // Lower swing box line color
+input int             BoxLines_Width = 1; // Swing box line width
+input ENUM_LINE_STYLE BoxLines_Style = STYLE_DASHDOTDOT; // Swing box line style
+
+sinput string DIV_NEWS_VISUAL = "--- News Chart Visuals ---";
+input bool            ShowNewsLines = true; // Draw vertical event lines for economic news
+input color           NewsColorHigh = 255; // High-impact news line color
+input color           NewsColorMed = 42495; // Medium-impact news line color
+input color           NewsColorLow = 65535; // Low-impact news line color
+input color           NewsColorHoliday = 16777215; // Bank holiday line color
+input ENUM_LINE_STYLE NewsLineStyle = STYLE_DASHDOTDOT; // News vertical line style
+input bool            NewsWindowColorEnable = true; // Shade chart background during active news pause window
+input color           NewsWindowColor = 16711935; // News blackout window shading color
+
+sinput string DIV_OVERLAY_GENERAL = "--- Indicator Overlays: General & Labels ---";
+input bool InpShowIndicatorOverlay = false; // Master toggle for MA and VWAP chart overlays
+input bool InpOverlayUseChartSymbol = true; // Draw overlays using current chart symbol instead of focus symbol
+input bool InpShowIndicatorOverlayLabels = true; // Show text labels next to overlay lines
+input int  InpIndicatorOverlayLabelOffsetPts = 100; // Vertical label offset from line (points)
+input int  InpIndicatorOverlayLabelShiftBars = 3; // Horizontal label shift right of latest bar (bars)
+input int  InpIndicatorOverlayLabelFontSize = 9; // Overlay label font size
+
+sinput string DIV_OVERLAY_MA = "--- Indicator Overlays: Moving Averages (MA1-MA5) ---";
+input bool            InpShowMA1Overlay = false; // Show MA1 line on chart
+input color           InpMA1OverlayColor = 65280; // MA1 line color
+input ENUM_LINE_STYLE InpMA1OverlayStyle = STYLE_SOLID; // MA1 line style
+input int             InpMA1OverlayWidth = 1; // MA1 line width
+input bool            InpShowMA2Overlay = false; // Show MA2 line on chart
+input color           InpMA2OverlayColor = 32768; // MA2 line color
+input ENUM_LINE_STYLE InpMA2OverlayStyle = STYLE_SOLID; // MA2 line style
+input int             InpMA2OverlayWidth = 1; // MA2 line width
+input bool            InpShowMA3Overlay = true; // Show MA3 line on chart
+input color           InpMA3OverlayColor = 16711680; // MA3 line color
+input ENUM_LINE_STYLE InpMA3OverlayStyle = STYLE_SOLID; // MA3 line style
+input int             InpMA3OverlayWidth = 1; // MA3 line width
+input bool            InpShowMA4Overlay = true; // Show MA4 line on chart
+input color           InpMA4OverlayColor = 2330219; // MA4 line color
+input ENUM_LINE_STYLE InpMA4OverlayStyle = STYLE_SOLID; // MA4 line style
+input int             InpMA4OverlayWidth = 2; // MA4 line width
+input bool            InpShowMA5Overlay = false; // Show MA5 line on chart
+input color           InpMA5OverlayColor = 255; // MA5 line color
+input ENUM_LINE_STYLE InpMA5OverlayStyle = STYLE_SOLID; // MA5 line style
+input int             InpMA5OverlayWidth = 2; // MA5 line width
+
+sinput string DIV_OVERLAY_VWAP = "--- Indicator Overlays: VWAP & Cloud ---";
+input bool            InpShowVWAP1Overlay = false; // Show Continuous VWAP (VWAP1) line
+input color           InpVWAP1OverlayColor = 16776960; // VWAP1 line color
+input ENUM_LINE_STYLE InpVWAP1OverlayStyle = STYLE_DASHDOT; // VWAP1 line style
+input int             InpVWAP1OverlayWidth = 2; // VWAP1 line width
+input bool            InpShowVWAP3Overlay = true; // Show Session VWAP (VWAP3) line
+input color           InpVWAP3OverlayColor = 55295; // VWAP3 line color
+input ENUM_LINE_STYLE InpVWAP3OverlayStyle = STYLE_SOLID; // VWAP3 line style
+input int             InpVWAP3OverlayWidth = 2; // VWAP3 line width
+input bool            InpShowVWAPHighOverlay = true; // Show Anchored High VWAP line
+input color           InpVWAPHighOverlayColor = 16711935; // Anchored High VWAP line color
+input ENUM_LINE_STYLE InpVWAPHighOverlayStyle = STYLE_DOT; // Anchored High VWAP line style
+input int             InpVWAPHighOverlayWidth = 1; // Anchored High VWAP line width
+input bool            InpShowVWAPLowOverlay = true; // Show Anchored Low VWAP line
+input color           InpVWAPLowOverlayColor = 16711935; // Anchored Low VWAP line color
+input ENUM_LINE_STYLE InpVWAPLowOverlayStyle = STYLE_DOT; // Anchored Low VWAP line style
+input int             InpVWAPLowOverlayWidth = 1; // Anchored Low VWAP line width
+input bool            InpShowVWAPCloud = false; // Fill shaded cloud between High and Low Anchored VWAPs
+input color           InpVWAPCloudColor = 16775408; // Anchored VWAP cloud fill color
+
+
+// ============================================================================
+// === 16. Alerts, Logging & System Engine ===
+// ============================================================================
+input group "=== 16. Alerts, Logging & System Engine ==="
 
 sinput string DIV_NOTIFICATIONS = "--- Notifications ---";
-input bool   EnableAlerts         = true; // Popup alerts
-input bool   EnableEmailAlerts    = true; // Email alerts
-input bool   EnablePushAlerts     = true; // Push alerts
+input bool EnableAlerts = true; // Show MetaTrader popup alerts on trade/risk events
+input bool EnableEmailAlerts = true; // Send email notifications (requires MT5 email setup)
+input bool EnablePushAlerts = true; // Send mobile push notifications (requires MetaQuotes ID)
 
-sinput string VELOCITY_PAUSE      = "--- Velocity Pausing ---";
-input bool   InpUseVelocityPause  = true; // Enable velocity pause
-input int    InpVelocityTicksPerSec = 80; // Pause trigger (ticks/sec)
-input int    InpVelocityPauseSeconds = 10; // Pause length (seconds)
+sinput string DIV_LOG_TIERS = "--- Journal Logging & Diagnostics ---";
+input bool InpLogCritical = true; // Log Tier 1: critical errors, safety stops, and failures
+input bool InpLogImportant = true; // Log Tier 2: trade opens/closes, phase transitions, and key events
+input bool InpLogDebug = true; // Log Tier 3: verbose debug/trace diagnostics
+input bool InpLogEntrySignalDiagnostics = true; // Print per-bar indicator values and filter pass/fail reasons
 
-sinput string FRACTAL_GRID        = "--- Fractal Elastic Grid ---";
-input bool   InpUseFractalGrid    = true; // Enable fractal grid
-input int    InpHurstPeriod       = 30; // Hurst lookback
-input double InpHurstTrendingThreshold = 0.6; // Trending threshold
-input double InpHurstRangingThreshold  = 0.4; // Ranging threshold
-input double InpHurstStretchMult  = 1.5; // Trending stretch multiplier
-input double InpHurstContractMult = 0.8; // Ranging contract multiplier
-//+------------------------------------------------------------------+
-//|                                                                  |
-//+------------------------------------------------------------------+
+sinput string DIV_COORDINATOR_BACKEND = "--- Coordinator, Workers & Compute Backend ---";
+input bool                 InpEnableCoordinator = true; // Run current chart as coordinator & spawn per-symbol worker charts
+input int                  InpParallelMaxWorkerCharts = 8; // Max worker charts to spawn (extra symbols share last worker)
+input int                  InpParallelWorkerHeartbeatMs = 1000; // Worker heartbeat publish cadence (ms)
+input ENUM_COMPUTE_BACKEND InpPrimaryComputeBackend = COMPUTE_BACKEND_DLL; // Compute engine: C++ DLL, Python AI, or Native MQL5
+input bool                 InpAutoFailoverToPython = true; // Fall back to Python backend if primary DLL fails
+input bool                 ForceTimerExecution = false; // Run trading loop on timer instead of OnTick (useful in low-tick tests)
+
+sinput string DIV_SHADOW_AI = "--- Shadow Master AI Integration ---";
+input bool   InpEnableShadowMaster = true; // Enable Shadow Master dynamic AI parameter updates
+input int    InpShadowMasterCycleHours = 6; // How often Shadow Master refreshes AI parameters (hours)
+input string InpShadowConfigName = "ShadowConfig"; // Config file prefix for Shadow Master overrides
+
+// Derived/internal aliases retained outside the user-facing input layout.
+#define InpCustomTimeSeconds ((InpCustomTimeUseSeconds) ? (InpCustomTimeValue) : ((InpCustomTimeValue) * 60))
+#define InpShowSyntheticVisuals false
+#define InpCustomNameTag ""
 
 // --- NEW RESET GLOBALS ---
 bool IsPaused = false;
@@ -962,6 +1104,9 @@ int   G_TradeControlJobPhase = MBP_CONTROL_PHASE_IDLE;
 int   G_TradeControlJobCursor = 0;
 int   G_TradeControlJobSymbolIndex = -1;
 string G_TradeControlJobReason = "";
+string G_TradeControlJobTargetSymbol = "";
+bool   G_TradeControlJobPriorPaused = false;
+bool   G_ResetLeftOpenPositions = false;
 // -------------------------
 // --- THE REAL SYSTEM VARIABLES ---
 // The bot will use these G_ variables for all logic.
@@ -1023,9 +1168,10 @@ enum ENUM_PRICE_POSITION
 
 double ReferenceEquity = 0.0;
 
-void InitReferenceEquity()
+void InitReferenceEquity(const bool clearLossLocks)
 {
    ReferenceEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   ResetPerSymbolAccountLossBaselines(clearLossLocks);
 }
 
 string GetFastChartSwitchMarkerName()
@@ -1058,34 +1204,14 @@ ENUM_MBP_CHART_MODE MBP_DataModeToChartMode(ENUM_MBP_DATA_MODE mode)
 {
    switch(mode)
    {
-      case MBP_DATA_RENKO:
-      case MBP_DATA_MEDIAN_RENKO:
-      case MBP_DATA_TURBO_RENKO:
-      case MBP_DATA_HYBRID_RENKO:
-         return MBP_CHART_RENKO;
       case MBP_DATA_HEIKEN_ASHI:
          return MBP_CHART_HEIKEN_ASHI;
-      case MBP_DATA_HEIKEN_RENKO:
-         return MBP_CHART_HEIKEN_RENKO;
       case MBP_DATA_CUSTOM_TIME:
          return MBP_CHART_CUSTOM_TIME;
+      case MBP_DATA_RENKO_V3:
+         return MBP_CHART_RENKO_V3;
       default:
          return MBP_CHART_STANDARD;
-   }
-}
-
-ENUM_MBP_RENKO_FAMILY MBP_DataModeToRenkoFamily(ENUM_MBP_DATA_MODE mode)
-{
-   switch(mode)
-   {
-      case MBP_DATA_MEDIAN_RENKO:
-         return MBP_RENKO_MEDIAN;
-      case MBP_DATA_TURBO_RENKO:
-         return MBP_RENKO_TURBO;
-      case MBP_DATA_HYBRID_RENKO:
-         return MBP_RENKO_HYBRID;
-      default:
-         return MBP_RENKO_CLASSIC;
    }
 }
 
@@ -1094,25 +1220,13 @@ bool MBP_IsSyntheticDataMode(ENUM_MBP_DATA_MODE mode)
    return (mode != MBP_DATA_LIVE);
 }
 
-bool MBP_IsRenkoDataMode(ENUM_MBP_DATA_MODE mode)
-{
-   return (mode == MBP_DATA_RENKO ||
-           mode == MBP_DATA_MEDIAN_RENKO ||
-           mode == MBP_DATA_TURBO_RENKO ||
-           mode == MBP_DATA_HYBRID_RENKO);
-}
-
 string MBP_DataModeToText(ENUM_MBP_DATA_MODE mode)
 {
    switch(mode)
    {
-      case MBP_DATA_RENKO:        return "RENKO";
-      case MBP_DATA_MEDIAN_RENKO: return "MEDIAN_RENKO";
-      case MBP_DATA_TURBO_RENKO:  return "TURBO_RENKO";
-      case MBP_DATA_HYBRID_RENKO: return "HYBRID_RENKO";
       case MBP_DATA_HEIKEN_ASHI:  return "HEIKEN_ASHI";
-      case MBP_DATA_HEIKEN_RENKO: return "HEIKEN_RENKO";
       case MBP_DATA_CUSTOM_TIME:  return "CUSTOM_TIME";
+      case MBP_DATA_RENKO_V3:     return "RENKO_V3";
       default:                    return "LIVE";
    }
 }
@@ -1127,13 +1241,9 @@ ENUM_MBP_DATA_MODE MBP_DashboardModeAtCursor(const int cursor)
    switch(cursor)
    {
       case 1: return MBP_DATA_LIVE;
-      case 2: return MBP_DATA_RENKO;
-      case 3: return MBP_DATA_MEDIAN_RENKO;
-      case 4: return MBP_DATA_TURBO_RENKO;
-      case 5: return MBP_DATA_HYBRID_RENKO;
-      case 6: return MBP_DATA_HEIKEN_ASHI;
-      case 7: return MBP_DATA_HEIKEN_RENKO;
-      case 8: return MBP_DATA_CUSTOM_TIME;
+      case 2: return MBP_DATA_HEIKEN_ASHI;
+      case 3: return MBP_DATA_CUSTOM_TIME;
+      case 4: return MBP_DATA_RENKO_V3;
       default: return InpDataMode;
    }
 }
@@ -1184,7 +1294,7 @@ string ResolveManagedAnalysisSymbol(const int symbolIndex)
 
 void SaveFastChartSwitchDashboardState()
 {
-   int handle = FileOpen(GetFastChartSwitchStateFileName(), FILE_COMMON|FILE_WRITE|FILE_BIN);
+   int handle = FileOpen(GetFastChartSwitchStateFileName(), FILE_WRITE|FILE_BIN);
    if(handle == INVALID_HANDLE)
       return;
 
@@ -1202,10 +1312,10 @@ void SaveFastChartSwitchDashboardState()
 void RestoreFastChartSwitchDashboardState()
 {
    string fileName = GetFastChartSwitchStateFileName();
-   if(!FileIsExist(fileName, FILE_COMMON))
+   if(!FileIsExist(fileName))
       return;
 
-   int handle = FileOpen(fileName, FILE_COMMON|FILE_READ|FILE_BIN);
+   int handle = FileOpen(fileName, FILE_READ|FILE_BIN);
    if(handle == INVALID_HANDLE)
       return;
 
@@ -1228,7 +1338,7 @@ void RestoreFastChartSwitchDashboardState()
    Panel_IsModifying = false;
    Panel_SelectedTicket = 0;
 
-   FileDelete(fileName, FILE_COMMON);
+   FileDelete(fileName);
 }
 
 void ResetDashboardHeartbeat()
@@ -1239,7 +1349,7 @@ void ResetDashboardHeartbeat()
 
 void EnsureMasterDashboardReady(const bool forceRebuild = false)
 {
-   if(!ShowDashboard)
+   if(!DashboardEnabledForThisChart())
       return;
 
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
@@ -1273,6 +1383,51 @@ bool HasManagedBotPositionsGlobal()
    }
 
    return false;
+}
+
+bool CloseAllBotPositionsForSymbol(const string symbol, const string reason)
+{
+   if(symbol == "")
+      return true;
+
+   string targetSymbol = GetBaseSymbol(symbol);
+   int closeRequests = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      if(GetBaseSymbol(PositionGetString(POSITION_SYMBOL)) != targetSymbol ||
+         !IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         continue;
+
+      string execSymbol = PositionGetString(POSITION_SYMBOL);
+      bool protectedTicket = SmartHedge_IsProtectedTicket(ticket);
+      if(Trade.PositionClose(ticket))
+      {
+         closeRequests++;
+         if(!protectedTicket && IsBridgeRuntimeEnabled())
+            SmartHedge_QueueSlaveClose(ticket, execSymbol);
+      }
+   }
+
+   bool remaining = false;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionSelectByTicket(ticket) &&
+         GetBaseSymbol(PositionGetString(POSITION_SYMBOL)) == targetSymbol &&
+         IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+      {
+         remaining = true;
+         break;
+      }
+   }
+
+   if(remaining && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print("Close job pending for ", targetSymbol, ": bot positions remain after ", closeRequests,
+            " close requests (", reason, "). Will retry.");
+   return !remaining;
 }
 
 bool IsDashboardEligibleToSearch()
@@ -1374,8 +1529,7 @@ bool MBP_LogTierEnabled(const ENUM_MBP_LOG_TIER tier)
 #include "MultiBotPro_GUI.mqh"
 #include "MultiBotPro_MasterRuntime.mqh"
 #include "MultiBotPro_ChartFactory.mqh"
-#include "MultiBotPro_Renko.mqh"
-#include "MultiBotPro_HeikenRenko.mqh"
+#include "MultiBotPro_TradeVisuals.mqh"
 #include "MultiBotPro_HeikenAshi.mqh"
 #include "MultiBotPro_CustomTime.mqh"
 
@@ -1445,8 +1599,11 @@ string MBP_DefaultCoordinatorKey()
    if(StringLen(channel) > 12)
       channel = StringSubstr(channel, 0, 12);
 
-   uint serverHash = (uint)MBP_StableStringHash(serverName);
+   string identity = serverName + "|" + TerminalInfoString(TERMINAL_DATA_PATH);
+   uint serverHash = (uint)MBP_StableStringHash(identity);
 
+   // Keep the key short enough for MetaTrader's 63-character global-variable
+   // name limit after the MBP_COORD_* prefixes are added.
    return StringFormat("%s_%I64d_%08X",
                        channel,
                        (long)AccountInfoInteger(ACCOUNT_LOGIN),
@@ -1464,16 +1621,8 @@ string MBP_GetActiveCoordinatorKey()
 bool MBP_CoordinatorKeyMatchesRuntime(const string assignedKey, const string activeKey)
 {
    if(activeKey == "" || assignedKey == "")
-      return true;
-   if(StringCompare(assignedKey, activeKey, false) == 0)
-      return true;
-
-   string channel = MBP_SanitizeRuntimeToken(InpHedgeChannel);
-   if(StringLen(channel) > 12)
-      channel = StringSubstr(channel, 0, 12);
-   string channelPrefix = channel + "_";
-   return (StringFind(assignedKey, channelPrefix) == 0 &&
-           StringFind(activeKey, channelPrefix) == 0);
+      return false;
+   return (StringCompare(assignedKey, activeKey, false) == 0);
 }
 
 string MBP_WorkerLaunchMarkerName(const long chartId)
@@ -1552,7 +1701,13 @@ void MBP_PurgeWorkerLaunchMarkers()
 
 string ShadowMaster_GetRuntimeConfigPath()
 {
-   return TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\Files\\MultiBotPro2\\runtime_v3.json";
+   return TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\Files\\" +
+          ShadowMaster_RuntimeConfigRelativePath();
+}
+
+string ShadowMaster_RuntimeConfigRelativePath()
+{
+   return "SynaptixPrime\\" + MBP_TerminalInstanceToken() + "\\runtime_v3.json";
 }
 
 string ShadowMaster_RuntimeStatusFileName()
@@ -1577,7 +1732,8 @@ string MBP_WorkerTemplateName()
 
 string MBP_WorkerAssignmentFile(const long chartId)
 {
-   return StringFormat("MBP_WorkerAssign_%s_%I64d.txt",
+   return StringFormat("MBP_WorkerAssign_%s_%s_%I64d.txt",
+                       MBP_TerminalInstanceToken(),
                        MBP_SanitizeRuntimeToken(InpHedgeChannel),
                        chartId);
 }
@@ -1599,9 +1755,8 @@ string MBP_WorkerHeartbeatGlobalBase(const string symbol, const string coordinat
    if(activeKey == "")
       activeKey = MBP_GetActiveCoordinatorKey();
 
-   return StringFormat("MBP_WH_%s_%s",
-                       MBP_SanitizeRuntimeToken(activeKey),
-                       MBP_SanitizeRuntimeToken(symbol));
+   return StringFormat("MBP_WH_%08X",
+                       (uint)MBP_StableStringHash(activeKey + "|" + symbol));
 }
 
 int MBP_StableStringHash(const string value)
@@ -1647,7 +1802,7 @@ int MBP_WorkerHeartbeatStateCode(const string state)
       return 2;
    if(StringCompare(state, "STOPPED", false) == 0)
       return 3;
-   if(StringCompare(state, "BUILDING_RENKO", false) == 0)
+   if(StringCompare(state, "BUILDING_CUSTOM_CHART", false) == 0)
       return 4;
    if(StringCompare(state, "SYNCING_HISTORY", false) == 0)
       return 5;
@@ -1667,7 +1822,7 @@ string MBP_WorkerHeartbeatStateFromCode(const int stateCode)
    if(stateCode == 3)
       return "STOPPED";
    if(stateCode == 4)
-      return "BUILDING_RENKO";
+      return "BUILDING_CUSTOM_CHART";
    if(stateCode == 5)
       return "SYNCING_HISTORY";
    if(stateCode == 6)
@@ -1681,13 +1836,13 @@ bool MBP_IsWorkerHeartbeatGraceState(const string state)
 {
    return (StringCompare(state, "RELOADING", false) == 0 ||
            StringCompare(state, "BOOTING", false) == 0 ||
-           StringCompare(state, "BUILDING_RENKO", false) == 0 ||
+            StringCompare(state, "BUILDING_CUSTOM_CHART", false) == 0 ||
            StringCompare(state, "SYNCING_HISTORY", false) == 0);
 }
 
-bool MBP_IsWorkerRenkoBuildState(const string state)
+bool MBP_IsWorkerCustomChartBuildState(const string state)
 {
-   return (StringCompare(state, "BUILDING_RENKO", false) == 0);
+   return (StringCompare(state, "BUILDING_CUSTOM_CHART", false) == 0);
 }
 
 int MBP_WorkerHeartbeatAgeSeconds(const datetime heartbeat)
@@ -1777,6 +1932,52 @@ string MBP_CoordAliveGVName(const string coordinatorKey)
    return "MBP_COORD_ALIVE_" + coordinatorKey;
 }
 
+string MBP_CoordinatorLeaseFileName(const string coordinatorKey)
+{
+   // MQL5\Files is terminal-local, so terminals on the same PC cannot take
+   // each other's coordinator lease. The token also keeps lease names stable
+   // and distinct when several bot channels run in one terminal.
+   return "MBP_Coordinator_" + MBP_TerminalInstanceToken() + "_" +
+          MBP_SanitizeRuntimeToken(coordinatorKey) + ".lock";
+}
+
+bool MBP_HasCoordinatorLease()
+{
+   return G_RuntimeCoordinatorLeaseHandle != INVALID_HANDLE;
+}
+
+bool MBP_AcquireCoordinatorLease(const string coordinatorKey)
+{
+   if(coordinatorKey == "")
+      return false;
+   if(MBP_HasCoordinatorLease())
+      return true;
+
+   const string leaseFile = MBP_CoordinatorLeaseFileName(coordinatorKey);
+   ResetLastError();
+   // Omitting FILE_SHARE_READ/FILE_SHARE_WRITE makes this an exclusive
+   // process-level lease. Unlike the former heartbeat check + write sequence,
+   // two charts cannot both pass the election concurrently.
+   int leaseHandle = FileOpen(leaseFile, FILE_BIN | FILE_READ | FILE_WRITE);
+   if(leaseHandle == INVALID_HANDLE)
+      return false;
+
+   G_RuntimeCoordinatorLeaseHandle = leaseHandle;
+   FileSeek(leaseHandle, 0, SEEK_SET);
+   FileWriteLong(leaseHandle, (long)ChartID());
+   FileWriteLong(leaseHandle, (long)TimeLocal());
+   FileFlush(leaseHandle);
+   return true;
+}
+
+void MBP_ReleaseCoordinatorLease()
+{
+   if(G_RuntimeCoordinatorLeaseHandle == INVALID_HANDLE)
+      return;
+   FileClose(G_RuntimeCoordinatorLeaseHandle);
+   G_RuntimeCoordinatorLeaseHandle = INVALID_HANDLE;
+}
+
 string MBP_CoordOwnerGVName(const string coordinatorKey)
 {
    return "MBP_COORD_OWNER_" + coordinatorKey;
@@ -1856,9 +2057,14 @@ bool IsBotPaused()
    return false;
 }
 
+bool DashboardEnabledForThisChart()
+{
+   return ShowDashboard && (!IsParallelWorkerMode() || InpShowWorkerPanels);
+}
+
 void MBP_WriteCoordinatorAliveHeartbeat(const string coordinatorKey, const long chartId)
 {
-   if(coordinatorKey == "" || chartId <= 0)
+   if(coordinatorKey == "" || chartId <= 0 || !MBP_HasCoordinatorLease())
       return;
 
    static ulong lastCoordHbMs = 0;
@@ -1900,7 +2106,7 @@ long MBP_ReadCoordinatorOwnerChartId(const string coordinatorKey)
 
 void MBP_DeleteCoordinatorAliveHeartbeat(const string coordinatorKey)
 {
-   if(coordinatorKey == "")
+   if(coordinatorKey == "" || !IsParallelCoordinatorMode() || !MBP_HasCoordinatorLease())
       return;
 
    string names[6];
@@ -2022,6 +2228,138 @@ bool MBP_ShouldMarkWorkerReloadingOnDeinit(const int reason)
            reason == REASON_RECOMPILE);
 }
 
+string MBP_ExternalChartRestoreTemplateName(const long chartId)
+{
+   return StringFormat("SynaptixPrime_PreAdoption_%I64d.tpl", chartId);
+}
+
+string MBP_ReadWorkerRestoreTemplate(const long chartId)
+{
+   string payload = MBP_ReadTextFileCommon(MBP_WorkerAssignmentFile(chartId));
+   return MBP_ReadKeyValue(payload, "restore_template");
+}
+
+bool MBP_RestoreAdoptedExternalChart(const long chartId, const bool deleteAssignment = true)
+{
+   string restoreTemplate = MBP_ReadWorkerRestoreTemplate(chartId);
+   if(restoreTemplate == "" || !MBP_IsChartAlive(chartId))
+      return false;
+
+   ResetLastError();
+   if(!ChartApplyTemplate(chartId, restoreTemplate))
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         Print(EmojiWarning(), " Could not restore adopted custom chart ", chartId,
+               " from ", restoreTemplate, " Error=", _LastError, ". Leaving chart open.");
+      return false;
+   }
+
+   if(deleteAssignment)
+   {
+      string assignmentFile = MBP_WorkerAssignmentFile(chartId);
+      if(FileIsExist(assignmentFile, FILE_COMMON))
+         FileDelete(assignmentFile, FILE_COMMON);
+      MBP_ClearWorkerLaunchMarker(chartId);
+   }
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print(EmojiBrain(), " Detached worker and restored pre-existing custom chart ", chartId,
+            " from ", restoreTemplate, ".");
+   return true;
+}
+
+long MBP_FindOpenExternalCustomChart(const string symbol,
+                                    const long excludedChartId,
+                                    bool &outHasBusyChart,
+                                    const string coordinatorKey = "",
+                                    const string assignmentSignature = "")
+{
+   outHasBusyChart = false;
+   if(symbol == "" || !(bool)SymbolInfoInteger(symbol, SYMBOL_CUSTOM))
+      return 0;
+
+   string sourceSymbol = GetBaseSymbol(symbol);
+   if(sourceSymbol == "" || StringCompare(sourceSymbol, symbol, false) == 0)
+      return 0;
+
+   long chartId = ChartFirst();
+   while(chartId >= 0)
+   {
+      if(chartId != excludedChartId && StringCompare(ChartSymbol(chartId), symbol, false) == 0)
+      {
+         string assignedSymbol = "";
+         string assignedSymbolsCsv = "";
+         string assignedChartSymbol = "";
+         string assignedCoordinatorKey = "";
+         long assignedCoordinatorChartId = 0;
+         string assignedSignature = "";
+         datetime assignedAt = 0;
+         bool hasAssignment = MBP_ReadWorkerAssignment(chartId,
+                                                       assignedSymbol,
+                                                       assignedSymbolsCsv,
+                                                       assignedChartSymbol,
+                                                       assignedCoordinatorKey,
+                                                       assignedCoordinatorChartId,
+                                                       assignedSignature,
+                                                       assignedAt);
+         // MT5 allows only one EA on a chart. The producer EA normally runs on
+         // the source/base chart, so only the EA actually attached to this
+         // custom chart matters. A coordinator/worker heartbeat is not proof
+         // that this chart is occupied because chart ids can be reused after a
+         // chart closes. The chart's own EA name is authoritative; assignment
+         // metadata only gets a short grace while this coordinator is attaching.
+         string activeExpertRaw = ChartGetString(chartId, CHART_EXPERT_NAME);
+         string activeExpert = "";
+         bool chartHasAttachedEA = false;
+         for(int expertChar = 0; expertChar < StringLen(activeExpertRaw); expertChar++)
+         {
+            ushort ch = (ushort)StringGetCharacter(activeExpertRaw, expertChar);
+            // Some MT5 builds return a nonempty CHART_EXPERT_NAME containing
+            // only NUL/format characters when no EA is attached. Such a value
+            // prints as '' but compares nonempty, so only visible characters
+            // may mark this external chart as occupied.
+            bool invisibleFormat = (ch == 0 || ch == 127 || ch == 160 ||
+                                    ch == 0xFEFF || (ch >= 0x200B && ch <= 0x200F) ||
+                                    (ch >= 0x202A && ch <= 0x202E) ||
+                                    (ch >= 0x2060 && ch <= 0x206F));
+            if(ch <= 32 || invisibleFormat)
+               continue;
+            chartHasAttachedEA = true;
+            activeExpert += StringSubstr(activeExpertRaw, expertChar, 1);
+         }
+         if(chartHasAttachedEA)
+         {
+            outHasBusyChart = true;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+               Print("[Coordinator] External custom chart ", symbol, " chart=", chartId,
+                     " has attached EA '", activeExpert, "'.");
+            chartId = ChartNext(chartId);
+            continue;
+         }
+
+         // Protect a just-stamped assignment only while this coordinator is
+         // applying its template. Old heartbeats and chart-id collisions cannot
+         // make an otherwise empty external chart appear occupied.
+         bool launchGrace = false;
+         datetime nowServer = MBP_RuntimeServerNow();
+         if(hasAssignment && StringCompare(assignedChartSymbol, symbol, false) == 0 &&
+            MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, coordinatorKey) &&
+            assignedCoordinatorChartId == ChartID() && assignedAt > 0 &&
+            nowServer >= assignedAt && (nowServer - assignedAt) <= 20)
+            launchGrace = true;
+
+         if(!launchGrace)
+            return chartId;
+
+         outHasBusyChart = true;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+            Print("[Coordinator] External custom chart ", symbol, " chart=", chartId,
+                  " is within the current coordinator's template-apply grace period.");
+      }
+      chartId = ChartNext(chartId);
+   }
+   return 0;
+}
+
 long MBP_FindReusableChartBySymbol(const string symbol, const long excludedChartId = 0)
 {
    // SAFETY: Only reuse charts that already carry a worker launch marker — i.e. charts
@@ -2050,7 +2388,11 @@ long MBP_FindReusableChartBySymbol(const string symbol, const long excludedChart
                                                        assignedAt);
          // Only reuse if the chart carries our launch marker (i.e. we created it).
          // User-opened charts with a matching symbol but no marker are skipped.
-         if(!hasAssignment && MBP_HasWorkerLaunchMarker(chartId))
+         bool botGeneratedCustomChart =
+            (bool)SymbolInfoInteger(symbol, SYMBOL_CUSTOM) &&
+            StringFind(SymbolInfoString(symbol, SYMBOL_PATH), "SynaptixPrime") >= 0 &&
+            ChartGetString(chartId, CHART_EXPERT_NAME) == "";
+         if(!hasAssignment && (MBP_HasWorkerLaunchMarker(chartId) || botGeneratedCustomChart))
             return chartId;
       }
       chartId = ChartNext(chartId);
@@ -2415,11 +2757,23 @@ int MBP_CloseDuplicateWorkerChartsForChartSymbol(const string chartSymbol,
          }
          else
          {
-            ours = MBP_HasWorkerLaunchMarker(chartId);
+            bool botGeneratedCustomChart =
+               (bool)SymbolInfoInteger(chartSymbol, SYMBOL_CUSTOM) &&
+               StringFind(SymbolInfoString(chartSymbol, SYMBOL_PATH), "SynaptixPrime") >= 0;
+            ours = MBP_HasWorkerLaunchMarker(chartId) || botGeneratedCustomChart;
          }
 
          if(ours)
          {
+             if(MBP_ReadWorkerRestoreTemplate(chartId) != "")
+             {
+                // This chart belongs to another chart generator. Restore its
+                // pre-worker template instead of closing the user's chart.
+                MBP_RestoreAdoptedExternalChart(chartId);
+                chartId = nextChartId;
+                continue;
+             }
+
             string heartbeatSymbol = assignedSymbol;
             if(heartbeatSymbol == "")
                heartbeatSymbol = GetBaseSymbol(chartSymbol);
@@ -2711,7 +3065,25 @@ void MBP_EnsureWorkerSlots()
       previousSlots[i] = G_WorkerSlots[i];
 
    int maxWorkerCharts = MBP_GetParallelWorkerCap();
-   int slotCount = MathMin(requestedCount, maxWorkerCharts);
+   bool syntheticMode = MBP_IsSyntheticDataMode(MBP_EffectiveDataMode());
+   bool hasExternalAnalysisFeed = false;
+   for(int i = 0; i < ArraySize(TradingSymbols); i++)
+      if(MBP_IsExternalCustomAnalysisSymbol(TradingSymbols[i]))
+      {
+         hasExternalAnalysisFeed = true;
+         break;
+      }
+   // A synthetic worker owns its custom chart and DLL session. Do not pack
+   // several generated custom symbols into one worker: that leaves chart feeds
+   // without their own EA and makes renderer ownership ambiguous.
+   // An externally supplied analysis feed also needs its own chart-bound worker,
+   // even when the selected bot mode is LIVE or another synthetic mode.
+   int slotCount = (syntheticMode || hasExternalAnalysisFeed)
+                   ? requestedCount : MathMin(requestedCount, maxWorkerCharts);
+   if(syntheticMode && requestedCount > maxWorkerCharts &&
+      MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print("[Coordinator] Synthetic mode needs one worker per symbol; worker cap ",
+            maxWorkerCharts, " expanded to ", requestedCount, ".");
    ArrayResize(G_WorkerSlots, slotCount);
 
    for(int slotIndex = 0; slotIndex < slotCount; slotIndex++)
@@ -2724,9 +3096,21 @@ void MBP_EnsureWorkerSlots()
       string primarySymbol = requestedSymbols[startIndex];
       string symbolsCsv = MBP_JoinSymbolSlice(requestedSymbols, startIndex, endIndex);
       ENUM_MBP_DATA_MODE effectiveMode = MBP_EffectiveDataMode();
-      string chartSymbol = MBP_IsSyntheticDataMode(effectiveMode)
-                           ? ResolveSyntheticChartSymbolName(primarySymbol, effectiveMode)
-                           : primarySymbol;
+      string chartSymbol = primarySymbol;
+      bool hasExternalFeedForSymbol = false;
+      for(int t = 0; t < ArraySize(TradingSymbols); t++)
+      {
+         if(!MBP_IsExternalCustomAnalysisSymbol(TradingSymbols[t]))
+            continue;
+         if(StringCompare(GetBaseSymbol(TradingSymbols[t]), primarySymbol, false) == 0)
+         {
+            chartSymbol = TradingSymbols[t];
+            hasExternalFeedForSymbol = true;
+            break;
+         }
+      }
+      if(!hasExternalFeedForSymbol && MBP_IsSyntheticDataMode(effectiveMode))
+         chartSymbol = ResolveSyntheticChartSymbolName(primarySymbol, effectiveMode);
       string signature = MBP_BuildWorkerAssignmentSignature(primarySymbol, chartSymbol, symbolsCsv);
 
       int previousIndex = -1;
@@ -2742,7 +3126,7 @@ void MBP_EnsureWorkerSlots()
       {
          for(int j = 0; j < ArraySize(previousSlots); j++)
          {
-            if(StringCompare(previousSlots[j].symbol, primarySymbol, false) == 0)
+            if(previousSlots[j].chartSymbol == chartSymbol && StringCompare(previousSlots[j].symbol, primarySymbol, false) == 0)
             {
                previousIndex = j;
                break;
@@ -2760,17 +3144,23 @@ void MBP_EnsureWorkerSlots()
       {
          G_WorkerSlots[slotIndex].chartId = previousSlots[previousIndex].chartId;
          G_WorkerSlots[slotIndex].lastLaunchAttemptMs = previousSlots[previousIndex].lastLaunchAttemptMs;
+      G_WorkerSlots[slotIndex].lastNoHeartbeatWarningMs = previousSlots[previousIndex].lastNoHeartbeatWarningMs;
          G_WorkerSlots[slotIndex].lastHeartbeat = previousSlots[previousIndex].lastHeartbeat;
          G_WorkerSlots[slotIndex].lastLoggedChartId = previousSlots[previousIndex].lastLoggedChartId;
          G_WorkerSlots[slotIndex].lastLoggedHeartbeatState = previousSlots[previousIndex].lastLoggedHeartbeatState;
+         G_WorkerSlots[slotIndex].adoptedExternalChart = previousSlots[previousIndex].adoptedExternalChart;
+         G_WorkerSlots[slotIndex].restoreTemplate = previousSlots[previousIndex].restoreTemplate;
       }
       else
       {
          G_WorkerSlots[slotIndex].chartId = 0;
          G_WorkerSlots[slotIndex].lastLaunchAttemptMs = 0;
+      G_WorkerSlots[slotIndex].lastNoHeartbeatWarningMs = 0;
          G_WorkerSlots[slotIndex].lastHeartbeat = 0;
          G_WorkerSlots[slotIndex].lastLoggedChartId = 0;
          G_WorkerSlots[slotIndex].lastLoggedHeartbeatState = "";
+         G_WorkerSlots[slotIndex].adoptedExternalChart = false;
+         G_WorkerSlots[slotIndex].restoreTemplate = "";
       }
    }
 }
@@ -2781,7 +3171,8 @@ bool MBP_WriteWorkerAssignment(const long chartId,
                               const string chartSymbol,
                               const string coordinatorKey,
                               const string assignmentSignature,
-                              const int workerIndex = 0)
+                              const int workerIndex = 0,
+                              const string restoreTemplate = "")
 {
    // Note: an earlier "atomic rename" experiment broke worker boot — MT5's FileMove
    // can fail silently when a reader holds the destination open (no FILE_SHARE_DELETE).
@@ -2800,6 +3191,8 @@ bool MBP_WriteWorkerAssignment(const long chartId,
    FileWriteString(handle, "coordinator_key=" + coordinatorKey + "\r\n");
    FileWriteString(handle, "assigned_at=" + IntegerToString((int)MBP_RuntimeServerNow()) + "\r\n");
    FileWriteString(handle, "worker_index=" + IntegerToString(workerIndex) + "\r\n");
+    if(restoreTemplate != "")
+       FileWriteString(handle, "restore_template=" + restoreTemplate + "\r\n");
    FileClose(handle);
    return true;
 }
@@ -2874,29 +3267,22 @@ bool MBP_ReadWorkerHeartbeat(const string symbol,
    outAssignmentSignature = "";
    outState = "";
 
+   datetime sqliteHeartbeat = 0;
+   long sqliteChartId = 0;
+   string sqliteSymbolsCsv = "";
+   string sqliteAssignmentSignature = "";
+   string sqliteState = "";
+   bool haveSqlite = false;
    if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
    {
-      datetime sqliteHeartbeat = 0;
-      long sqliteChartId = 0;
-      string sqliteSymbolsCsv = "";
-      string sqliteAssignmentSignature = "";
-      string sqliteState = "";
-      if(V3_ReadWorkerStatus(InpV3_SQLitePath,
-                             coordinatorKey,
-                             symbol,
-                             sqliteHeartbeat,
-                             sqliteChartId,
-                             sqliteSymbolsCsv,
-                             sqliteAssignmentSignature,
-                             sqliteState))
-      {
-         outHeartbeat = sqliteHeartbeat;
-         outChartId = sqliteChartId;
-         outSymbolsCsv = sqliteSymbolsCsv;
-         outAssignmentSignature = sqliteAssignmentSignature;
-         outState = sqliteState;
-         return true;
-      }
+      haveSqlite = V3_ReadWorkerStatus(InpV3_SQLitePath,
+                                       coordinatorKey,
+                                       symbol,
+                                       sqliteHeartbeat,
+                                       sqliteChartId,
+                                       sqliteSymbolsCsv,
+                                       sqliteAssignmentSignature,
+                                       sqliteState);
    }
 
    datetime fileHeartbeat = 0;
@@ -2945,39 +3331,64 @@ bool MBP_ReadWorkerHeartbeat(const string symbol,
          globalAssignmentSignature = "hash:" + IntegerToString((int)GlobalVariableGet(globalBase + "_sig"));
    }
 
-   bool sameHeartbeatOwner = (fileChartId > 0 && globalChartId > 0 && fileChartId == globalChartId);
-   bool fileHasComparableState = (fileHeartbeat > 0 && fileState != "" && sameHeartbeatOwner);
-   bool useGlobal = (globalHeartbeat > 0 && globalChartId > 0 &&
-                     (fileHeartbeat <= 0 || globalHeartbeat > fileHeartbeat ||
-                      (globalHeartbeat == fileHeartbeat && !fileHasComparableState)));
-   if(useGlobal)
+   // SQLite can retain an old worker row after a chart reload. Compare every
+   // transport by timestamp instead of letting any database row mask a newer
+   // file/global heartbeat.
+   datetime bestHeartbeat = 0;
+   long bestChartId = 0;
+   string bestSymbolsCsv = "";
+   string bestSignature = "";
+   string bestState = "";
+   if(fileHeartbeat > 0 && fileChartId > 0)
    {
-      outHeartbeat = globalHeartbeat;
-      outChartId = globalChartId;
-      // Global variables are the durable timestamp source, but the heartbeat
-      // file carries the full assignment metadata. Preserve that metadata when
-      // both records belong to the same chart instead of returning a partial
-      // global record that later fails signature/state validation.
-      if(fileAssignmentSignature != "" && fileChartId == globalChartId)
-         outAssignmentSignature = fileAssignmentSignature;
-      else
-         outAssignmentSignature = globalAssignmentSignature;
-      if(fileSymbolsCsv != "" && fileChartId == globalChartId)
-         outSymbolsCsv = fileSymbolsCsv;
-      else
-         outSymbolsCsv = "";
-      if(fileState != "" && fileChartId == globalChartId)
-         outState = fileState;
-      else
-         outState = globalState;
-      return true;
+      bestHeartbeat = fileHeartbeat;
+      bestChartId = fileChartId;
+      bestSymbolsCsv = fileSymbolsCsv;
+      bestSignature = fileAssignmentSignature;
+      bestState = fileState;
    }
 
-   outHeartbeat = fileHeartbeat;
-   outChartId = fileChartId;
-   outSymbolsCsv = fileSymbolsCsv;
-   outAssignmentSignature = fileAssignmentSignature;
-   outState = fileState;
+   if(haveSqlite && sqliteHeartbeat > bestHeartbeat && sqliteChartId > 0)
+   {
+      bestHeartbeat = sqliteHeartbeat;
+      bestChartId = sqliteChartId;
+      bestSymbolsCsv = sqliteSymbolsCsv;
+      bestSignature = sqliteAssignmentSignature;
+      bestState = sqliteState;
+   }
+
+   if(globalHeartbeat > 0 && globalChartId > 0 && globalHeartbeat >= bestHeartbeat)
+   {
+      bestHeartbeat = globalHeartbeat;
+      bestChartId = globalChartId;
+      bestState = globalState;
+      // Global variables publish fastest, while file/SQLite records carry the
+      // complete signature. Reuse that metadata only when it belongs to the
+      // same chart and validates against the global signature hash.
+      if(fileChartId == globalChartId &&
+         MBP_WorkerHeartbeatSignatureMatches(globalAssignmentSignature, fileAssignmentSignature))
+      {
+         bestSymbolsCsv = fileSymbolsCsv;
+         bestSignature = fileAssignmentSignature;
+      }
+      else if(haveSqlite && sqliteChartId == globalChartId &&
+              MBP_WorkerHeartbeatSignatureMatches(globalAssignmentSignature, sqliteAssignmentSignature))
+      {
+         bestSymbolsCsv = sqliteSymbolsCsv;
+         bestSignature = sqliteAssignmentSignature;
+      }
+      else
+      {
+         bestSymbolsCsv = "";
+         bestSignature = globalAssignmentSignature;
+      }
+   }
+
+   outHeartbeat = bestHeartbeat;
+   outChartId = bestChartId;
+   outSymbolsCsv = bestSymbolsCsv;
+   outAssignmentSignature = bestSignature;
+   outState = bestState;
    return (outHeartbeat > 0 && outChartId > 0);
 }
 
@@ -3112,7 +3523,7 @@ void MBP_RefreshWorkerAssignment()
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Worker assignment refreshed in-place: ",
             G_RuntimeAssignedSymbolsCsv, " on ", G_RuntimeAssignedChartSymbol, ".");
 
-      if(ShowDashboard)
+      if(DashboardEnabledForThisChart())
       {
          UpdateDashboard(0);
       }
@@ -3170,29 +3581,61 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
                                assignedSignature,
                                assignedAt))
    {
-      string currentChartSymbol = ChartSymbol(0);
-      G_RuntimeAssignedWorkerSymbol = assignedSymbol;
-      G_RuntimeAssignedSymbolsCsv = assignedSymbolsCsv;
-      G_RuntimeAssignedChartSymbol = assignedChartSymbol;
-      G_RuntimeAssignedWorkerSignature = assignedSignature;
-      MBP_ParseSymbolCsv(G_RuntimeAssignedSymbolsCsv, G_RuntimeAssignedSymbols);
-      if(G_RuntimeAssignedWorkerSymbol == "" && ArraySize(G_RuntimeAssignedSymbols) > 0)
-         G_RuntimeAssignedWorkerSymbol = G_RuntimeAssignedSymbols[0];
-      if(G_RuntimeAssignedChartSymbol == "")
-         G_RuntimeAssignedChartSymbol = currentChartSymbol;
-      if(ArraySize(G_RuntimeAssignedSymbols) <= 0 && G_RuntimeAssignedWorkerSymbol != "")
+      string ownerKey = assignedCoordinatorKey == "" ? MBP_DefaultCoordinatorKey() : assignedCoordinatorKey;
+      string aliveName = MBP_CoordAliveGVName(ownerKey);
+      ulong nowMs = GetTickCount64();
+      ulong ownerBeat = GlobalVariableCheck(aliveName) ? (ulong)GlobalVariableGet(aliveName) : 0;
+      long liveOwnerChart = MBP_ReadCoordinatorOwnerChartId(ownerKey);
+      bool coordinatorFresh = (ownerBeat > 0 && nowMs >= ownerBeat &&
+                               nowMs-ownerBeat <= 15000 && liveOwnerChart > 0 &&
+                               MBP_IsChartAlive(liveOwnerChart));
+      bool assignmentOwnerMatches = (assignedCoordinatorChartId <= 0 ||
+                                     assignedCoordinatorChartId == liveOwnerChart);
+      string expectedCoordinatorKey = MBP_DefaultCoordinatorKey();
+      bool assignmentBelongsToThisTerminal =
+         (assignedCoordinatorKey == "" ||
+          MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, expectedCoordinatorKey));
+      if(!assignmentBelongsToThisTerminal)
       {
-         ArrayResize(G_RuntimeAssignedSymbols, 1);
-         G_RuntimeAssignedSymbols[0] = G_RuntimeAssignedWorkerSymbol;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print(EmojiWarning(), " Ignoring worker assignment from another terminal/channel for chart ",
+                  ChartID(), ": assignment coordinator=", ownerKey,
+                  " expected=", expectedCoordinatorKey, ".");
       }
-      if(assignedCoordinatorKey == "" || assignedCoordinatorChartId > 0)
-         assignedCoordinatorKey = MBP_DefaultCoordinatorKey();
-      G_RuntimeCoordinatorKey = assignedCoordinatorKey;
-      G_RuntimeWorkerIndex    = MBP_ReadWorkerIndexFromAssignment(ChartID());
-      return MBP_RUNTIME_WORKER;
+      else
+      {
+         string currentChartSymbol = ChartSymbol(0);
+         G_RuntimeAssignedWorkerSymbol = assignedSymbol;
+         G_RuntimeAssignedSymbolsCsv = assignedSymbolsCsv;
+         G_RuntimeAssignedChartSymbol = assignedChartSymbol;
+         G_RuntimeAssignedWorkerSignature = assignedSignature;
+         MBP_ParseSymbolCsv(G_RuntimeAssignedSymbolsCsv, G_RuntimeAssignedSymbols);
+         if(G_RuntimeAssignedWorkerSymbol == "" && ArraySize(G_RuntimeAssignedSymbols) > 0)
+            G_RuntimeAssignedWorkerSymbol = G_RuntimeAssignedSymbols[0];
+         if(G_RuntimeAssignedChartSymbol == "")
+            G_RuntimeAssignedChartSymbol = currentChartSymbol;
+         if(ArraySize(G_RuntimeAssignedSymbols) <= 0 && G_RuntimeAssignedWorkerSymbol != "")
+         {
+            ArrayResize(G_RuntimeAssignedSymbols, 1);
+            G_RuntimeAssignedSymbols[0] = G_RuntimeAssignedWorkerSymbol;
+         }
+         G_RuntimeCoordinatorKey = ownerKey;
+         G_RuntimeWorkerIndex = MBP_ReadWorkerIndexFromAssignment(ChartID());
+         // Assignment is authoritative for role. Heartbeat/owner freshness is
+         // checked separately by degraded-mode logic; using it to decide role
+         // let a slow-starting worker promote itself and start a second producer.
+         G_WorkerCoordinatorDegraded = (!coordinatorFresh || !assignmentOwnerMatches);
+         return MBP_RUNTIME_WORKER;
+      }
    }
 
    double coordinatorChartId = 0.0;
+   // The coordinator writes this one-shot marker immediately before applying
+   // the worker template. During chart startup, its heartbeat can briefly be
+   // older than the normal freshness window while MT5 is busy opening charts.
+   // A valid launch marker is stronger evidence of worker intent than a
+   // transiently stale assignment heartbeat; consuming it prevents the chart
+   // from falling through and starting a second coordinator/producer.
    if(MBP_ConsumeWorkerLaunchMarker(ChartID(), coordinatorChartId))
    {
       string currentChartSymbol = ChartSymbol(0);
@@ -3200,7 +3643,9 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
       if(workerSymbol == "")
          workerSymbol = currentChartSymbol;
 
-      G_RuntimeCoordinatorKey = MBP_DefaultCoordinatorKey();
+      G_RuntimeCoordinatorKey = assignedCoordinatorKey != ""
+                                ? assignedCoordinatorKey
+                                : MBP_DefaultCoordinatorKey();
       G_RuntimeAssignedWorkerSymbol = workerSymbol;
       G_RuntimeAssignedChartSymbol = currentChartSymbol;
       G_RuntimeAssignedSymbolsCsv = workerSymbol;
@@ -3226,40 +3671,19 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
    if(InpEnableCoordinator && BotSystemMode != BOT_MODE_SLAVE)
    {
       G_RuntimeCoordinatorKey = MBP_DefaultCoordinatorKey();
-
-      // Singleton guard: refuse coordinator role if a DIFFERENT chart already owns
-      // this key and its heartbeat is fresh (< 5 seconds old). The owner GV stores
-      // the chart ID so a chart re-initialising (REASON_PARAMETERS, CHARTCHANGE,
-      // RECOMPILE, TEMPLATE) can re-claim its own role instead of being blocked
-      // by its own pre-deinit heartbeat.
-      string coordAliveGV = MBP_CoordAliveGVName(G_RuntimeCoordinatorKey);
       long myChartId = ChartID();
-
-      // CRITICAL: MT5 chart IDs (e.g. 134221287195433199) exceed 2^53 — they cannot
-      // round-trip exactly through a double. To compare against the GV-stored value
-      // we must apply the same lossy round-trip to both sides; otherwise the same
-      // chart's pre-deinit GV blocks its own re-claim because the stored long has
-      // been rounded to the nearest multiple of 16 or 32.
-      if(GlobalVariableCheck(coordAliveGV))
+      if(!MBP_AcquireCoordinatorLease(G_RuntimeCoordinatorKey))
       {
-         ulong lastBeat = (ulong)GlobalVariableGet(coordAliveGV);
-         ulong nowMs    = GetTickCount64();
-         if(lastBeat > 0 && nowMs >= lastBeat && (nowMs - lastBeat) < 5000)
-         {
-            long ownerChartId = MBP_ReadCoordinatorOwnerChartId(G_RuntimeCoordinatorKey);
-            if(ownerChartId != 0 && ownerChartId != myChartId)
-            {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Another coordinator is already running for key '",
-                     G_RuntimeCoordinatorKey, "' on chart ", ownerChartId,
-                     " (mine=", myChartId, ", heartbeat ", (nowMs - lastBeat),
-                     "ms ago). This chart will run as LEGACY (no worker spawning).");
-               return MBP_RUNTIME_LEGACY;
-            }
-            // Same-chart re-init: fall through and re-claim.
-         }
+         long ownerChartId = MBP_ReadCoordinatorOwnerChartId(G_RuntimeCoordinatorKey);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(),
+               " Coordinator lease is already held for key '", G_RuntimeCoordinatorKey,
+               "' (owner chart ", ownerChartId, ", this chart ", myChartId,
+               "). This chart will not start another coordinator.");
+         return MBP_RUNTIME_LEGACY;
       }
 
-      // Stamp our claim — both timestamp and owner — so siblings see us and step down.
+      // The exclusive lease is acquired before the public owner/heartbeat state
+      // is published, so workers and sibling charts never see a half-claimed owner.
       MBP_WriteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey, myChartId);
       return MBP_RUNTIME_COORDINATOR;
    }
@@ -3303,6 +3727,7 @@ bool ShadowMaster_IsAnalysisSuffix(const string suffix)
    return (s == "R" ||
            s == "ATR" ||
            s == "RENKO" ||
+           s == "V3" ||
            s == "MEDIANRENKO" ||
            s == "TURBORENKO" ||
            s == "HEIKENRENKO" ||
@@ -3414,9 +3839,9 @@ string ShadowMaster_BuildRuntimeSignature()
 
 string ShadowMaster_BuildRuntimeConfigJson()
 {
-   string sqlitePath = InpV3_SQLitePath;
-   if(StringFind(sqlitePath, ":") < 0 && StringSubstr(sqlitePath, 0, 2) != "\\\\")
-      sqlitePath = MBP_PathJoin(MBP_GetProgramDirectoryPath(), sqlitePath);
+   // Match the terminal-scoped DATABASE_OPEN_COMMON file used by the EA.
+   string sqlitePath = TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\Files\\" +
+                       V3_GetDbFileName(InpV3_SQLitePath);
 
    string mt5FilesPath = TerminalInfoString(TERMINAL_DATA_PATH) + "\\MQL5\\Files";
    string symbolsJson = ShadowMaster_BuildRuntimeSymbolsJson();
@@ -3430,7 +3855,7 @@ string ShadowMaster_BuildRuntimeConfigJson()
    json += "    \"name\": \"MultiBotPro.ShadowMaster\",\r\n";
    json += "    \"version\": \"1.0\",\r\n";
    json += "    \"transport\": \"file-json\",\r\n";
-   json += "    \"command_file\": \"MultiBotPro2\\\\runtime_v3.json\",\r\n";
+   json += "    \"command_file\": \"" + ShadowMaster_JsonEscape(ShadowMaster_RuntimeConfigRelativePath()) + "\",\r\n";
    json += "    \"status_file\": \"ShadowMasterRuntime.json\",\r\n";
    json += "    \"shadow_config_prefix\": \"" + ShadowMaster_JsonEscape(InpShadowConfigName) + "\"\r\n";
    json += "  },\r\n";
@@ -3476,11 +3901,13 @@ bool ShadowMaster_WriteRuntimeConfig(const bool forceWrite = false)
 
    string payloadText = ShadowMaster_BuildRuntimeConfigJson();
    ResetLastError();
-   FolderCreate("MultiBotPro2", FILE_COMMON);
-   int handle = FileOpen("MultiBotPro2\\runtime_v3.json", FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   FolderCreate("SynaptixPrime", FILE_COMMON);
+   FolderCreate("SynaptixPrime\\" + MBP_TerminalInstanceToken(), FILE_COMMON);
+   string relativeConfigPath = ShadowMaster_RuntimeConfigRelativePath();
+   int handle = FileOpen(relativeConfigPath, FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
    if(handle == INVALID_HANDLE)
    {
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to write ShadowMaster runtime config: MultiBotPro2\\runtime_v3.json | error=", GetLastError());
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to write ShadowMaster runtime config: ", relativeConfigPath, " | error=", GetLastError());
       return false;
    }
 
@@ -3488,7 +3915,7 @@ bool ShadowMaster_WriteRuntimeConfig(const bool forceWrite = false)
    FileClose(handle);
    if(written != (uint)StringLen(payloadText))
    {
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " ShadowMaster runtime config write incomplete: MultiBotPro2\\runtime_v3.json");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " ShadowMaster runtime config write incomplete: ", relativeConfigPath);
       return false;
    }
 
@@ -3531,7 +3958,8 @@ bool ShadowMaster_ReadHeartbeat(datetime &outHeartbeat, string &outState)
 
 void ShadowMaster_PollConfigUpdates(const bool forcePoll)
 {
-   if(!ShadowMaster_IsAiRuntimeEnabled() || !ShadowMaster_ShouldOwnRuntime())
+   // All trading roles read results; only the runtime owner supervises Python.
+   if(!ShadowMaster_IsAiRuntimeEnabled())
       return;
 
    ulong nowMs = GetTickCount64();
@@ -3576,8 +4004,12 @@ void ShadowMaster_PollConfigUpdates(const bool forcePoll)
 
 string MasterBuildWorkerTemplateSignature()
 {
+   string renkoSettings = "";
+   if(MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+      renkoSettings = MBP_RenkoV3CheckpointPath("worker", MathMax(1, InpRenkoV3HistoryDays));
    return RuntimeRoleToText(G_RuntimeRole) + "|" +
           IntegerToString((int)MBP_EffectiveDataMode()) + "|" +
+          renkoSettings + "|" +
           IntegerToString((int)InpPrimaryComputeBackend) + "|" +
           ManualSymbols + "|" +
           IntegerToString((int)TradeAllMarketWatch) + "|" +
@@ -3593,21 +4025,15 @@ bool MasterSaveWorkerTemplate(const bool forceSave = false)
       return false;
 
    ulong nowMs = GetTickCount();
-   const ulong templateSettleMs = 1500;
    string signature = MasterBuildWorkerTemplateSignature();
+   string templateName = MBP_WorkerTemplateName();
    if(!forceSave &&
       G_LastWorkerTemplateSignature != "" &&
       signature == G_LastWorkerTemplateSignature)
    {
-      if(G_LastWorkerTemplateSaveMs > 0 &&
-         (nowMs - G_LastWorkerTemplateSaveMs) < templateSettleMs)
-      {
-         return true;
-      }
       return true;
    }
 
-   string templateName = MBP_WorkerTemplateName();
    if(!ChartSaveTemplate(0, templateName))
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to save worker template: ", templateName);
@@ -3749,10 +4175,10 @@ bool MasterRuntimeShouldHandleTradeSymbol(const string symbol)
    return MBP_RuntimeWorkerOwnsSymbol(symbol);
 }
 
-bool MBP_WorkerTradingPausedForRenkoBuild()
+bool MBP_WorkerTradingPausedForCustomChartBuild()
 {
    return (IsParallelWorkerMode() &&
-           MBP_IsWorkerRenkoBuildState(G_WorkerHeartbeatStateOverride));
+           MBP_IsWorkerCustomChartBuildState(G_WorkerHeartbeatStateOverride));
 }
 
 bool MBP_IsActiveWorkerSlotSignature(const string signature)
@@ -3813,6 +4239,13 @@ void MBP_CloseInactiveWorkerCharts(const string coordinatorKey)
 
             if(shouldClose)
             {
+                if(MBP_ReadWorkerRestoreTemplate(chartId) != "")
+                {
+                   MBP_RestoreAdoptedExternalChart(chartId);
+                   chartId = nextChartId;
+                   continue;
+                }
+
                ResetLastError();
                if(ChartClose(chartId))
                {
@@ -3847,11 +4280,11 @@ void MBP_CloseInactiveWorkerCharts(const string coordinatorKey)
 
 void MasterEnsureRuntimeWorkers()
 {
-   if(!IsParallelCoordinatorMode())
+   if(!IsParallelCoordinatorMode() || !MBP_HasCoordinatorLease())
       return;
 
    ulong nowMs = GetTickCount();
-   uint ensureIntervalMs = MBP_WORKER_ENSURE_INTERVAL_MS;
+   uint ensureIntervalMs = MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3 ? 1000 : MBP_WORKER_ENSURE_INTERVAL_MS;
    if((nowMs - G_LastWorkerEnsureMs) < ensureIntervalMs)
       return;
 
@@ -3864,7 +4297,7 @@ void MasterEnsureRuntimeWorkers()
       return;
 
    string templateName = MBP_WorkerTemplateName();
-   ENUM_TIMEFRAMES targetPeriod = (ENUM_TIMEFRAMES)ChartPeriod(0);
+   ENUM_TIMEFRAMES targetPeriod = MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3 ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
    string coordinatorKey = MBP_GetActiveCoordinatorKey();
    MBP_CloseInactiveWorkerCharts(coordinatorKey);
 
@@ -3913,13 +4346,54 @@ void MasterEnsureRuntimeWorkers()
       string workerChartSymbol = G_WorkerSlots[i].chartSymbol;
       if(workerChartSymbol == "")
          workerChartSymbol = baseSymbol;
-      if(MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+      const ENUM_MBP_DATA_MODE workerDataMode = MBP_EffectiveDataMode();
+      const bool externalAnalysisFeed = MBP_IsExternalCustomAnalysisSymbol(workerChartSymbol);
+      if(workerDataMode == MBP_DATA_RENKO_V3 && !externalAnalysisFeed)
+      {
+         // Open the custom chart shell while its producer builds M1 history.
+         // Applying the worker template remains gated on feed readiness so
+         // the worker cannot calculate indicators or trade on partial bars.
+         if(!SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM) ||
+            !MBP_RenkoV3FeedReady(workerChartSymbol))
+         {
+            if(SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM))
+            {
+               long warmupChartId = G_WorkerSlots[i].chartId;
+               if(warmupChartId <= 0 || !MBP_IsChartAlive(warmupChartId) ||
+                  StringCompare(ChartSymbol(warmupChartId), workerChartSymbol, false) != 0)
+               {
+                  warmupChartId = MBP_FindAssignedWorkerChart(baseSymbol,
+                                                              coordinatorKey,
+                                                              G_WorkerSlots[i].assignmentSignature,
+                                                              ChartID());
+                  if(warmupChartId <= 0)
+                     warmupChartId = MBP_FindReusableChartBySymbol(workerChartSymbol, ChartID());
+                  if(warmupChartId <= 0)
+                  {
+                     ResetLastError();
+                     warmupChartId = ChartOpen(workerChartSymbol, targetPeriod);
+                     if(warmupChartId > 0 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                        Print("[Renko V3] Opened worker chart shell for ", baseSymbol,
+                              " while history warms; worker EA will attach when feed is ready.");
+                  }
+                  if(warmupChartId > 0 && warmupChartId != ChartID())
+                     G_WorkerSlots[i].chartId = warmupChartId;
+               }
+            }
+            // This is a chart-shell warm-up, not a worker launch attempt.
+            // Keep it zero so the normal worker-template retry path attaches
+            // immediately once the history feed becomes ready.
+            G_WorkerSlots[i].lastLaunchAttemptMs = 0;
+            continue;
+         }
+      }
+      else if(MBP_IsSyntheticDataMode(workerDataMode) && !externalAnalysisFeed)
       {
          bool customReady = (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM);
          if(!customReady)
          {
             ResetLastError();
-            if(!CustomSymbolCreate(workerChartSymbol, "MultiBotPro", baseSymbol))
+            if(!CustomSymbolCreate(workerChartSymbol, MBP_TerminalCustomSymbolGroup(), baseSymbol))
             {
                if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Worker synthetic symbol create failed for ", workerChartSymbol, " Error=", _LastError);
                G_WorkerSlots[i].lastLaunchAttemptMs = nowMs;
@@ -3927,6 +4401,7 @@ void MasterEnsureRuntimeWorkers()
             }
          }
 
+         if(!MBP_OwnsCustomSymbol(workerChartSymbol)) continue;
          CustomSymbolSetInteger(workerChartSymbol, SYMBOL_DIGITS, (int)SymbolInfoInteger(baseSymbol, SYMBOL_DIGITS));
          CustomSymbolSetDouble(workerChartSymbol, SYMBOL_POINT, SymbolInfoDouble(baseSymbol, SYMBOL_POINT));
          CustomSymbolSetDouble(workerChartSymbol, SYMBOL_TRADE_TICK_SIZE, SymbolInfoDouble(baseSymbol, SYMBOL_TRADE_TICK_SIZE));
@@ -3958,6 +4433,8 @@ void MasterEnsureRuntimeWorkers()
       long targetChartId = 0;
       bool newlyAssigned = false;
       bool templateRequired = false;
+      bool adoptedExternalChart = false;
+      string restoreTemplate = "";
 
       long trackedChartId = G_WorkerSlots[i].chartId;
       if(trackedChartId > 0 && trackedChartId != ChartID() && MBP_IsChartAlive(trackedChartId))
@@ -4055,6 +4532,65 @@ void MasterEnsureRuntimeWorkers()
 
       if(targetChartId <= 0)
       {
+         // If the live analysis feed is an external custom symbol and its chart
+         // is already open, attach the worker to that exact chart instead of
+         // opening a duplicate. The helper rejects charts carrying another EA
+         // or another coordinator's assignment.
+         if((workerDataMode == MBP_DATA_LIVE || externalAnalysisFeed ||
+             (workerDataMode == MBP_DATA_RENKO_V3 && MBP_RenkoV3ExternalSymbol(workerChartSymbol))) &&
+            workerChartSymbol != baseSymbol &&
+            (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM))
+         {
+            bool hasBusyExternalChart = false;
+            long existingExternalChart = MBP_FindOpenExternalCustomChart(workerChartSymbol,
+                                                                         ChartID(),
+                                                                         hasBusyExternalChart,
+                                                                         coordinatorKey,
+                                                                         G_WorkerSlots[i].assignmentSignature);
+            if(existingExternalChart > 0)
+            {
+               string backupTemplate = MBP_ExternalChartRestoreTemplateName(existingExternalChart);
+               ResetLastError();
+               if(ChartSaveTemplate(existingExternalChart, backupTemplate))
+               {
+                  targetChartId = existingExternalChart;
+                  templateRequired = true;
+                  adoptedExternalChart = true;
+                  restoreTemplate = backupTemplate;
+                  G_WorkerSlots[i].adoptedExternalChart = true;
+                  G_WorkerSlots[i].restoreTemplate = backupTemplate;
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                     Print(EmojiBrain(), " Coordinator adopting existing external custom chart ",
+                           workerChartSymbol, " chart=", targetChartId,
+                           "; saved chart template=", backupTemplate, ".");
+               }
+               else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                  Print(EmojiWarning(), " Existing custom chart ", workerChartSymbol,
+                        " found on chart ", existingExternalChart,
+                        " but its template could not be saved (error=", _LastError,
+                        "); refusing to overwrite it.");
+               if(existingExternalChart > 0 && restoreTemplate == "")
+                  continue;
+            }
+            else if(hasBusyExternalChart)
+            {
+               bool logBusy = (G_WorkerSlots[i].lastNoHeartbeatWarningMs == 0 ||
+                               nowMs < G_WorkerSlots[i].lastNoHeartbeatWarningMs ||
+                               nowMs - G_WorkerSlots[i].lastNoHeartbeatWarningMs >= 30000);
+               if(logBusy && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               {
+                  G_WorkerSlots[i].lastNoHeartbeatWarningMs = nowMs;
+                  Print(EmojiWarning(), " Existing custom chart ", workerChartSymbol,
+                        " is temporarily unavailable because an EA is attached to that exact chart or "
+                        "this coordinator is applying a worker template. EAs on its source chart do not count.");
+               }
+               continue;
+            }
+         }
+      }
+
+      if(targetChartId <= 0)
+      {
          long reusableChartId = MBP_FindReusableChartBySymbol(workerChartSymbol, ChartID());
          if(reusableChartId > 0 && MBP_IsChartAlive(reusableChartId))
          {
@@ -4074,10 +4610,10 @@ void MasterEnsureRuntimeWorkers()
             continue;
          }
 
-         // The template can be deleted/corrupted after the coordinator cached its
-         // signature. Force a fresh template immediately before opening a new
-         // worker chart so the following ChartApplyTemplate has a valid payload.
-         if(!MasterSaveWorkerTemplate(true))
+         // The template was saved once for the current signature above. Reuse
+         // it for each worker instead of serializing the same coordinator chart
+         // again before every ChartOpen. A missing file still triggers a rebuild.
+         if(!MasterSaveWorkerTemplate(false))
          {
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Worker launch skipped for ", baseSymbol,
                   " because the worker template could not be rebuilt.");
@@ -4086,7 +4622,8 @@ void MasterEnsureRuntimeWorkers()
          }
          templateName = MBP_WorkerTemplateName();
 
-         targetChartId = ChartOpen(workerChartSymbol, targetPeriod);
+         ENUM_TIMEFRAMES workerTargetPeriod = externalAnalysisFeed ? PERIOD_M1 : targetPeriod;
+         targetChartId = ChartOpen(workerChartSymbol, workerTargetPeriod);
          newlyAssigned = true;
          templateRequired = true;
       }
@@ -4149,7 +4686,8 @@ void MasterEnsureRuntimeWorkers()
                                     workerChartSymbol,
                                     coordinatorKey,
                                     G_WorkerSlots[i].assignmentSignature,
-                                    i))
+                                     i,
+                                     restoreTemplate != "" ? restoreTemplate : MBP_ReadWorkerRestoreTemplate(targetChartId)))
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to stamp worker assignment for ", baseSymbol, " on chart ", targetChartId);
          continue;
@@ -4177,12 +4715,32 @@ void MasterEnsureRuntimeWorkers()
                                     MBP_IsWorkerAssignmentInLaunchGrace(targetAssignedAt,
                                                                         G_WorkerSlots[i].lastLaunchAttemptMs);
 
-         if(!targetHeartbeatOk &&
-            !targetInLaunchGrace)
+         if(targetHeartbeatOk)
+            G_WorkerSlots[i].lastNoHeartbeatWarningMs = 0;
+         else if(!targetInLaunchGrace)
          {
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Worker chart ", targetChartId,
-                  " for ", baseSymbol,
-                  " has assignment but no live heartbeat; preserving lease and waiting instead of reapplying template.");
+            bool retryDue = (G_WorkerSlots[i].lastLaunchAttemptMs == 0 ||
+                             nowMs < G_WorkerSlots[i].lastLaunchAttemptMs ||
+                             (nowMs - G_WorkerSlots[i].lastLaunchAttemptMs) >= MBP_WORKER_TEMPLATE_RETRY_MS);
+            if(retryDue)
+            {
+               // An assignment with no heartbeat past launch grace is an
+               // orphaned worker lease. Reapply the current worker template,
+               // with a five-minute retry interval, instead of waiting forever.
+               templateRequired = true;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Worker chart ", targetChartId,
+                     " for ", baseSymbol,
+                     " has a stale assignment with no heartbeat; reapplying worker template.");
+            }
+            else if(G_WorkerSlots[i].lastNoHeartbeatWarningMs == 0 ||
+                    nowMs < G_WorkerSlots[i].lastNoHeartbeatWarningMs ||
+                    (nowMs - G_WorkerSlots[i].lastNoHeartbeatWarningMs) >= 30000)
+            {
+               G_WorkerSlots[i].lastNoHeartbeatWarningMs = nowMs;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Worker chart ", targetChartId,
+                     " for ", baseSymbol,
+                     " has no live heartbeat; waiting for recovery retry cooldown.");
+            }
          }
       }
 
@@ -4195,7 +4753,9 @@ void MasterEnsureRuntimeWorkers()
             string assignmentFile = MBP_WorkerAssignmentFile(targetChartId);
             if(FileIsExist(assignmentFile, FILE_COMMON))
                FileDelete(assignmentFile, FILE_COMMON);
-            if(newlyAssigned && MBP_IsChartAlive(targetChartId))
+            if(adoptedExternalChart)
+               ChartApplyTemplate(targetChartId, restoreTemplate);
+            else if(newlyAssigned && MBP_IsChartAlive(targetChartId))
                ChartClose(targetChartId);
             G_WorkerSlots[i].lastLaunchAttemptMs = nowMs;
             continue;
@@ -4203,6 +4763,10 @@ void MasterEnsureRuntimeWorkers()
       }
 
       G_WorkerSlots[i].chartId = targetChartId;
+      if(restoreTemplate == "")
+         restoreTemplate = MBP_ReadWorkerRestoreTemplate(targetChartId);
+      G_WorkerSlots[i].adoptedExternalChart = (restoreTemplate != "");
+      G_WorkerSlots[i].restoreTemplate = restoreTemplate;
       if(newlyAssigned || templateRequired)
       {
          G_WorkerSlots[i].lastLaunchAttemptMs = nowMs;
@@ -4328,10 +4892,12 @@ void ShadowMaster_Supervise(const bool forceLaunch = false)
    // produced a continuous spam of "Starting standalone ShadowMaster..." lines.
    G_LastShadowLaunchAttemptMs = nowMs;
 
+   ulong launchStart=GetTickCount64();
    if(G_AIBridge.BootShadowMaster(runtimePath))
       MarkShadowMasterPulse(false, "Shadow runtime launch requested");
    else
       MarkShadowMasterPulse(false, "Shadow runtime launch failed (see log for details)");
+   RecordEventDuration(4,launchStart);
 }
 
 bool SmartHedge_IsEnabled()
@@ -4886,12 +5452,12 @@ void MasterPollDashboardButtons()
 
    if(ConsumeDashboardButtonState("Btn_CloseChart"))
    {
-      int symbolIndex = ResolveDashboardFocusSymbolIndex();
+      // Close Chart is bound to the EA chart symbol, independent of which
+      // dashboard row currently has focus.
+      int symbolIndex = GetSymbolIndex(_Symbol);
       if(symbolIndex < 0)
       {
-         symbolIndex = GetSymbolIndex(_Symbol);
-         if(symbolIndex == -1)
-            symbolIndex = GetSymbolIndex(RealSymbol);
+         symbolIndex = GetSymbolIndex(RealSymbol);
       }
 
       MasterEnqueueUiCommand(MBP_UI_CMD_CLOSE_SYMBOL, symbolIndex, "Btn_CloseChart");
@@ -5034,7 +5600,6 @@ void MasterApplyDashboardDataModeSelection()
          SymbolData[i].AnalysisSymbol = baseSymbol;
          SymbolData[i].symbol = baseSymbol;
          SymbolData[i].DataMode = MBP_DATA_LIVE;
-         SymbolData[i].RenkoFamily = MBP_RENKO_CLASSIC;
          SymbolData[i].BasketId = basketId;
          SymbolData[i].IsPrimaryBasket = isPrimaryBasket;
          SymbolData[i].BasketActive = basketActive;
@@ -5053,7 +5618,6 @@ void MasterApplyDashboardDataModeSelection()
       SymbolData[i].AccumulatedPruningLoss = pruningLoss;
       SymbolData[i].AccumulatedCriticalLoss = criticalLoss;
       SymbolData[i].DataMode = effectiveMode;
-      SymbolData[i].RenkoFamily = MBP_DataModeToRenkoFamily(effectiveMode);
    }
 
    Master_OnInit_Runtime();
@@ -5116,7 +5680,7 @@ void FinishAsyncControlJob()
       DailyGlobalProfit = 0.0;
       DailyGlobalLoss = 0.0;
       LastGlobalDailyReset = TimeCurrent();
-      InitReferenceEquity();
+      InitReferenceEquity(true);
       IsPaused = true;
 
       if(IsParallelCoordinatorMode())
@@ -5134,14 +5698,32 @@ void FinishAsyncControlJob()
 
       ResetBridgePendingRequest();
       GlobalTradingEnabled = true;
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiCheck(), " Reset sequence finished asynchronously. System locked in pause until user resumes.");
+      if(G_ResetLeftOpenPositions)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(),
+               " Master Reset cleared counters, but one or more bot positions remain open because the broker could not close them (often market closed). They were left open; the bot remains paused until you resume it.");
+      }
+      else if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print(EmojiCheck(), " Reset sequence finished asynchronously. System locked in pause until user resumes.");
    }
    else if(G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_ALL)
    {
+      IsPaused = G_TradeControlJobPriorPaused;
+      if(IsParallelCoordinatorMode())
+      {
+         MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, G_TradeControlJobPriorPaused);
+         MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, false);
+      }
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBroom(), " Manual global close finished.");
    }
    else if(G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_SYMBOL)
    {
+      IsPaused = G_TradeControlJobPriorPaused;
+      if(IsParallelCoordinatorMode())
+      {
+         MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, G_TradeControlJobPriorPaused);
+         MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, false);
+      }
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBroom(), " Manual chart close finished.");
    }
 
@@ -5150,11 +5732,43 @@ void FinishAsyncControlJob()
    G_TradeControlJobCursor = 0;
    G_TradeControlJobSymbolIndex = -1;
    G_TradeControlJobReason = "";
+   G_TradeControlJobTargetSymbol = "";
+   G_TradeControlJobPriorPaused = false;
+   G_ResetLeftOpenPositions = false;
    G_ResetPending = false;
    G_ResetTimestamp = 0;
+   MasterRefreshDashboardActionFeedback();
    MasterRaiseUiPriorityWindow(500);
    MarkIndicatorOverlayDirty();
    ChartRedraw(0);
+}
+
+void MasterRefreshDashboardActionFeedback()
+{
+   if(ObjectFind(0, "Btn_Pause") >= 0)
+   {
+      bool closeJob = (G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_ALL ||
+                       G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_SYMBOL);
+      ObjectSetString(0, "Btn_Pause", OBJPROP_TEXT,
+                      closeJob ? "Closing..." : (IsPaused ? "Resume" : "Pause Bot"));
+      ObjectSetInteger(0, "Btn_Pause", OBJPROP_BGCOLOR,
+                       closeJob ? clrDarkOrange : (IsPaused ? clrGreen : clrOrange));
+   }
+   if(ObjectFind(0, "Btn_MasterReset") >= 0)
+   {
+      ObjectSetString(0, "Btn_MasterReset", OBJPROP_TEXT,
+                      G_TradeControlJobType == MBP_CONTROL_JOB_RESET ? "Resetting..." : "Master Reset");
+   }
+   if(ObjectFind(0, "Btn_CloseAll") >= 0)
+   {
+      ObjectSetString(0, "Btn_CloseAll", OBJPROP_TEXT,
+                      G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_ALL ? "Closing..." : "Close ALL");
+   }
+   if(ObjectFind(0, "Btn_CloseChart") >= 0)
+   {
+      ObjectSetString(0, "Btn_CloseChart", OBJPROP_TEXT,
+                      G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_SYMBOL ? "Closing..." : "Close Chart");
+   }
 }
 
 bool StartAsyncControlJob(const int jobType, const int symbolIndex, const string reason)
@@ -5170,23 +5784,27 @@ bool StartAsyncControlJob(const int jobType, const int symbolIndex, const string
    G_TradeControlJobCursor = 0;
    G_TradeControlJobSymbolIndex = symbolIndex;
    G_TradeControlJobReason = reason;
+   G_TradeControlJobTargetSymbol = (jobType == MBP_CONTROL_JOB_CLOSE_SYMBOL &&
+      symbolIndex >= 0 && symbolIndex < ArraySize(SymbolData) && SymbolData[symbolIndex].active)
+      ? SymbolData[symbolIndex].symbol : (jobType == MBP_CONTROL_JOB_CLOSE_SYMBOL ? _Symbol : "");
    G_ResetPending = (jobType == MBP_CONTROL_JOB_RESET);
+   G_TradeControlJobPriorPaused = IsPaused;
+   G_ResetLeftOpenPositions = false;
    G_ResetTimestamp = GetTickCount();
+
+   // Freeze entry processing while an asynchronous close job is in flight.
+   // The saved pause state is restored for close-only jobs; reset remains paused.
+   IsPaused = true;
+   if(IsParallelCoordinatorMode())
+      MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, true);
+   MasterRefreshDashboardActionFeedback();
 
    if(jobType == MBP_CONTROL_JOB_RESET)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(EmojiReset(), " Master reset queued. Processing asynchronously.");
-      IsPaused = true;
       GlobalTradingEnabled = false;
       if(IsParallelCoordinatorMode())
       {
-         MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, true);
-         MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, true);
-      }
-      WipeAllTerminalGlobalVariables();
-      if(IsParallelCoordinatorMode())
-      {
-         MBP_WriteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey, ChartID());
          MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, true);
          MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, true);
       }
@@ -5209,10 +5827,22 @@ void MasterExecuteUiCommand(const SMasterUiCommand &cmd)
    switch(cmd.type)
    {
       case MBP_UI_CMD_TOGGLE_PAUSE:
+         if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiPause(), " Master Reset is running; bot remains paused until reset completes.");
+            break;
+         }
+         if(G_TradeControlJobType != MBP_CONTROL_JOB_NONE)
+         {
+            G_TradeControlJobPriorPaused = !G_TradeControlJobPriorPaused;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Pause state will be ", G_TradeControlJobPriorPaused ? "ON" : "OFF", " after the close job completes.");
+            break;
+         }
          IsPaused = !IsPaused;
          if(IsParallelCoordinatorMode())
             MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, IsPaused);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(IsPaused ? (EmojiPause() + " Bot paused.") : (EmojiCheck() + " Bot resumed."));
+         MasterRefreshDashboardActionFeedback();
          break;
 
       case MBP_UI_CMD_TOGGLE_COLLAPSE:
@@ -5296,7 +5926,7 @@ void MasterExecuteUiCommand(const SMasterUiCommand &cmd)
 
       case MBP_UI_CMD_SETTINGS_MODE_NEXT:
          G_DashboardSettingsModeCursor++;
-         if(G_DashboardSettingsModeCursor > 8)
+         if(G_DashboardSettingsModeCursor > 4)
             G_DashboardSettingsModeCursor = 0;
          DestroyDashboard();
          CreateDashboard();
@@ -5327,6 +5957,7 @@ void MasterExecuteUiCommand(const SMasterUiCommand &cmd)
    }
 
    G_ForceDashboardRefresh = true;
+   MasterRefreshDashboardActionFeedback();
    ChartRedraw(0);
 }
 
@@ -5361,19 +5992,37 @@ void MasterProcessTradeControlLane()
    switch(G_TradeControlJobPhase)
    {
       case MBP_CONTROL_PHASE_PREPARE:
+         if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
+         {
+            // The reset click now only arms the async job. Perform the global
+            // cleanup in the timer lane so a large terminal variable set
+            // cannot freeze the chart-event handler.
+            WipeAllTerminalGlobalVariables();
+            if(IsParallelCoordinatorMode())
+            {
+               MBP_WriteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey, ChartID());
+               MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, true);
+               MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, true);
+            }
+         }
          G_TradeControlJobCursor = 0;
          G_TradeControlJobPhase = MBP_CONTROL_PHASE_CLOSE_SYMBOLS;
          return;
 
       case MBP_CONTROL_PHASE_CLOSE_SYMBOLS:
       {
+         // Master Reset has already paused entries. One global close pass is
+         // enough; per-symbol grid close retries would loop while the market
+         // is closed and prevent the reset counters from being wiped.
+         if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
+         {
+            G_TradeControlJobPhase = MBP_CONTROL_PHASE_CLOSE_GLOBALS;
+            return;
+         }
          if(G_TradeControlJobType == MBP_CONTROL_JOB_CLOSE_SYMBOL)
          {
-            if(G_TradeControlJobSymbolIndex >= 0 && G_TradeControlJobSymbolIndex < ArraySize(SymbolData) &&
-               SymbolData[G_TradeControlJobSymbolIndex].active)
-            {
-               CloseAllGridPositions(G_TradeControlJobSymbolIndex, G_TradeControlJobReason);
-            }
+            if(!CloseAllBotPositionsForSymbol(G_TradeControlJobTargetSymbol, G_TradeControlJobReason))
+               return;
             G_TradeControlJobPhase = MBP_CONTROL_PHASE_FINALIZE;
             return;
          }
@@ -5383,7 +6032,8 @@ void MasterProcessTradeControlLane()
 
          if(G_TradeControlJobCursor < ArraySize(SymbolData))
          {
-            CloseAllGridPositions(G_TradeControlJobCursor, G_TradeControlJobReason);
+            if(!CloseAllGridPositions(G_TradeControlJobCursor, G_TradeControlJobReason))
+               return;
             G_TradeControlJobCursor++;
             return;
          }
@@ -5393,7 +6043,18 @@ void MasterProcessTradeControlLane()
       }
 
       case MBP_CONTROL_PHASE_CLOSE_GLOBALS:
-         CloseAllGlobalPositions(G_TradeControlJobReason);
+      {
+         bool allClosed = CloseAllGlobalPositions(G_TradeControlJobReason);
+         if(!allClosed && G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
+         {
+            G_ResetLeftOpenPositions = true;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print(EmojiWarning(), " Master Reset could not close every bot position (retcode=",
+                     Trade.ResultRetcode(), " ", Trade.ResultRetcodeDescription(),
+                     "). Remaining positions are left open; counters will be cleared and trading stays paused.");
+         }
+         else if(!allClosed)
+            return;
          if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
          {
             G_TradeControlJobCursor = 0;
@@ -5404,6 +6065,7 @@ void MasterProcessTradeControlLane()
             G_TradeControlJobPhase = MBP_CONTROL_PHASE_FINALIZE;
          }
          return;
+      }
 
       case MBP_CONTROL_PHASE_WIPE_SYMBOLS:
          while(G_TradeControlJobCursor < ArraySize(SymbolData) && !SymbolData[G_TradeControlJobCursor].active)
@@ -5569,14 +6231,23 @@ bool InitializeCoordinatorSymbolState(const string symbol, const int index)
    SymbolData[index].BasketActive = false;
    SymbolData[index].BasketInitialEntry = 0.0;
    SymbolData[index].BasketDirection = POSITION_TYPE_BUY;
+   SymbolData[index].GridBasketBaseLot = 0.0;
+   SymbolData[index].LastStackEntryPrice = 0.0;
+   SymbolData[index].LastStackSpacingLogMs = 0;
+   SymbolData[index].LastStackTime = 0;
    ENUM_MBP_DATA_MODE effectiveMode = MBP_EffectiveDataMode();
-   SymbolData[index].DataMode = effectiveMode;
-   SymbolData[index].RenkoFamily = MBP_DataModeToRenkoFamily(effectiveMode);
+   const bool externalAnalysis = MBP_IsExternalCustomAnalysisSymbol(symbol);
+   SymbolData[index].DataMode = externalAnalysis ? MBP_DATA_LIVE : effectiveMode;
    SymbolData[index].BaseSymbol = baseSymbol;
-   SymbolData[index].AnalysisSymbol = MBP_IsSyntheticDataMode(effectiveMode)
-                                     ? ResolveSyntheticChartSymbolName(baseSymbol, effectiveMode)
-                                     : baseSymbol;
+   SymbolData[index].AnalysisSymbol = externalAnalysis ? symbol :
+                                     (MBP_IsSyntheticDataMode(effectiveMode)
+                                      ? ResolveSyntheticChartSymbolName(baseSymbol, effectiveMode)
+                                      : baseSymbol);
    SymbolData[index].symbol = SymbolData[index].AnalysisSymbol;
+
+   if(externalAnalysis && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print("[Coordinator] External custom analysis feed selected: analysis=", symbol,
+            " execution=", baseSymbol, "; no synthetic chart will be generated for this symbol.");
 
    for(int ma = 0; ma < 5; ma++)
       for(int tf = 0; tf < 7; tf++)
@@ -5585,6 +6256,19 @@ bool InitializeCoordinatorSymbolState(const string symbol, const int index)
    SymbolData[index].ATR_Handle = INVALID_HANDLE;
    SymbolData[index].ADX_Handle = INVALID_HANDLE;
    SymbolData[index].MA_SL_Handle = INVALID_HANDLE;
+   SymbolData[index].DailyATR_Handle = INVALID_HANDLE;
+   SymbolData[index].DailyATR_ClosedValue = 0.0;
+   SymbolData[index].DailyATR_ClosedBarTime = 0;
+   SymbolData[index].DailyATR_LastAttemptMs = 0;
+   SymbolData[index].DailyATR_LastWarnMs = 0;
+   SymbolData[index].DailyATR_ClosedReady = false;
+   SymbolData[index].AccountLossBaselineFloating = 0.0;
+   SymbolData[index].AccountLossRealizedSinceBaseline = 0.0;
+   SymbolData[index].AccountLossBaselineReady = false;
+   SymbolData[index].AccountLossBlocked = false;
+   SymbolData[index].AccountLossClosePending = false;
+   SymbolData[index].AccountLossResumeTime = 0;
+   SymbolData[index].PendingTrailMasterMoved = false;
    SymbolData[index].LastShadowUpdate = 0;
 
    return true;
@@ -5595,6 +6279,7 @@ bool InitializeCoordinatorSymbolState(const string symbol, const int index)
 int Master_OnInit()
   {
     ResetSystemSnapshot();
+    MasterTradeVisualsInit();
     G_WorkerBootstrapCompleted = false;
     if(IsParallelWorkerMode())
       {
@@ -5710,7 +6395,6 @@ int Master_OnInit()
       SymbolData[i].AnalysisSymbol = seededBaseSymbol;
       ENUM_MBP_DATA_MODE effectiveMode = MBP_EffectiveDataMode();
       SymbolData[i].DataMode = effectiveMode;
-      SymbolData[i].RenkoFamily = MBP_DataModeToRenkoFamily(effectiveMode);
       SymbolData[i].active = false;
       SymbolData[i].LastTickMsc = 0;
       SymbolData[i].LastProcessedSourceTickMsc = 0;
@@ -5818,14 +6502,16 @@ int Master_OnInit()
       }
 
       ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
-      if(ShowDashboard)
+      if(DashboardEnabledForThisChart())
       {
          DestroyDashboard();
          CreateDashboard();
       }
+      else
+         DestroyDashboard();
       InitIndicatorOverlay();
-      RefreshIndicatorOverlay(true);
       RefreshCurrentChartBoxLines(true);
+      RefreshIndicatorOverlay(true);
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("MultiBotPro EA Initialized Successfully");
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Account: ", AccountInfoDouble(ACCOUNT_BALANCE), " ", AccountInfoString(ACCOUNT_CURRENCY));
@@ -5848,6 +6534,7 @@ int Master_OnInit()
          EffectiveMasterRisk = InpMasterRisk;
       }
 
+      ShadowMaster_PollConfigUpdates(true);
       G_WorkerBootstrapCompleted = true;
       G_InitInProgress = false;
       MasterPublishWorkerHeartbeatState("RUNNING", true);
@@ -5886,11 +6573,13 @@ int Master_OnInit()
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
 
 // Create Dashboard
-   if(ShowDashboard)
+   if(DashboardEnabledForThisChart())
      {
       DestroyDashboard();
       CreateDashboard();
      }
+   else
+      DestroyDashboard();
 // Initialize Manual Panel State (Hidden by default)
 //ShowManualPanel = true;
 
@@ -5904,8 +6593,8 @@ int Master_OnInit()
        }
 
        InitIndicatorOverlay();
-       RefreshIndicatorOverlay(true);
        RefreshCurrentChartBoxLines(true);
+       RefreshIndicatorOverlay(true);
     }
 
 // 9. LOGGING & DEBUG PRINTS
@@ -6178,6 +6867,14 @@ void Master_OnDeinit(const int reason)
             if(!MBP_IsChartAlive(workerChartId))
                continue;
 
+            if(MBP_ReadWorkerRestoreTemplate(workerChartId) != "")
+            {
+               // Keep externally generated custom charts open and restore their
+               // original template, which detaches our worker EA cleanly.
+               MBP_RestoreAdoptedExternalChart(workerChartId);
+               continue;
+            }
+
             ResetLastError();
             if(ChartClose(workerChartId))
             {
@@ -6216,6 +6913,13 @@ void Master_OnDeinit(const int reason)
                                            assignedAt) &&
                   MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey))
                {
+                   if(MBP_ReadWorkerRestoreTemplate(chartId) != "")
+                   {
+                      MBP_RestoreAdoptedExternalChart(chartId);
+                      chartId = nextChartId;
+                      continue;
+                   }
+
                   ResetLastError();
                   if(ChartClose(chartId))
                   {
@@ -6279,62 +6983,111 @@ bool MasterIsUiPriorityWindowActive()
 
 void MasterPublishCoordinatorAliveHeartbeatFast()
 {
-   if(!IsParallelCoordinatorMode() || G_RuntimeCoordinatorKey == "")
+   if(!IsParallelCoordinatorMode() || !MBP_HasCoordinatorLease() || G_RuntimeCoordinatorKey == "")
       return;
 
    MBP_WriteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey, ChartID());
 }
 
+// A worker with live baskets remains responsible for managing those trades if
+// its coordinator is delayed or exits. Degraded mode pauses fresh signal
+// entries while existing grid recovery and phase-2 management keep running.
 bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
 {
    if(!IsParallelWorkerMode() || G_RuntimeCoordinatorKey == "")
+   {
+      G_WorkerCoordinatorDegraded = false;
       return false;
+   }
 
    static ulong missingStartedMs = 0;
    static ulong lastWarnMs = 0;
    string coordAliveGV = MBP_CoordAliveGVName(G_RuntimeCoordinatorKey);
    ulong nowMs = GetTickCount64();
 
+   string assignedSymbol = "";
+   string assignedSymbolsCsv = "";
+   string assignedChartSymbol = "";
+   string assignedCoordinatorKey = "";
+   long assignedCoordinatorChartId = 0;
+   string assignedSignature = "";
+   datetime assignedAt = 0;
+   if(MBP_ReadWorkerAssignment(ChartID(), assignedSymbol, assignedSymbolsCsv,
+                               assignedChartSymbol, assignedCoordinatorKey,
+                               assignedCoordinatorChartId, assignedSignature, assignedAt) &&
+      (assignedCoordinatorKey == "" ||
+       MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey)) &&
+      assignedCoordinatorChartId > 0)
+   {
+      long liveOwnerChart = MBP_ReadCoordinatorOwnerChartId(G_RuntimeCoordinatorKey);
+      if(liveOwnerChart > 0 && liveOwnerChart != assignedCoordinatorChartId)
+      {
+         G_WorkerCoordinatorDegraded = true;
+         if(nowMs - lastWarnMs >= 30000)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(),
+                  " Worker assignment owner changed: assigned coordinator chart=",
+                  assignedCoordinatorChartId, " live owner chart=", liveOwnerChart,
+                  ". Worker remains in basket-management mode until reassigned. Key=",
+                  G_RuntimeCoordinatorKey, " context=", context, ".");
+            lastWarnMs = nowMs;
+         }
+         return true;
+      }
+   }
+
    if(!GlobalVariableCheck(coordAliveGV))
    {
       if(missingStartedMs == 0)
          missingStartedMs = nowMs;
       if((nowMs - missingStartedMs) <= 15000)
+      {
+         G_WorkerCoordinatorDegraded = false;
          return false;
+      }
 
+      G_WorkerCoordinatorDegraded = true;
       if(nowMs - lastWarnMs >= 30000)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(EmojiWarning(), " Worker removing itself: coordinator heartbeat missing for key=",
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Coordinator heartbeat missing; worker entering existing-basket management mode. New signal entries are paused. Key=",
                G_RuntimeCoordinatorKey, " context=", context, ".");
          lastWarnMs = nowMs;
       }
-      ExpertRemove();
-      ChartClose(ChartID());
       return true;
    }
 
    missingStartedMs = 0;
    ulong lastBeat = (ulong)GlobalVariableGet(coordAliveGV);
    if(lastBeat <= 0 || nowMs < lastBeat)
+   {
+      G_WorkerCoordinatorDegraded = false;
       return false;
+   }
 
    ulong staleMs = nowMs - lastBeat;
    if(staleMs <= 10000)
+   {
+      G_WorkerCoordinatorDegraded = false;
       return false;
+   }
 
    long ownerChartId = MBP_ReadCoordinatorOwnerChartId(G_RuntimeCoordinatorKey);
    bool ownerAlive = (ownerChartId > 0 && MBP_IsChartAlive(ownerChartId));
    if(ownerAlive)
    {
       if(staleMs <= 300000)
+      {
+         G_WorkerCoordinatorDegraded = false;
          return false;
+      }
 
+      G_WorkerCoordinatorDegraded = true;
       if(nowMs - lastWarnMs >= 30000)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(EmojiWarning(), " Worker pausing: coordinator heartbeat stale (",
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Coordinator heartbeat stale (",
                staleMs / 1000, "s). Key=", G_RuntimeCoordinatorKey,
                " ownerChart=", ownerChartId,
-               " ownerAlive=true. Halting trades until coordinator returns.");
+               " ownerAlive=true. Worker continues managing existing baskets; new signal entries are paused.");
          lastWarnMs = nowMs;
       }
 
@@ -6343,25 +7096,26 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
 
    if(!ownerAlive && staleMs > 15000)
    {
+      G_WorkerCoordinatorDegraded = true;
       if(nowMs - lastWarnMs >= 30000)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Worker removing itself: coordinator owner is gone (",
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Coordinator owner is gone (",
                staleMs / 1000, "s stale). Key=", G_RuntimeCoordinatorKey,
-               " ownerChart=", ownerChartId, " context=", context, ".");
+               " ownerChart=", ownerChartId,
+               "). Worker continues managing existing baskets; new signal entries are paused.");
          lastWarnMs = nowMs;
       }
-      ExpertRemove();
-      ChartClose(ChartID());
       return true;
    }
 
+   G_WorkerCoordinatorDegraded = true;
    if(nowMs - lastWarnMs >= 30000)
    {
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(EmojiWarning(), " Worker pausing: coordinator heartbeat stale (",
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Coordinator heartbeat stale (",
             staleMs / 1000, "s). Key=", G_RuntimeCoordinatorKey,
             " ownerChart=", ownerChartId,
             " ownerAlive=", (ownerAlive ? "true" : "false"),
-            ". Halting trades until coordinator returns.");
+            ". Worker continues managing existing baskets; new signal entries are paused.");
       lastWarnMs = nowMs;
    }
 
@@ -6370,10 +7124,27 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
 
 void Master_OnTimer()
 {
+   if(!IsParallelWorkerMode())
+   {
+      static ulong lastAccountGuardMs = 0;
+      ulong accountGuardNowMs = GetTickCount64();
+      if(lastAccountGuardMs == 0 || accountGuardNowMs < lastAccountGuardMs || accountGuardNowMs-lastAccountGuardMs >= 250)
+      {
+         CheckGlobalDollarLimits();
+         CheckAccountEquityLimits();
+         lastAccountGuardMs = accountGuardNowMs;
+      }
+      if(TimeCurrent() - LastGlobalCheck > 60)
+      {
+         CheckGlobalLimits();
+         LastGlobalCheck = TimeCurrent();
+      }
+   }
+
    if(IsParallelWorkerMode())
    {
-      if(MBP_WorkerShouldStopForMissingCoordinator("timer"))
-         return;
+      // Refresh degraded-mode state, but keep worker-side timer services alive.
+      MBP_WorkerShouldStopForMissingCoordinator("timer");
 
       if(G_RuntimeCoordinatorKey != "")
       {
@@ -6382,19 +7153,39 @@ void Master_OnTimer()
       }
 
       MasterPublishWorkerHeartbeat();
+      ShadowMaster_PollConfigUpdates(false);
       MasterPumpTimerServices();
 
-      if(ShowDashboard && !DashboardCollapsed)
+      if(DashboardEnabledForThisChart() && !DashboardCollapsed && !IsDragging && !G_DashboardDragArmed)
          UpdateDashboard(0);
 
-      RefreshIndicatorOverlay(false);
-      RefreshCurrentChartBoxLines(false);
+      if(MasterVisualRefreshDue(false))
+      {
+         RefreshCurrentChartBoxLines(false);
+         RefreshIndicatorOverlay(false);
+      }
 
       return;
    }
 
    MasterPublishCoordinatorAliveHeartbeatFast();
    G_Coordinator.ProcessCycle();
+}
+
+// Share one bar gate across timer and tick paths so visual work cannot be
+// repeated twice within the same chart bar. Chart events still run immediately.
+bool MasterVisualRefreshDue(const bool force)
+{
+   if(force || !InpRefreshVisualsPerBar)
+      return true;
+   static datetime lastVisualBar = 0;
+   datetime currentBar = iTime(_Symbol, PERIOD_CURRENT, 0);
+   if(currentBar <= 0)
+      currentBar = TimeCurrent();
+   if(currentBar == lastVisualBar)
+      return false;
+   lastVisualBar = currentBar;
+   return true;
 }
 
 
@@ -6408,8 +7199,9 @@ void Master_OnTick()
 
    MasterPublishCoordinatorAliveHeartbeatFast();
 
-   if(MBP_WorkerShouldStopForMissingCoordinator("tick"))
-      return;
+   // A missing coordinator blocks fresh entries, not protection/management of
+   // baskets already owned by this worker.
+   MBP_WorkerShouldStopForMissingCoordinator("tick");
 
    if(IsParallelWorkerMode() && G_RuntimeCoordinatorKey != "")
    {
@@ -6417,9 +7209,10 @@ void Master_OnTick()
       IsPaused = coordPaused;
    }
 
-   if(MBP_WorkerTradingPausedForRenkoBuild())
+   if(MBP_EffectiveDataMode() != MBP_DATA_RENKO_V3 &&
+      MBP_WorkerTradingPausedForCustomChartBuild())
    {
-      MasterPublishWorkerHeartbeatState("BUILDING_RENKO", false);
+      MasterPublishWorkerHeartbeatState("BUILDING_CUSTOM_CHART", false);
       return;
    }
 
@@ -6476,14 +7269,6 @@ void Master_OnTick()
      }
    if(!IsParallelWorkerMode())
    {
-      CheckGlobalDollarLimits();
-      CheckAccountEquityLimits();
-
-      if(TimeCurrent() - LastGlobalCheck > 60)
-      {
-         CheckGlobalLimits();
-         LastGlobalCheck = TimeCurrent();
-      }
    }
 
    // ==================================================================
@@ -6513,7 +7298,7 @@ void Master_OnTick()
    if(!uiPanelActive &&
       (lastTickBridgeServiceMs == 0 ||
        nowBridgeMs <= lastTickBridgeServiceMs ||
-       (nowBridgeMs - lastTickBridgeServiceMs) >= 250))
+       (nowBridgeMs - lastTickBridgeServiceMs) >= 500))
    {
       ProcessBridgePendingRequest();
       FlushBridgeSignalQueue();
@@ -6607,7 +7392,18 @@ if(G_Cache_IsHardBlock)
       // --------------------------------------------------------
       // ZONE 2: PRICE DEPENDENT LOGIC (Only Execute on New Tick)
       // --------------------------------------------------------
-      if(hasNewTick)
+      double renkoPublished = 0;
+      bool renkoPending = false;
+      if(SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3)
+      {
+         if(MBP_RenkoV3ExternalSymbol(symbol))
+            renkoPublished = (double)iTime(symbol, PERIOD_M1, 1);
+         else
+            GlobalVariableGet(MBP_RenkoV3SequenceKey(symbol), renkoPublished);
+         renkoPending = renkoPublished > 0 &&
+                        (long)renkoPublished != SymbolData[symbolIndex].RenkoV3EntrySequence;
+      }
+      if(hasNewTick || renkoPending)
       {
          // --- A. Indicator & Signal Updates ---
          SymbolData[symbolIndex].NonGridSLMovedThisTick = false;
@@ -6632,8 +7428,14 @@ if(G_Cache_IsHardBlock)
          UpdatePositionTracking(symbolIndex);
 
          // --- B. Entry Signals ---
-         bool allowEntry = !IsBotPaused() && G_Cache_IsTradingTime && !G_Cache_IsNewsTime;
-         if(IsBotPaused())
+         bool accountSymbolBlocked=IsAccountLossSymbolBlocked(symbolIndex);
+         bool allowEntry = !IsBotPaused() && !accountSymbolBlocked && !G_WorkerCoordinatorDegraded &&
+                           G_Cache_IsTradingTime && !G_Cache_IsNewsTime;
+         if(accountSymbolBlocked)
+         {
+            SetEntryGateDiagnostic(symbolIndex, ENTRY_GATE_SYSTEM_BLOCKED, "Per-symbol account loss limit lock");
+         }
+         else if(IsBotPaused())
          {
             SetEntryGateDiagnostic(symbolIndex, ENTRY_GATE_SYSTEM_BLOCKED, "Bot is paused");
          }
@@ -6656,23 +7458,73 @@ if(G_Cache_IsHardBlock)
          }
 
          bool doSignalCheck = allowEntry && isPrimaryBasket;
+         if(doSignalCheck && SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3 &&
+            !MBP_RenkoV3FeedReady(SymbolData[symbolIndex].symbol))
+         {
+            SetEntryGateDiagnostic(symbolIndex, ENTRY_GATE_SIGNAL_STACK,
+                                   "Waiting for the Renko V3 feed to catch up", false);
+            doSignalCheck = false;
+         }
          if(doSignalCheck)
          {
-            if(InpProcessSignalsPerBar && !isNewBar)
+            if(InpProcessSignalsPerBar && SymbolData[symbolIndex].DataMode != MBP_DATA_RENKO_V3 &&
+               SymbolData[symbolIndex].ProcessedThisCandle)
             {
                SetEntryGateDiagnostic(symbolIndex, ENTRY_GATE_SIGNAL_STACK, "Waiting for a new bar", false);
             }
             else
             {
-               if(UseORReversal) CheckORReversalSignals(symbolIndex);
-               else CheckEntrySignals(symbolIndex);
+               // If the stable ATR snapshot is still warming up, keep this
+               // candle pending and retry on later ticks instead of consuming
+               // the bar's only entry check with a temporary data failure.
+               bool atrReadyForEntry = true;
+               if(!UseORReversal && MaxSpreadATR > 0.0)
+               {
+                  double entryATR=0.0;
+                  atrReadyForEntry=GetStableATR(symbolIndex,entryATR);
+                  if(!atrReadyForEntry)
+                  {
+                     RefreshStableATRCache(symbolIndex,false);
+                     atrReadyForEntry=GetStableATR(symbolIndex,entryATR);
+                  }
+               }
+               if(atrReadyForEntry && !UseORReversal && RiskMode==RISK_MODE_GRID &&
+                  MaxGridDistanceDailyATR>0.0)
+               {
+                  double capDailyATR=0.0;
+                  atrReadyForEntry=GetStableDailyATR(symbolIndex,capDailyATR);
+                  if(!atrReadyForEntry)
+                  {
+                     RefreshDailyATRCache(symbolIndex,false);
+                     atrReadyForEntry=GetStableDailyATR(symbolIndex,capDailyATR);
+                  }
+               }
+
+               if(!atrReadyForEntry)
+               {
+                  SetEntryGateDiagnostic(symbolIndex, ENTRY_GATE_SIGNAL_STACK,
+                                         "Waiting for stable entry/grid-cap ATR data", false);
+               }
+               else
+               {
+                  if(UseORReversal) CheckORReversalSignals(symbolIndex);
+                  else CheckEntrySignals(symbolIndex);
+                  if(InpProcessSignalsPerBar)
+                     SymbolData[symbolIndex].ProcessedThisCandle = true;
+               }
             }
          }
          // --- C. Trade Management (Trailing, Grids, Stacks) ---
          ManageAllPositionsOnTick(symbolIndex);
          if(SymbolData[symbolIndex].HasPendingTrail) ApplyPendingTrail(symbolIndex);
 
-         if(!IsBotPaused())
+         if(SymbolData[symbolIndex].GridProtectionPending)
+         {
+            int protectionBasket=SymbolData[symbolIndex].GridProtectionBasketId;
+            if(protectionBasket<0) protectionBasket=BasketRuntimeIdForIndex(symbolIndex);
+            TransitionToGridPhase2(symbolIndex,protectionBasket);
+         }
+         else if(!IsBotPaused())
          {
             CheckStackTradesOnTick(symbolIndex);
 
@@ -6701,13 +7553,14 @@ if(G_Cache_IsHardBlock)
    if(totalSymbols > 0)
       G_TickPumpCursor = nextTickCursor;
 
-   if(!uiPanelActive)
+   bool visualRefreshDue = (!uiPanelActive && MasterVisualRefreshDue(false));
+   if(!uiPanelActive && visualRefreshDue)
    {
-      RefreshIndicatorOverlay(false);
       RefreshCurrentChartBoxLines(false);
+      RefreshIndicatorOverlay(false);
    }
 
-   if(InpShowSyntheticVisuals && !uiPanelActive)
+   if(InpShowSyntheticVisuals && !uiPanelActive && visualRefreshDue)
       Master_RefreshChartVisualPackages(false);
 }
 
@@ -6716,18 +7569,33 @@ if(G_Cache_IsHardBlock)
 //+------------------------------------------------------------------+
 void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
 {
+   InvalidatePositionTrackingSnapshots();
    if(IsParallelCoordinatorMode())
+   {
+      // The coordinator owns portfolio-level risk accounting; record each
+      // managed close once here while workers continue their local bookkeeping.
+      if(trans.type==TRADE_TRANSACTION_DEAL_ADD && HistoryDealSelect(trans.deal))
+      {
+         long coordinatorMagic=HistoryDealGetInteger(trans.deal,DEAL_MAGIC);
+         ENUM_DEAL_ENTRY coordinatorEntry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
+         if(IsAppTrade(coordinatorMagic) && (coordinatorEntry==DEAL_ENTRY_OUT ||
+            coordinatorEntry==DEAL_ENTRY_OUT_BY || coordinatorEntry==DEAL_ENTRY_INOUT))
+         {
+            string riskSymbol=HistoryDealGetString(trans.deal,DEAL_SYMBOL);
+            RecordPerSymbolAccountLossDeal(riskSymbol,
+               HistoryDealGetDouble(trans.deal,DEAL_PROFIT)+
+               HistoryDealGetDouble(trans.deal,DEAL_SWAP)+
+               HistoryDealGetDouble(trans.deal,DEAL_COMMISSION));
+         }
+      }
       return;
+   }
 
-   // WORKER COORDINATOR HEARTBEAT GUARD (mirrors the gate in Master_OnTick).
-   // If we're a worker and the coordinator is silent, suppress trade-transaction
-   // processing too — otherwise a paused worker still emits bridge signals for
-   // trades placed by another chart that filled in for the missing coordinator,
-   // producing the duplicate-emit pattern seen in the log.
-   if(MBP_WorkerShouldStopForMissingCoordinator("trade"))
-      return;
+   // Even when coordination is unavailable, process closes/deals so basket
+   // state and recovery accounting stay synchronized.
+   MBP_WorkerShouldStopForMissingCoordinator("trade");
 
-   if(MBP_WorkerTradingPausedForRenkoBuild())
+   if(MBP_WorkerTradingPausedForCustomChartBuild())
       return;
 
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
@@ -6735,11 +7603,21 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
       ulong dealTicket = trans.deal;
       if(HistoryDealSelect(dealTicket))
       {
+         MasterRecordTradeVisualDeal(dealTicket);
          long magic = HistoryDealGetInteger(dealTicket, DEAL_MAGIC);
          if(!IsAppTrade(magic))
             return;
 
          ENUM_DEAL_ENTRY entryType = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
+         if(entryType == DEAL_ENTRY_OUT || entryType == DEAL_ENTRY_OUT_BY || entryType == DEAL_ENTRY_INOUT)
+         {
+            string accountRiskSymbol=HistoryDealGetString(dealTicket,DEAL_SYMBOL);
+            if(MasterRuntimeShouldHandleTradeSymbol(accountRiskSymbol))
+               RecordPerSymbolAccountLossDeal(accountRiskSymbol,
+                  HistoryDealGetDouble(dealTicket,DEAL_PROFIT)+
+                  HistoryDealGetDouble(dealTicket,DEAL_SWAP)+
+                  HistoryDealGetDouble(dealTicket,DEAL_COMMISSION));
+         }
 
          // We only care when trades CLOSE (Entry Out)
          if(entryType == DEAL_ENTRY_OUT)
@@ -7047,6 +7925,13 @@ struct SBankSaveCache
 };
 static SBankSaveCache g_BankSaveCache[];
 
+double MBP_NormalizeBankAmount(const double amount)
+{
+   if(!MathIsValidNumber(amount) || amount < 0.0)
+      return 0.0;
+   return NormalizeDouble(amount, 2);
+}
+
 void SaveBankState(int idx)
 {
    // --- FIX START: BLOCK SAVING DURING RESET ---
@@ -7058,8 +7943,10 @@ void SaveBankState(int idx)
    if(idx >= ArraySize(g_BankSaveCache))
       ArrayResize(g_BankSaveCache, idx + 1, 16);
 
-   double curPrune = SymbolData[idx].AccumulatedPruningLoss;
-   double curCrit  = SymbolData[idx].AccumulatedCriticalLoss;
+   double curPrune = MBP_NormalizeBankAmount(SymbolData[idx].AccumulatedPruningLoss);
+   double curCrit  = MBP_NormalizeBankAmount(SymbolData[idx].AccumulatedCriticalLoss);
+   SymbolData[idx].AccumulatedPruningLoss = curPrune;
+   SymbolData[idx].AccumulatedCriticalLoss = curCrit;
 
    if(g_BankSaveCache[idx].initialized &&
       g_BankSaveCache[idx].lastPrune == curPrune &&
@@ -7093,10 +7980,24 @@ void LoadBankState(int idx)
    string cName = StringFormat("MBP_%d_%s_Crit", MagicNumber, sym);
    
    // Load if exists, otherwise keep default 0
-   if(GlobalVariableCheck(pName)) 
-      SymbolData[idx].AccumulatedPruningLoss = GlobalVariableGet(pName);
-   if(GlobalVariableCheck(cName)) 
-      SymbolData[idx].AccumulatedCriticalLoss = GlobalVariableGet(cName);
+   if(GlobalVariableCheck(pName))
+   {
+      double saved = GlobalVariableGet(pName);
+      SymbolData[idx].AccumulatedPruningLoss = MBP_NormalizeBankAmount(saved);
+      if(!MathIsValidNumber(saved) || saved < 0.0)
+         GlobalVariableDel(pName);
+      else if(SymbolData[idx].AccumulatedPruningLoss != saved)
+         GlobalVariableSet(pName, SymbolData[idx].AccumulatedPruningLoss);
+   }
+   if(GlobalVariableCheck(cName))
+   {
+      double saved = GlobalVariableGet(cName);
+      SymbolData[idx].AccumulatedCriticalLoss = MBP_NormalizeBankAmount(saved);
+      if(!MathIsValidNumber(saved) || saved < 0.0)
+         GlobalVariableDel(cName);
+      else if(SymbolData[idx].AccumulatedCriticalLoss != saved)
+         GlobalVariableSet(cName, SymbolData[idx].AccumulatedCriticalLoss);
+   }
 
    if(idx >= 0 && idx < ArraySize(g_BankSaveCache))
    {
@@ -7152,24 +8053,6 @@ string GetAuthURL()
    // Replace these numbers with the ASCII values of your actual Apps Script URL
    uchar secret_url[] = {104, 116, 116, 112, 115, 58, 47, 47, 115, 99, 114, 105, 112, 116, 46, 103, 111, 111, 103, 108, 101, 46, 99, 111, 109, 47, 109, 97, 99, 114, 111, 115, 47, 115, 47, 65, 75, 102, 121, 99, 98, 122, 95, 54, 57, 71, 75, 45, 68, 99, 81, 86, 70, 78, 50, 109, 66, 97, 86, 74, 78, 67, 121, 122, 121, 54, 71, 76, 107, 51, 111, 120, 51, 55, 115, 105, 68, 86, 87, 114, 102, 45, 71, 97, 102, 110, 53, 108, 79, 71, 65, 99, 103, 119, 106, 108, 107, 81, 75, 84, 71, 49, 73, 87, 56, 118, 52, 111, 65, 47, 101, 120, 101, 99}; 
    return CharArrayToString(secret_url);
-  }
-
-// Hardware ID Generation (Combines CPU architecture and Terminal Path)
-string GetHWID()
-  {
-   string base_str = TerminalInfoString(TERMINAL_CPU_ARCHITECTURE) + 
-                     TerminalInfoString(TERMINAL_DATA_PATH);
-   
-   // Native custom hash generation
-   long hash = 0;
-   for(int i = 0; i < StringLen(base_str); i++)
-     {
-      // Multiply by a prime number (31) and add the ASCII value of the character
-      hash = (hash * 31) + StringGetCharacter(base_str, i);
-     }
-     
-   // Return as a positive string number
-   return IntegerToString(MathAbs(hash));
   }
 
 #define LICENSE_FAST_CACHE_SECONDS 120
@@ -7300,25 +8183,18 @@ bool VerifyLicense()
    string cookie = NULL, headers;
    char post[], result[];
 
-   // --- MIDNIGHT ROLLOVER FIX ---
-   // We cache the account and HWID in static memory so a brief broker 
-   // disconnect never accidentally returns '0' to the security server.
-   static long cached_account = 0;
-   static string cached_hwid = "";
+   // Account number is the sole license identity. Read it on every check so
+   // changing the logged-in trading account cannot reuse another account's
+   // cached identity or grace period.
+   long licenseAccount = AccountInfoInteger(ACCOUNT_LOGIN);
 
-   if(cached_account == 0)
-     {
-      cached_account = AccountInfoInteger(ACCOUNT_LOGIN);
-      cached_hwid = GetHWID();
-     }
-
-   if(UseRecentLicenseCache(cached_account))
+   if(UseRecentLicenseCache(licenseAccount))
       return true;
 
-   if(UseLicenseReloadGrace(cached_account))
+   if(UseLicenseReloadGrace(licenseAccount))
       return true;
      
-   if(cached_account == 0)
+   if(licenseAccount == 0)
      {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Terminal disconnected from the broker. Delaying the background license check.");
       return true; 
@@ -7326,7 +8202,7 @@ bool VerifyLicense()
    // -----------------------------
    
    // Prepare POST payload
-   string post_data = "key=" + InpLicenseKey + "&account=" + IntegerToString(cached_account) + "&hwid=" + cached_hwid;
+   string post_data = "key=" + InpLicenseKey + "&account=" + IntegerToString(licenseAccount);
    StringToCharArray(post_data, post);
    
    // Timeout set to 8000ms. 
@@ -7347,7 +8223,7 @@ bool VerifyLicense()
         {
          G_LicenseValid = true;
          G_LicenseExpiredExplicit = false;
-         TouchLicenseCache(cached_account);
+         TouchLicenseCache(licenseAccount);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiLock(), " MultiBotPro license verified. Expires: ", expires);
          return true;
         }
@@ -7355,7 +8231,7 @@ bool VerifyLicense()
         {
          G_LicenseValid = false;
          G_LicenseExpiredExplicit = true;
-         ClearLicenseCache(cached_account);
+         ClearLicenseCache(licenseAccount);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Subscription expired: ", message);
          return false;
         }
@@ -7363,7 +8239,7 @@ bool VerifyLicense()
         {
          G_LicenseValid = false;
          G_LicenseExpiredExplicit = true;
-         ClearLicenseCache(cached_account);
+         ClearLicenseCache(licenseAccount);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " License error: ", message);
          return false;
         }
@@ -7373,7 +8249,7 @@ bool VerifyLicense()
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print(EmojiWarning(), " License server request failed. HTTP code: ", res, " | Error: ", webErr);
 
-      if(UseLicenseReloadGrace(cached_account))
+      if(UseLicenseReloadGrace(licenseAccount))
          return true;
 
       // Mid-session network tolerance: If already running and verified in this session,
@@ -7844,10 +8720,88 @@ bool IsSlaveModeSelected()
    return (BotSystemMode == BOT_MODE_SLAVE);
 }
 
+uint MBP_InstancePathHash(const string value)
+{
+   uint hash = 2166136261;
+   for(int i=0; i<StringLen(value); i++)
+      hash = (hash ^ (uint)StringGetCharacter(value, i)) * 16777619;
+   return hash;
+}
+
+string MBP_InstanceLeaseFile()
+{
+   string terminalPath = TerminalInfoString(TERMINAL_DATA_PATH);
+   return StringFormat("MBP_Instance_%I64d_%u_%I64d.lease",
+                       AccountInfoInteger(ACCOUNT_LOGIN), MBP_InstancePathHash(terminalPath), ChartID());
+}
+
+void MBP_WriteInstanceLease()
+{
+   string lease = MBP_InstanceLeaseFile();
+   int handle = FileOpen(lease, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(handle == INVALID_HANDLE) return;
+   FileWriteLong(handle, (long)TimeLocal());
+   FileClose(handle);
+}
+
+bool MBP_HasOtherLiveInstanceLease()
+{
+   string found;
+   long search = FileFindFirst("MBP_Instance_*.lease", found, FILE_COMMON);
+   if(search == INVALID_HANDLE) return false;
+   string ownLease = MBP_InstanceLeaseFile();
+   bool anotherLive = false;
+   do
+   {
+      if(found != ownLease)
+      {
+         int handle = FileOpen(found, FILE_READ|FILE_BIN|FILE_COMMON);
+         long heartbeat = 0;
+         if(handle != INVALID_HANDLE)
+         {
+            heartbeat = FileReadLong(handle);
+            FileClose(handle);
+         }
+         if(handle == INVALID_HANDLE || (heartbeat > 0 &&
+            (TimeLocal() < heartbeat || TimeLocal()-heartbeat <= 60)))
+            anotherLive = true;
+         else if(heartbeat <= 0 || TimeLocal()-heartbeat > 60)
+            FileDelete(found, FILE_COMMON);
+      }
+   }
+   while(!anotherLive && FileFindNext(search, found));
+   FileFindClose(search);
+   return anotherLive;
+}
+
+void MBP_ReleaseRuntimeLeaseAndStopIfLast(const bool coordinatorDeinit)
+{
+   string ownLease = MBP_InstanceLeaseFile();
+   if(FileIsExist(ownLease, FILE_COMMON)) FileDelete(ownLease, FILE_COMMON);
+   if(!coordinatorDeinit && MBP_HasOtherLiveInstanceLease())
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("Runtime shutdown deferred: another MultiBotPro instance is still active.");
+      return;
+   }
+#ifdef MBP_COMPILE_ACCEL_DLL
+   int stopped = MBP_StopWorkersW(MBP_GetShadowMasterExecutablePath(), "ShadowMaster");
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("ShadowMaster shutdown complete: matching processes stopped=%d coordinator_deinit=%s",
+                  stopped, coordinatorDeinit ? "true" : "false");
+#endif
+}
+
 int OnInit()
 {
    ChartMode = MBP_DataModeToChartMode(MBP_EffectiveDataMode());
    G_RuntimeRole = ResolveRuntimeRoleForCurrentChart();
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("Terminal isolation scope: instance=%s coordinator=%s sqlite=%s shadow_config=%s",
+                  MBP_TerminalInstanceToken(),
+                  MBP_GetActiveCoordinatorKey(),
+                  V3_GetDbFileName(InpV3_SQLitePath),
+                  ShadowMaster_GetRuntimeConfigPath());
    ResetSystemSnapshot();
 
    // Initialize System State with current account equity
@@ -7865,7 +8819,9 @@ int OnInit()
       G_ActiveComputeBackend = COMPUTE_BACKEND_PYTHON;
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " MultiBotPro booting in ", AppModeToText(BotSystemMode),
             " mode | Channel=", slaveCfg.channel);
-      return Slave_OnInit();
+      int slaveResult = Slave_OnInit();
+      if(slaveResult == INIT_SUCCEEDED) MBP_WriteInstanceLease();
+      return slaveResult;
    }
 
    MasterConfig masterCfg;
@@ -7875,7 +8831,9 @@ int OnInit()
          " | Runtime=", RuntimeRoleToText(G_RuntimeRole),
          " mode | Data=", MBP_DataModeToText(MBP_EffectiveDataMode()),
          " | Backend=", ComputeBackendToText(masterCfg.preferred_backend));
-   return Master_OnInit();
+   int masterResult = Master_OnInit();
+   if(masterResult == INIT_SUCCEEDED) MBP_WriteInstanceLease();
+   return masterResult;
 }
 
 string AppModeToText(ENUM_BOT_MODE mode)
@@ -7897,11 +8855,32 @@ string ComputeBackendToText(ENUM_COMPUTE_BACKEND backend)
 void OnDeinit(const int reason)
 {
    TouchLicenseReloadGrace((long)AccountInfoInteger(ACCOUNT_LOGIN), reason);
+   MBP_ReleaseRuntimeLeaseAndStopIfLast(IsParallelCoordinatorMode());
 
    if(IsSlaveModeSelected())
       Slave_OnDeinit(reason);
    else
       Master_OnDeinit(reason);
+
+   // Keep the lease until shutdown has closed workers and cleared the public
+   // heartbeat, then allow exactly one replacement coordinator to claim it.
+   MBP_ReleaseCoordinatorLease();
+}
+
+void RecordEventDuration(const int kind,const ulong started)
+{
+   static ulong maxima[5];
+   static ulong lastReport=0;
+   ulong now=GetTickCount64();
+   ulong duration=now-started;
+   if(duration>maxima[kind]) maxima[kind]=duration;
+   if(lastReport==0) lastReport=now;
+   if(now-lastReport<60000) return;
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("Peak handler ms: timer=%I64u tick=%I64u chart=%I64u overlay=%I64u ShadowMaster=%I64u",
+                  maxima[0],maxima[1],maxima[2],maxima[3],maxima[4]);
+   ArrayInitialize(maxima,0);
+   lastReport=now;
 }
 
 void OnTimer()
@@ -7912,7 +8891,18 @@ void OnTimer()
    if(G_InTimerCycle)
       return;
 
+   ulong started=GetTickCount64();
    G_InTimerCycle = true;
+   static ulong lastLeaseHeartbeatMs = 0;
+   ulong leaseNowMs = GetTickCount64();
+   if(lastLeaseHeartbeatMs == 0 || leaseNowMs < lastLeaseHeartbeatMs || leaseNowMs-lastLeaseHeartbeatMs >= 1000)
+   {
+      MBP_WriteInstanceLease();
+      lastLeaseHeartbeatMs = leaseNowMs;
+   }
+   RefreshStableATRCacheAll();
+   RefreshDailyATRCacheAll();
+   G_AIBridge.PollLaunch();
 
    if(IsSlaveModeSelected())
    {
@@ -7925,6 +8915,7 @@ void OnTimer()
    }
 
    G_InTimerCycle = false;
+   RecordEventDuration(0,started);
 }
 
 void OnTick()
@@ -7932,10 +8923,12 @@ void OnTick()
    if(G_InitInProgress || G_IS_DEINIT || IsStopped())
       return;
 
+   ulong started=GetTickCount64();
    if(IsSlaveModeSelected())
       Slave_OnTick();
    else
       Master_OnTick();
+   RecordEventDuration(1,started);
 }
 
 void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
@@ -7943,6 +8936,7 @@ void OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest&
    if(G_InitInProgress || G_IS_DEINIT || IsStopped())
       return;
 
+   if(trans.type==TRADE_TRANSACTION_DEAL_ADD) G_GridGuideDirty=true;
    if(IsSlaveModeSelected())
       Slave_OnTradeTransaction(trans, request, result);
    else
@@ -7954,10 +8948,14 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(G_InitInProgress || G_IS_DEINIT || IsStopped())
       return;
 
+   if(id==CHARTEVENT_OBJECT_DELETE || id==CHARTEVENT_OBJECT_CHANGE || id==CHARTEVENT_OBJECT_DRAG)
+      g_geometry[OverlayGeometrySlot(0,sparam)].checked=0;
+   ulong started=GetTickCount64();
    if(IsSlaveModeSelected())
       Slave_OnChartEvent(id, lparam, dparam, sparam);
    else
       Master_OnChartEvent(id, lparam, dparam, sparam);
+   RecordEventDuration(2,started);
 }
 
 // --- Telemetry Stubs (Ported/Restored) ---

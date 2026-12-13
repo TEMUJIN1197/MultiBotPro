@@ -1,9 +1,9 @@
 [Setup]
-AppName=MultiBotPro Unification Suite
+AppName=Synaptix Prime
 AppVersion=2.0
-DefaultDirName={autopf}\MultiBotPro
+DefaultDirName={autopf}\Synaptix Prime
 DisableProgramGroupPage=yes
-OutputBaseFilename=MultiBotPro_Installer
+OutputBaseFilename=Synaptix_Prime_Setup
 Compression=lzma
 SolidCompression=yes
 PrivilegesRequired=lowest
@@ -11,26 +11,25 @@ WizardStyle=modern
 
 [Files]
 ; Compiled MT5 Executable Robot
-Source: "MultiBotPro.ex5"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "romeo.bmp"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "romeo.ico"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "accel.bmp"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "MultiBotPro.ex5"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "romeo.bmp"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "romeo.ico"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "accel.bmp"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime"; Flags: ignoreversion skipifsourcedoesntexist
 
 ; Native C++ Worker DLL (Extracted to Libraries for system-wide access)
 Source: "accel.dll"; DestDir: "{tmp}\Payload\Libraries"; Flags: ignoreversion skipifsourcedoesntexist
 
 ; Python Headless Standalone EXEs (One-File builds)
-Source: "PythonApp\ShadowMaster.exe"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "PythonApp\renko_fallback.exe"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "PythonApp\init_database.exe"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "PythonApp\ShadowMaster.bmp"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "PythonApp\README.txt"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PythonApp\ShadowMaster.exe"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PythonApp\init_database.exe"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PythonApp\ShadowMaster.bmp"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "PythonApp\README.txt"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime\PythonApp"; Flags: ignoreversion skipifsourcedoesntexist
 
 ; WinPython runtime is no longer bundled. ShadowMaster.exe is now a self-contained
 ; PyInstaller binary with its own embedded Python interpreter and dependencies, so
 ; the standalone WinPython distribution would just add ~89 MB to the installer for
 ; no functional benefit. Re-enable only if a future tool needs raw Python access.
-; Source: "PythonApp\WinPython\*"; DestDir: "{tmp}\Payload\Experts\MultiBotPro2\PythonApp\WinPython"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; Source: "PythonApp\WinPython\*"; DestDir: "{tmp}\Payload\Experts\SynaptixPrime\PythonApp\WinPython"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 
 [Code]
@@ -155,7 +154,7 @@ begin
         // Database initialization: handled by the EA itself on first launch via
         // V3_EnsureRuntimeSchema() in hedgeBridge.mqh — no external script needed.
         // Kept as a soft-fallback in case a future build ships init_database.exe.
-        InitDbExe := DestBase + '\MQL5\Experts\MultiBotPro2\PythonApp\init_database.exe';
+        InitDbExe := DestBase + '\MQL5\Experts\SynaptixPrime\PythonApp\init_database.exe';
         if FileExists(InitDbExe) then
         begin
           ShellExec('open', InitDbExe, '"' + DestBase + '\MQL5\Files"', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);

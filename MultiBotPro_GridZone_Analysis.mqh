@@ -14,6 +14,7 @@
 void CheckGridOnTick(int symbolIndex)
   {
    if(IsBotPaused()) return;
+   if(SymbolData[symbolIndex].GridProtectionPending) return;
 // Limit grid checks to avoid too frequent operations
    if(TimeCurrent() - SymbolData[symbolIndex].LastGridCheckTime < 1) // Check at most once per second
       return;
@@ -28,6 +29,100 @@ void CheckGridOnTick(int symbolIndex)
 //+------------------------------------------------------------------+
 //| Check for new grid level (Fixed: Transparency in Debt deferral)  |
 //+------------------------------------------------------------------+
+bool ReadGridAnchor(const int symbolIndex,const string execSymbol,double &lastGridPrice,
+                    int &currentGridCount,ENUM_POSITION_TYPE &gridType,int &lastBasketId)
+{
+// 0. SCAN FOR LAST GRID PRICE (The "Worst" Entry) & extract basketId
+   lastGridPrice = 0;
+   currentGridCount = 0;
+   gridType = POSITION_TYPE_BUY;
+   bool foundAny = false;
+   lastBasketId = BasketRuntimeIdForIndex(symbolIndex);
+   datetime lastGridTime = 0;
+
+   for(int i = 0; i < PositionsTotal(); i++)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+        {
+         if(PositionGetString(POSITION_SYMBOL) == execSymbol &&
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
+           {
+            string comment = PositionGetString(POSITION_COMMENT);
+            if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
+               continue;
+            // Filter: Grid trades only (ignore Stack)
+            bool isStack = (StringFind(comment, "Stack") >= 0);
+
+            if(!isStack)
+              {
+               double price = PositionGetDouble(POSITION_PRICE_OPEN);
+               ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+               datetime posTime = (datetime)PositionGetInteger(POSITION_TIME);
+
+               if(!foundAny)
+                 {
+                  lastGridPrice = price;
+                  gridType = type;
+                  foundAny = true;
+                 }
+               else
+                 {
+                  // Find "Worst" Price (Lowest for Buy, Highest for Sell)
+                  if(type == POSITION_TYPE_BUY)
+                    {
+                     if(price < lastGridPrice)
+                        lastGridPrice = price;
+                    }
+                  else
+                    {
+                     if(price > lastGridPrice)
+                        lastGridPrice = price;
+                    }
+                 }
+
+               // Track most recent for basketId extraction
+               if(posTime > lastGridTime)
+                 {
+                  lastGridTime = posTime;
+                  lastBasketId = BasketIdFromCommentOrDefault(comment, lastBasketId);
+                 }
+
+               currentGridCount++;
+              }
+           }
+        }
+     }
+
+   return foundAny && lastBasketId>=0;
+}
+
+bool RefreshGridGuide(const int index)
+{
+   string symbol=SymbolData[index].symbol;
+   string exec=GetBaseSymbol(symbol);
+   if(_Symbol!=symbol && _Symbol!=exec) return true;
+   double anchor;
+   int depth,basket;
+   ENUM_POSITION_TYPE side;
+   string name=BasketScopedObjectName(index,"Grid_NextLevel_",symbol);
+   if(!ReadGridAnchor(index,exec,anchor,depth,side,basket))
+   {
+      ObjectDelete(0,name);
+      return true;
+   }
+   SBasketState *state=FindBasketState(SymbolData[index],basket);
+   if(state!=NULL && state.GridPhase2Active)
+   {
+      ObjectDelete(0,name);
+      return true;
+   }
+   double price=NextGridPrice(index,exec,depth,anchor,side==POSITION_TYPE_BUY);
+   if(price<=0) return false;
+   DrawGridLine(name,price,clrOrange);
+   return true;
+}
+
 void CheckNewGridLevel(int symbolIndex)
   {
    // 1. BRIDGE SAFETY CHECK (Highest Priority)
@@ -83,72 +178,14 @@ void CheckNewGridLevel(int symbolIndex)
    if(TimeCurrent() - SymbolData[symbolIndex].LastTradeTime < 5)
       return;
 
-   string symbol = SymbolData[symbolIndex].symbol;    // Renko (Analysis)
+   string symbol = SymbolData[symbolIndex].symbol;    // Analysis symbol
    string execSymbol = GetBaseSymbol(symbol);         // Real Market (Execution)
    string lineName = BasketScopedObjectName(symbolIndex, "Grid_NextLevel_", symbol);
 
-// 0. SCAN FOR LAST GRID PRICE (The "Worst" Entry) & extract basketId
-   double lastGridPrice = 0;
-   int currentGridCount = 0;
-   ENUM_POSITION_TYPE gridType = POSITION_TYPE_BUY; // Default
-   bool foundAny = false;
-   int lastBasketId = BasketRuntimeIdForIndex(symbolIndex);
-   datetime lastGridTime = 0;
-
-   for(int i = 0; i < PositionsTotal(); i++)
-     {
-      ulong ticket = PositionGetTicket(i);
-      if(PositionSelectByTicket(ticket))
-        {
-         if(PositionGetString(POSITION_SYMBOL) == execSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
-           {
-            string comment = PositionGetString(POSITION_COMMENT);
-            if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
-               continue;
-            // Filter: Grid trades only (ignore Stack)
-            bool isStack = (StringFind(comment, "Stack") >= 0);
-
-            if(!isStack)
-              {
-               double price = PositionGetDouble(POSITION_PRICE_OPEN);
-               ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-               datetime posTime = (datetime)PositionGetInteger(POSITION_TIME);
-
-               if(!foundAny)
-                 {
-                  lastGridPrice = price;
-                  gridType = type;
-                  foundAny = true;
-                 }
-               else
-                 {
-                  // Find "Worst" Price (Lowest for Buy, Highest for Sell)
-                  if(type == POSITION_TYPE_BUY)
-                    {
-                     if(price < lastGridPrice)
-                        lastGridPrice = price;
-                    }
-                  else
-                    {
-                     if(price > lastGridPrice)
-                        lastGridPrice = price;
-                    }
-                 }
-
-               // Track most recent for basketId extraction
-               if(posTime > lastGridTime)
-                 {
-                  lastGridTime = posTime;
-                  lastBasketId = BasketIdFromCommentOrDefault(comment, lastBasketId);
-                 }
-
-               currentGridCount++;
-              }
-           }
-        }
-     }
-
+   double lastGridPrice;
+   int currentGridCount,lastBasketId;
+   ENUM_POSITION_TYPE gridType;
+   bool foundAny=ReadGridAnchor(symbolIndex,execSymbol,lastGridPrice,currentGridCount,gridType,lastBasketId);
 // If no trades found on the ACTUAL execution symbol, reset and exit
    if(!foundAny || lastBasketId < 0)
      {
@@ -171,74 +208,8 @@ void CheckNewGridLevel(int symbolIndex)
 // Sync Memory
    SymbolData[symbolIndex].GridLevels = currentGridCount;
 
-// 2. CALCULATE REQUIRED DISTANCE (Standard Grid Logic)
-   double point = SymbolInfoDouble(execSymbol, SYMBOL_POINT);
-   double currentGridDist = 0;
-
-// A. Base Distance Calculation
-   if(GridDistanceType == GRID_DIST_POINTS)
-     {
-      currentGridDist = GridDistance * point;
-     }
-   else // GRID_DIST_ATR
-     {
-      double atr[1];
-      if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 1, 1, atr) > 0 && atr[0] > 0.0)
-        {
-         currentGridDist = atr[0] * GridDistance;
-         SymbolData[symbolIndex].LastValidGridDist = currentGridDist;
-        }
-      else if(SymbolData[symbolIndex].LastValidGridDist > 0.0)
-        {
-         currentGridDist = SymbolData[symbolIndex].LastValidGridDist;
-        }
-      else
-        {
-         currentGridDist = MinGridDistance * point; // Fallback
-        }
-     }
-
-// B. Apply Grid Multiplier
-// ==========================================================
-// --- SHADOW MASTER FALLBACK MECHANISM ---
-// ==========================================================
-   bool aiActive = false;
-   if(InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0 &&
-     (TimeCurrent() - SymbolData[symbolIndex].LastShadowUpdate < 172800)) // 48-hour crash limit
-   {
-       // Sanity Check: Ensure valid data was actually parsed
-       if(SymbolData[symbolIndex].Dyn_GridMultiplier > 0)
-           aiActive = true;
-   }
-
-   // Apply dynamic AI value if live, otherwise fallback to standard static input
-   double activeGridMult = aiActive ? SymbolData[symbolIndex].Dyn_GridMultiplier : GridMultiplier;
-// ==========================================================
-
-   // --- NO GRID OPTION ENFORCER ---
-   if(activeGridMult == 0.0)
-      return; // Do not stretch the grid, do not open recovery trades
-   // -------------------------------
-
-   double distMultiplier = 1.0;
-   if(GridDistanceStartLevel >= 0 && currentGridCount >= GridDistanceStartLevel)
-     {
-      int exponent = currentGridCount - GridDistanceStartLevel;
-      distMultiplier = MathPow(activeGridMult, exponent);
-      currentGridDist *= distMultiplier;
-     }
-
-// C. Clamp Distance
-   double minPriceDist = MinGridDistance * point;
-   if(currentGridDist < minPriceDist)
-      currentGridDist = minPriceDist;
-
-// 3. CALCULATE TARGET PRICE
-   double targetPrice = 0;
-   if(gridType == POSITION_TYPE_BUY)
-      targetPrice = lastGridPrice - currentGridDist;
-   else
-      targetPrice = lastGridPrice + currentGridDist;
+   double targetPrice = NextGridPrice(symbolIndex, execSymbol, currentGridCount, lastGridPrice, gridType == POSITION_TYPE_BUY);
+   if(targetPrice <= 0.0) return;
 
 // --- VISUAL UPDATE ---
    if(_Symbol == symbol || _Symbol == execSymbol)
@@ -315,6 +286,7 @@ void CheckNewGridLevel(int symbolIndex)
          // AGGRESSIVE MODE: Use Math to calculate lot.
          // NOTE: This function returns a CAPPED lot if the math demands too much.
          tradeLot = CalculateAggressiveGridLot(symbolIndex, calcOrderType, currentPrice);
+         if(tradeLot<=0) return;
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("   [AGGRESSIVE] Calculated Lot: ", tradeLot);
         }
       else
@@ -343,7 +315,7 @@ void CheckNewGridLevel(int symbolIndex)
            {
             if(PositionSelectByTicket(PositionGetTicket(i)))
               {
-               if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+               if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
                  {
                   string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -421,7 +393,7 @@ void CheckNewGridLevel(int symbolIndex)
                if(PositionSelectByTicket(t))
                  {
                   // BUG-B5 FIX: Use IsAppTrade() for worker-mode compatibility
-                  if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+                  if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
                     {
                      string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -489,6 +461,8 @@ void CheckGridTargetOnTick(int symbolIndex)
    ENUM_POSITION_TYPE direction = POSITION_TYPE_BUY;
    double totalBuyVol = 0.0;
    double totalSellVol = 0.0;
+   double totalBuyEntryValue = 0.0;
+   double totalSellEntryValue = 0.0;
    int lastBasketId = BasketRuntimeIdForIndex(symbolIndex);
    datetime lastGridTime = 0;
 
@@ -498,7 +472,7 @@ void CheckGridTargetOnTick(int symbolIndex)
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(filterByBasket && !IsPositionInBasket(symbolIndex, comment))
@@ -515,9 +489,15 @@ void CheckGridTargetOnTick(int symbolIndex)
                double vol = PositionGetDouble(POSITION_VOLUME);
                ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
                if(posType == POSITION_TYPE_BUY)
+               {
                   totalBuyVol += vol;
+                  totalBuyEntryValue += vol * PositionGetDouble(POSITION_PRICE_OPEN);
+               }
                else
+               {
                   totalSellVol += vol;
+                  totalSellEntryValue += vol * PositionGetDouble(POSITION_PRICE_OPEN);
+               }
 
                if(gridCount == 1)
                  {
@@ -548,6 +528,22 @@ void CheckGridTargetOnTick(int symbolIndex)
    if(basketState.GridPhase2Active)
       return;
 
+   // Report phase-1 progress so a configured target waiting to be reached is
+   // distinguishable from a manager that has stopped processing the basket.
+   static datetime lastTargetStatusLog = 0;
+   datetime statusNow = TimeCurrent();
+   if(statusNow - lastTargetStatusLog >= 30 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+   {
+      PrintFormat("%s Grid phase-1 manager: basket=%d trades=%d net=$%.2f target_type=%s target=$%.2f target_ATR=%.2f tp_hit=%s phase1=%s",
+                  trackingSymbol, lastBasketId, gridCount, totalGridProfit,
+                  EnumToString(GridTargetType),
+                  basketState.GridTargetProfit,
+                  GridTargetATR,
+                  (basketState.GridTPHit ? "true" : "false"),
+                  (basketState.GridPhase1Active ? "true" : "false"));
+      lastTargetStatusLog = statusNow;
+   }
+
    double currentPrice = (direction == POSITION_TYPE_BUY) ?
                          SymbolInfoDouble(trackingSymbol, SYMBOL_BID) :
                          SymbolInfoDouble(trackingSymbol, SYMBOL_ASK);
@@ -559,14 +555,18 @@ void CheckGridTargetOnTick(int symbolIndex)
 // =================================================================
    if(gridCount == 1)
      {
-      double atr[1];
-      double atrVal = 0;
-      if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-         atrVal = atr[0];
-      if(atrVal == 0)
-         atrVal = SymbolInfoDouble(trackingSymbol, SYMBOL_POINT) * 50;
+      double atrVal = 0.0;
+      if(!GetStableATR(symbolIndex,atrVal))
+         return;
 
-      double impulseDist = atrVal * GridImpulseATR;
+      double impulseMultiplier = GridImpulseATR;
+      if(GridTargetType == TARGET_PROFIT_ATR)
+      {
+         if(GridTargetATR <= 0.0 || !MathIsValidNumber(GridTargetATR))
+            return;
+         impulseMultiplier = GridTargetATR;
+      }
+      double impulseDist = atrVal * impulseMultiplier;
       double bufferDist  = 0.0;
 
       if(GridTransitionType == GRID_DIST_POINTS)
@@ -621,20 +621,55 @@ void CheckGridTargetOnTick(int symbolIndex)
 // =================================================================
 // LOGIC B: DOLLAR TARGET (Recovery / Multiple Trades)
 // =================================================================
-   if(!readyToTransition && totalGridProfit >= basketState.GridTargetProfit)
-     {
-      // Net winning direction is determined by volume when multiple trades exist
-      ENUM_POSITION_TYPE netDirection = (totalBuyVol >= totalSellVol) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
-      double netCurrentPrice = (netDirection == POSITION_TYPE_BUY) ?
-                               SymbolInfoDouble(trackingSymbol, SYMBOL_BID) :
-                               SymbolInfoDouble(trackingSymbol, SYMBOL_ASK);
+   bool recoveryTargetReached = false;
+   double recoveryTargetMarkPrice = 0.0;
+   double recoveryTargetDistance = 0.0;
+   ENUM_POSITION_TYPE netDirection = (totalBuyVol >= totalSellVol) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+   double netCurrentPrice = (netDirection == POSITION_TYPE_BUY) ?
+                            SymbolInfoDouble(trackingSymbol, SYMBOL_BID) :
+                            SymbolInfoDouble(trackingSymbol, SYMBOL_ASK);
 
+   if(gridCount > 1)
+   {
+      if(GridTargetType == TARGET_PROFIT_DOLLARS)
+      {
+         recoveryTargetReached = (totalGridProfit >= basketState.GridTargetProfit);
+         recoveryTargetMarkPrice = netCurrentPrice;
+      }
+      else if(GridTargetType == TARGET_PROFIT_ATR)
+      {
+         if(GridTargetATR <= 0.0 || !MathIsValidNumber(GridTargetATR))
+            return;
+         double atr=0.0;
+         if(!GetStableATR(symbolIndex,atr))
+            return;
+         recoveryTargetDistance = atr * GridTargetATR;
+         double directionalEntry = (netDirection == POSITION_TYPE_BUY)
+                                   ? ((totalBuyVol > 0.0) ? totalBuyEntryValue / totalBuyVol : initialEntry)
+                                   : ((totalSellVol > 0.0) ? totalSellEntryValue / totalSellVol : initialEntry);
+         recoveryTargetMarkPrice = (netDirection == POSITION_TYPE_BUY)
+                                   ? directionalEntry + recoveryTargetDistance
+                                   : directionalEntry - recoveryTargetDistance;
+         recoveryTargetReached = (netDirection == POSITION_TYPE_BUY)
+                                 ? (netCurrentPrice >= recoveryTargetMarkPrice)
+                                 : (netCurrentPrice <= recoveryTargetMarkPrice);
+      }
+   }
+
+   if(!readyToTransition && recoveryTargetReached)
+     {
       if(!basketState.GridTPHit)
         {
          basketState.GridTPHit = true;
-         basketState.GridTPHitPrice = netCurrentPrice;
+         basketState.GridTPHitPrice = recoveryTargetMarkPrice;
          SymbolData[symbolIndex].GridTPHit = true;
-         SymbolData[symbolIndex].GridTPHitPrice = netCurrentPrice;
+         SymbolData[symbolIndex].GridTPHitPrice = recoveryTargetMarkPrice;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("%s Grid target reached: basket=%d type=%s net=$%.2f target=$%.2f mark=%s ATR_distance=%g",
+                        trackingSymbol, lastBasketId, EnumToString(GridTargetType), totalGridProfit,
+                        basketState.GridTargetProfit,
+                        DoubleToString(recoveryTargetMarkPrice, (int)SymbolInfoInteger(trackingSymbol, SYMBOL_DIGITS)),
+                        recoveryTargetDistance);
         }
 
       double buffer = 0;
@@ -645,11 +680,10 @@ void CheckGridTargetOnTick(int symbolIndex)
          buffer = GridTransitionDist * point;
       else
         {
-         double atr[1];
-         if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-            buffer = atr[0] * GridTransitionDist;
-         else
-            buffer = 50 * point;
+         double atr=0.0;
+         if(!GetStableATR(symbolIndex,atr))
+            return;
+         buffer = atr * GridTransitionDist;
         }
 
       double hitPrice = basketState.GridTPHitPrice;
@@ -667,9 +701,17 @@ void CheckGridTargetOnTick(int symbolIndex)
      }
    else
      {
-      // Reset hit flag if profit drops back significantly (Dollar Logic only)
-      if(!readyToTransition && basketState.GridTPHit && gridCount > 1 &&
-         totalGridProfit < (basketState.GridTargetProfit * 0.8))
+      bool resetTargetHit = false;
+      if(!readyToTransition && basketState.GridTPHit && gridCount > 1)
+      {
+         if(GridTargetType == TARGET_PROFIT_DOLLARS)
+            resetTargetHit = (totalGridProfit < (basketState.GridTargetProfit * 0.8));
+         else if(GridTargetType == TARGET_PROFIT_ATR && recoveryTargetDistance > 0.0)
+            resetTargetHit = (netDirection == POSITION_TYPE_BUY)
+                             ? (netCurrentPrice < basketState.GridTPHitPrice - recoveryTargetDistance * 0.2)
+                             : (netCurrentPrice > basketState.GridTPHitPrice + recoveryTargetDistance * 0.2);
+      }
+      if(resetTargetHit)
         {
          basketState.GridTPHit = false;
          basketState.GridTPHitPrice = 0;
@@ -682,8 +724,6 @@ void CheckGridTargetOnTick(int symbolIndex)
    if(readyToTransition)
      {
       if(HideSLTPDuringCloseBlock && G_Cache_IsDailyCloseBlock && GridCloseOnTP) return;
-      basketState.GridTargetReached = true;
-      SymbolData[symbolIndex].GridTargetReached = true;
       TransitionToGridPhase2(symbolIndex, lastBasketId);
      }
   }
@@ -717,7 +757,7 @@ void CheckGridTrailingConditions(int symbolIndex)
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
          string comment = PositionGetString(POSITION_COMMENT);
          if(filterByBasket && !IsPositionInBasket(symbolIndex, comment))
@@ -752,11 +792,16 @@ void CheckGridTrailingConditions(int symbolIndex)
 // 3. Trailing Logic (ATR or BOX)
    if(TrailType == TRAIL_BOX)
      {
+      int trailLookback=EffectiveTrailBoxLookback(symbolIndex);
+      int updateLevels=EffectiveTrailBoxUpdateLevels();
+      double stepOrigin=(currentSL>0.0 ? currentSL : SymbolData[symbolIndex].GridBasketEntry);
+      int crossedLevels=CountFavorableBoxLevels(symbolIndex,trailDirection,stepOrigin,currentPrice);
+      bool boxStepReady=(currentSL<=0.0 || crossedLevels>=updateLevels);
       if(trailDirection == POSITION_TYPE_BUY)
         {
-         // BUY: Scan 'TrailBox_Levels' Segments. Pick LOWEST.
-         int count = MathMin(SymbolData[symbolIndex].BoxLowCount, TrailBox_Levels);
-         if(count > 0)
+         // BUY: Scan the effective ATR-derived number of box segments. Pick LOWEST.
+         int count = MathMin(SymbolData[symbolIndex].BoxLowCount, trailLookback);
+         if(count > 0 && boxStepReady)
            {
             double safestLow = SymbolData[symbolIndex].BoxLow[0];
             for(int i = 1; i < count; i++)
@@ -776,9 +821,9 @@ void CheckGridTrailingConditions(int symbolIndex)
         }
       else
         {
-         // SELL: Scan 'TrailBox_Levels' Segments. Pick HIGHEST.
-         int count = MathMin(SymbolData[symbolIndex].BoxHighCount, TrailBox_Levels);
-         if(count > 0)
+         // SELL: Scan the effective ATR-derived number of box segments. Pick HIGHEST.
+         int count = MathMin(SymbolData[symbolIndex].BoxHighCount, trailLookback);
+         if(count > 0 && boxStepReady)
            {
             double safestHigh = SymbolData[symbolIndex].BoxHigh[0];
             for(int i = 1; i < count; i++)
@@ -799,22 +844,37 @@ void CheckGridTrailingConditions(int symbolIndex)
      }
    else if(TrailType == TRAIL_ATR)
      {
-         double atr[1];
-         // ATR Safety Check: Ensure Handle is valid and we get data
-         if(SymbolData[symbolIndex].ATR_Handle != INVALID_HANDLE &&
-            CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-           {
-            double atrValue = atr[0];
+         double atrValue=0.0;
+         if(!GetStableATR(symbolIndex,atrValue))
+            return;
+         {
 
             // Proceed only if ATR is valid
             if(atrValue > 0)
             {
                double stepDist = atrValue * TrailATR_Update;
+               double trailDistanceATR=MathMax(0.0,TrailATR_Multiplier);
+               if(UseProgressiveStackTrail)
+               {
+                  // In progressive mode, ATR_Update is the starting trail gap;
+                  // ATR_Multiplier is the hard lower bound. Each upcoming
+                  // stack level applies another 25% reduction, independently
+                  // for this basket only.
+                  double floorATR=MathMax(0.0,TrailATR_Multiplier);
+                  double baseATR=MathMax(floorATR,MathMax(0.0,TrailATR_Update));
+                  int upcomingStackLevel=SymbolData[symbolIndex].GridStackLevels+1;
+                  int tightenStart=MathMax(1,StackTrailTightenStartLevel);
+                  trailDistanceATR=baseATR;
+                  if(upcomingStackLevel>=tightenStart)
+                  {
+                     int tightenSteps=upcomingStackLevel-tightenStart+1;
+                     trailDistanceATR=MathMax(floorATR,baseATR*MathPow(0.75,tightenSteps));
+                  }
+               }
+               double requiredDist=atrValue*trailDistanceATR;
 
                if(trailDirection == POSITION_TYPE_BUY)
                  {
-                  double requiredDist = atrValue * TrailATR_Multiplier;
-
                   // Calculate raw candidate
                   double candidateSL = currentPrice - requiredDist;
 
@@ -831,8 +891,6 @@ void CheckGridTrailingConditions(int symbolIndex)
                  }
                else // SELL
                  {
-                  double requiredDist = atrValue * TrailATR_Multiplier;
-
                   // Calculate raw candidate
                   double candidateSL = currentPrice + requiredDist;
 
@@ -848,12 +906,6 @@ void CheckGridTrailingConditions(int symbolIndex)
                     }
                  }
             }
-           }
-         else
-           {
-            // Debug throttle to avoid spamming logs if ATR fails
-            if(SymbolData[symbolIndex].GridPhase2Active && TimeCurrent() % 10 == 0)
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(trackingSymbol, " Warning: ATR CopyBuffer Failed. Trailing Stopped.");
            }
      }
 
@@ -873,6 +925,7 @@ void CheckGridTrailingConditions(int symbolIndex)
       {
          SymbolData[symbolIndex].PendingTrailSL = newSL;
          SymbolData[symbolIndex].HasPendingTrail = true;
+         SymbolData[symbolIndex].PendingTrailMasterMoved = false;
       }
      }
 }
@@ -880,16 +933,22 @@ void CheckGridTrailingConditions(int symbolIndex)
 //+------------------------------------------------------------------+
 //| Update all grid/zone stop losses (FIXED: StopsLevel Safety Check)|
 //+------------------------------------------------------------------+
-void UpdateAllGridStopLosses(int symbolIndex)
+bool UpdateAllGridStopLosses(int symbolIndex,const bool forcePhase2=false)
 {
-   if(HideSLTPDuringCloseBlock && G_Cache_IsDailyCloseBlock) return;
+   if(HideSLTPDuringCloseBlock && G_Cache_IsDailyCloseBlock) return false;
+   ulong nowMs=GetTickCount64();
+   if(forcePhase2 && SymbolData[symbolIndex].GridStopUpdateAttemptMs>0 &&
+      nowMs-SymbolData[symbolIndex].GridStopUpdateAttemptMs<500)
+      return false;
+   if(forcePhase2)
+      SymbolData[symbolIndex].GridStopUpdateAttemptMs=nowMs;
    string trackingSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    bool filterByBasket = InpEnableMultiBaskets;
    double gridBasketSL   = SymbolData[symbolIndex].GridBasketStopLoss;
 
    // If no Basket SL is defined yet, we cannot update anything.
    if(gridBasketSL == 0)
-      return;
+      return false;
 
    double validLevel = NormalizePrice(trackingSymbol, gridBasketSL);
    double bid = SymbolInfoDouble(trackingSymbol, SYMBOL_BID);
@@ -899,8 +958,13 @@ void UpdateAllGridStopLosses(int symbolIndex)
    // --- FIX: GET BROKER STOPS LEVEL ---
    // Get the minimum distance required by broker (in points)
    long stopsLevelPoints = SymbolInfoInteger(trackingSymbol, SYMBOL_TRADE_STOPS_LEVEL);
+   long freezeLevelPoints = SymbolInfoInteger(trackingSymbol, SYMBOL_TRADE_FREEZE_LEVEL);
    // Add a small safety buffer (e.g., 2 points) to prevent borderline rejections
-   double minDistance = (stopsLevelPoints + 2) * point;
+   double minDistance = (MathMax(stopsLevelPoints,freezeLevelPoints) + 2) * point;
+   double tickSize=SymbolInfoDouble(trackingSymbol,SYMBOL_TRADE_TICK_SIZE);
+   double tolerance=MathMax(point*0.5,(tickSize>0.0 ? tickSize*0.5 : 0.0));
+   int matchingPositions=0;
+   bool allConfirmed=true;
    // -----------------------------------
 
    for(int i = 0; i < PositionsTotal(); i++)
@@ -909,7 +973,7 @@ void UpdateAllGridStopLosses(int symbolIndex)
       if(PositionSelectByTicket(ticket))
       {
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
          {
          string comment = PositionGetString(POSITION_COMMENT);
          if(filterByBasket && !IsPositionInBasket(symbolIndex, comment))
@@ -917,6 +981,7 @@ void UpdateAllGridStopLosses(int symbolIndex)
             // Check if trade belongs to our basket system
             if(StringFind(comment, "Grid") >= 0 || StringFind(comment, "Stack") >= 0 || StringFind(comment, "Zone") >= 0)
             {
+               matchingPositions++;
                double currentSL = PositionGetDouble(POSITION_SL);
                double currentTP = PositionGetDouble(POSITION_TP);
                ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
@@ -939,32 +1004,43 @@ void UpdateAllGridStopLosses(int symbolIndex)
 
                   // We only update if the SL is "below" price for Buy or "above" price for Sell
                   // AND the distance is valid.
-                  if(dist > minDistance)
+                  bool targetOnCorrectSide=(type==POSITION_TYPE_BUY) ?
+                     (validLevel<bid-minDistance) : (validLevel>ask+minDistance);
+                  bool existingStopAtLeastAsSafe=(currentSL>0.0) &&
+                     ((type==POSITION_TYPE_BUY && currentSL>=validLevel-tolerance) ||
+                      (type==POSITION_TYPE_SELL && currentSL<=validLevel+tolerance));
+                  if(existingStopAtLeastAsSafe)
                   {
-                     if(MathAbs(currentSL - validLevel) > point)
-                     {
-                        newSL = validLevel;
-                        modify = true;
-                     }
+                     // A broker stop that is already tighter is confirmation;
+                     // never replace it with a worse basket target.
+                     modify=false;
                   }
+                  else if(targetOnCorrectSide && dist > minDistance)
+                  {
+                     newSL = validLevel;
+                     modify = true;
+                  }
+                  else allConfirmed=false;
                }
                // =================================================================
                // LOGIC FOR ZONE RECOVERY (Phase 2 - Hedged Basket)
                // =================================================================
-               else if(RiskMode == RISK_MODE_ZONE_RECOVERY && SymbolData[symbolIndex].GridPhase2Active)
+               else if(RiskMode == RISK_MODE_ZONE_RECOVERY && (forcePhase2 || SymbolData[symbolIndex].GridPhase2Active))
                {
                   // In Zone Phase 2, we have Buys AND Sells.
                   // The Basket SL is a specific price level (Price X).
 
+                  bool targetIsSL=false;
                   if(type == POSITION_TYPE_BUY)
                   {
                      // BUY: If Level < Bid, it's an SL.
                      if(validLevel < bid)
                      {
+                        targetIsSL=true;
                         // Check distance: Bid must be higher than SL by minDistance
                         if((bid - validLevel) > minDistance)
                         {
-                           if(MathAbs(currentSL - validLevel) > point)
+                           if(MathAbs(currentSL - validLevel) > tolerance)
                            {
                               newSL = validLevel;
                               modify = true;
@@ -977,7 +1053,7 @@ void UpdateAllGridStopLosses(int symbolIndex)
                         // Check distance: Level must be higher than Bid by minDistance
                         if((validLevel - bid) > minDistance)
                         {
-                           if(MathAbs(currentTP - validLevel) > point)
+                           if(MathAbs(currentTP - validLevel) > tolerance)
                            {
                               newTP = validLevel;
                               modify = true;
@@ -990,10 +1066,11 @@ void UpdateAllGridStopLosses(int symbolIndex)
                      // SELL: If Level > Ask, it's an SL.
                      if(validLevel > ask)
                      {
+                        targetIsSL=true;
                         // Check distance: SL must be higher than Ask by minDistance
                         if((validLevel - ask) > minDistance)
                         {
-                           if(MathAbs(currentSL - validLevel) > point)
+                           if(MathAbs(currentSL - validLevel) > tolerance)
                            {
                               newSL = validLevel;
                               modify = true;
@@ -1006,13 +1083,19 @@ void UpdateAllGridStopLosses(int symbolIndex)
                         // Check distance: Ask must be higher than Level by minDistance
                         if((ask - validLevel) > minDistance)
                         {
-                           if(MathAbs(currentTP - validLevel) > point)
+                           if(MathAbs(currentTP - validLevel) > tolerance)
                            {
                               newTP = validLevel;
                               modify = true;
                            }
                         }
                      }
+                  }
+                  if(!modify)
+                  {
+                     double confirmedLevel=targetIsSL ? currentSL : currentTP;
+                     if(MathAbs(confirmedLevel-validLevel)>tolerance)
+                        allConfirmed=false;
                   }
                }
 
@@ -1021,18 +1104,41 @@ void UpdateAllGridStopLosses(int symbolIndex)
                // =================================================================
                if(modify)
                {
-                  Trade.PositionModify(ticket, newSL, newTP);
+                  bool requestOk=Trade.PositionModify(ticket,newSL,newTP);
+                  uint retcode=Trade.ResultRetcode();
+                  bool accepted=(retcode==TRADE_RETCODE_DONE || retcode==TRADE_RETCODE_NO_CHANGES);
+                  bool verified=false;
+                  if(requestOk && accepted && PositionSelectByTicket(ticket))
+                  {
+                     double actualSL=PositionGetDouble(POSITION_SL);
+                     double actualTP=PositionGetDouble(POSITION_TP);
+                     verified=(MathAbs(actualSL-newSL)<=tolerance && MathAbs(actualTP-newTP)<=tolerance);
+                  }
+                  if(!verified)
+                  {
+                     allConfirmed=false;
+                     if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+                        nowMs-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000)
+                       {
+                        SymbolData[symbolIndex].GridStopUpdateLogMs=nowMs;
+                        PrintFormat("%s phase 2 stop pending: ticket=%I64u request_ok=%s retcode=%u (%s) targetSL=%.*f targetTP=%.*f",
+                           trackingSymbol,ticket,(requestOk?"true":"false"),retcode,Trade.ResultRetcodeDescription(),
+                           (int)SymbolInfoInteger(trackingSymbol,SYMBOL_DIGITS),newSL,
+                           (int)SymbolInfoInteger(trackingSymbol,SYMBOL_DIGITS),newTP);
+                       }
+                  }
                }
             }
          }
       }
    }
+   return (matchingPositions>0 && allConfirmed);
 }
 
 //+------------------------------------------------------------------+
 //| Close all grid/zone/stack positions for symbol                   |
 //+------------------------------------------------------------------+
-void CloseAllGridPositions(int symbolIndex, string reason)
+bool CloseAllGridPositions(int symbolIndex, string reason)
   {
    string symbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    double basketNetProfit = 0.0;
@@ -1044,7 +1150,7 @@ void CloseAllGridPositions(int symbolIndex, string reason)
      {
       if(PositionSelectByTicket(PositionGetTicket(i)))
         {
-         if(PositionGetString(POSITION_SYMBOL) == symbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == symbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -1075,7 +1181,7 @@ void CloseAllGridPositions(int symbolIndex, string reason)
       ulong ticket = PositionGetTicket(i);
       if(PositionSelectByTicket(ticket))
         {
-         if(PositionGetString(POSITION_SYMBOL) == symbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == symbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
@@ -1093,6 +1199,31 @@ void CloseAllGridPositions(int symbolIndex, string reason)
            }
         }
      }
+   bool closePending=false;
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(!PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=symbol || !IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC))) continue;
+      string comment=PositionGetString(POSITION_COMMENT);
+      if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex,comment)) continue;
+      if(StringFind(comment,"Grid")>=0 || StringFind(comment,"Stack")>=0 || StringFind(comment,"Zone")>=0)
+      {
+         closePending=true;
+         break;
+      }
+   }
+   if(closePending)
+   {
+      ulong now=GetTickCount64();
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+         (SymbolData[symbolIndex].GridStopUpdateLogMs==0 || now-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000))
+      {
+         SymbolData[symbolIndex].GridStopUpdateLogMs=now;
+         Print(symbol," grid close pending: positions remain open; basket state retained for retry.");
+      }
+      return false;
+   }
    // Give the broker/server time to write the closed deals to history.
    // Without this, Reconcile() runs too fast and misses the losses.
    if(hasTrades && allowBlockingWait)
@@ -1115,6 +1246,7 @@ void CloseAllGridPositions(int symbolIndex, string reason)
 
    // Call ResetGridTracking (Will skip history scan if skipReconciliation is true)
    ResetGridTracking(symbolIndex, skipReconciliation, BasketRuntimeIdForIndex(symbolIndex));
+   return true;
    }
 
 //+------------------------------------------------------------------+
@@ -1138,10 +1270,15 @@ void ResetGridTracking(int symbolIndex, bool skipReconciliation = false, int bas
    // 2. Standard symbol-level resets
    SymbolData[symbolIndex].GridLevels = 0;
    SymbolData[symbolIndex].GridBasketVolume = 0.0;
+   SymbolData[symbolIndex].GridBasketBaseLot = 0.0;
+   SymbolData[symbolIndex].LastStackEntryPrice = 0.0;
+   SymbolData[symbolIndex].LastStackSpacingLogMs = 0;
    SymbolData[symbolIndex].GridBasketEntry = 0.0;
    SymbolData[symbolIndex].GridBasketStopLoss = 0.0;
    SymbolData[symbolIndex].GridBasketTakeProfit = 0.0;
    SymbolData[symbolIndex].GridTargetReached = false;
+   SymbolData[symbolIndex].GridProtectionPending = false;
+   SymbolData[symbolIndex].GridProtectionBasketId = -1;
    SymbolData[symbolIndex].GridInTrailing = false;
    SymbolData[symbolIndex].GridInStacking = false;
    SymbolData[symbolIndex].GridPhase1Active = false;
@@ -1153,6 +1290,9 @@ void ResetGridTracking(int symbolIndex, bool skipReconciliation = false, int bas
       SymbolData[symbolIndex].GridEntries[i] = 0.0;
 
    SymbolData[symbolIndex].GridStackLevels = 0;
+   SymbolData[symbolIndex].LastStackLot = 0.0;
+   SymbolData[symbolIndex].LastStackMult = 1.0;
+   SymbolData[symbolIndex].LastStackTime = 0;
    SymbolData[symbolIndex].GridTrailUpdates = 0;
    SymbolData[symbolIndex].RawNextGridLot = 0.0;
    SymbolData[symbolIndex].LastUsedGridRawLot = 0.0;
@@ -1188,12 +1328,16 @@ void ResetGridTracking(int symbolIndex, bool skipReconciliation = false, int bas
          bs.GridPhase1Active       = false;
          bs.GridPhase2Active       = false;
          bs.GridTargetReached      = false;
+         bs.GridProtectionPending  = false;
          bs.GridTPHit              = false;
          bs.GridTPHitPrice         = 0.0;
          bs.GridTargetProfit       = 0.0;
          bs.GridInTrailing         = false;
          bs.GridInStacking         = false;
          bs.GridBasketStopLoss     = 0.0;
+         bs.GridBasketBaseLot      = 0.0;
+         bs.LastStackEntryPrice    = 0.0;
+         bs.LastStackSpacingLogMs  = 0;
          bs.PendingTrailSL         = 0.0;
          bs.HasPendingTrail        = false;
          bs.GridStackLevels        = 0;
@@ -1235,12 +1379,169 @@ void ResetGridTracking(int symbolIndex, bool skipReconciliation = false, int bas
    }
   }
 
+int EffectiveTrailBoxMultiplierLevels()
+{
+   return MathMax(1,(int)MathRound(MathMax(0.0,TrailATR_Multiplier)*0.5));
+}
+
+int EffectiveTrailBoxUpdateLevels()
+{
+   return MathMax(1,(int)MathRound(MathMax(0.0,TrailATR_Update)*0.5));
+}
+
+int EffectiveTrailBoxLookback(const int symbolIndex)
+{
+   int floorLevels=EffectiveTrailBoxMultiplierLevels();
+   if(!UseProgressiveStackTrail || symbolIndex<0 || symbolIndex>=ArraySize(SymbolData))
+      return floorLevels;
+   int startLevel=MathMax(1,StackTrailTightenStartLevel);
+   int upcomingLevel=SymbolData[symbolIndex].GridStackLevels+1;
+   int baseLevels=MathMax(floorLevels,EffectiveTrailBoxUpdateLevels());
+   if(upcomingLevel<startLevel)
+      return baseLevels;
+   int reductions=upcomingLevel-startLevel+1;
+   int rounded=(int)MathRound(baseLevels*MathPow(0.75,reductions));
+   return MathMax(floorLevels,rounded);
+}
+
+int CountFavorableBoxLevels(const int symbolIndex,const ENUM_POSITION_TYPE side,
+                            const double fromPrice,const double toPrice)
+{
+   if(symbolIndex<0 || symbolIndex>=ArraySize(SymbolData) || fromPrice<=0.0 || toPrice<=0.0)
+      return 0;
+   int crossed=0;
+   double epsilon=SymbolInfoDouble(GetBaseSymbol(SymbolData[symbolIndex].symbol),SYMBOL_POINT)*0.5;
+   if(side==POSITION_TYPE_BUY)
+   {
+      if(toPrice<=fromPrice) return 0;
+      int count=MathMin(SymbolData[symbolIndex].BoxHighCount,100);
+      for(int i=0;i<count;i++)
+      {
+         double level=SymbolData[symbolIndex].BoxHigh[i];
+         if(level>fromPrice+epsilon && level<=toPrice+epsilon) crossed++;
+      }
+   }
+   else
+   {
+      if(toPrice>=fromPrice) return 0;
+      int count=MathMin(SymbolData[symbolIndex].BoxLowCount,100);
+      for(int i=0;i<count;i++)
+      {
+         double level=SymbolData[symbolIndex].BoxLow[i];
+         if(level<fromPrice-epsilon && level>=toPrice-epsilon) crossed++;
+      }
+   }
+   return crossed;
+}
+
+// Check the favorable travel from the last fill in this trade chain.
+// A failed spacing check leaves the SL movement unconsumed, so the next
+// confirmed trail update can retry when price has travelled far enough.
+bool StackSpacingReady(const int symbolIndex,const ENUM_POSITION_TYPE side,const bool gridBasket)
+{
+   if(!UseStackMinSpacing || StackMinSpacingATR<=0.0)
+      return true;
+   if(symbolIndex<0 || symbolIndex>=ArraySize(SymbolData))
+      return false;
+   string execSymbol=GetBaseSymbol(SymbolData[symbolIndex].symbol);
+   double lastEntry=SymbolData[symbolIndex].LastStackEntryPrice;
+   if(lastEntry<=0.0)
+   {
+      if(!gridBasket && SymbolData[symbolIndex].MasterTicket>0 &&
+         PositionSelectByTicket(SymbolData[symbolIndex].MasterTicket))
+         lastEntry=PositionGetDouble(POSITION_PRICE_OPEN);
+      else
+      {
+         long latestMsc=0;
+         for(int i=PositionsTotal()-1;i>=0;i--)
+         {
+            ulong ticket=PositionGetTicket(i);
+            if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+            if(PositionGetString(POSITION_SYMBOL)!=execSymbol ||
+               !IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC))) continue;
+            string comment=PositionGetString(POSITION_COMMENT);
+            if(gridBasket)
+            {
+               if(!IsPositionInBasket(symbolIndex,comment)) continue;
+               if(StringFind(comment,"Grid")<0 && StringFind(comment,"Zone")<0 && StringFind(comment,"Stack")<0) continue;
+            }
+            else if(StringFind(comment,"Stack")<0 &&
+                    PositionGetInteger(POSITION_TICKET)!=SymbolData[symbolIndex].MasterTicket)
+               continue;
+            long opened=(long)PositionGetInteger(POSITION_TIME_MSC);
+            if(opened>=latestMsc)
+            {
+               latestMsc=opened;
+               lastEntry=PositionGetDouble(POSITION_PRICE_OPEN);
+            }
+         }
+      }
+   }
+   if(lastEntry<=0.0)
+      return false;
+
+   double market=(side==POSITION_TYPE_BUY) ? SymbolInfoDouble(execSymbol,SYMBOL_BID)
+                                           : SymbolInfoDouble(execSymbol,SYMBOL_ASK);
+   double favorable=(side==POSITION_TYPE_BUY) ? market-lastEntry : lastEntry-market;
+   double required=0.0;
+   int crossedBoxLevels=0;
+   bool spacingMet=false;
+   if(TrailType==TRAIL_BOX)
+   {
+      int requiredLevels=MathMax(1,(int)MathRound(MathMax(0.0,StackMinSpacingATR)*0.5));
+      crossedBoxLevels=CountFavorableBoxLevels(symbolIndex,side,lastEntry,market);
+      spacingMet=(crossedBoxLevels>=requiredLevels);
+      required=(double)requiredLevels;
+   }
+   else
+   {
+      double atr=0.0;
+      if(!GetStableATR(symbolIndex,atr) || atr<=0.0)
+      {
+         ulong now=GetTickCount64();
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+            (SymbolData[symbolIndex].LastStackSpacingLogMs==0 || now-SymbolData[symbolIndex].LastStackSpacingLogMs>=5000))
+         {
+            SymbolData[symbolIndex].LastStackSpacingLogMs=now;
+            Print(SymbolData[symbolIndex].symbol," stack spacing check waiting: stable ATR unavailable.");
+         }
+         return false;
+      }
+      required=atr*StackMinSpacingATR;
+      spacingMet=(favorable+SymbolInfoDouble(execSymbol,SYMBOL_POINT)*0.5>=required);
+   }
+   if(!spacingMet)
+   {
+      ulong now=GetTickCount64();
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+         (SymbolData[symbolIndex].LastStackSpacingLogMs==0 || now-SymbolData[symbolIndex].LastStackSpacingLogMs>=5000))
+      {
+         SymbolData[symbolIndex].LastStackSpacingLogMs=now;
+         if(TrailType==TRAIL_BOX)
+            PrintFormat("%s Basket B#%d box stack spacing wait: side=%s last_entry=%.*f crossed_levels=%d required_levels=%d (StackMinSpacingATR=%.2f -> %d box levels)",
+               execSymbol,SymbolData[symbolIndex].BasketId,(side==POSITION_TYPE_BUY?"BUY":"SELL"),
+               (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),lastEntry,crossedBoxLevels,(int)required,
+               StackMinSpacingATR,(int)required);
+         else
+            PrintFormat("%s Basket B#%d stack spacing wait: side=%s last_entry=%.*f favorable=%.*f required=%.*f (ATR x %.2f)",
+               execSymbol,SymbolData[symbolIndex].BasketId,(side==POSITION_TYPE_BUY?"BUY":"SELL"),
+               (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),lastEntry,
+               (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),favorable,
+               (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),required,StackMinSpacingATR);
+      }
+      return false;
+   }
+   return true;
+}
+
 //+------------------------------------------------------------------+
 //| Check stack trades on tick (Tightened Stacking Logic)             |
 //+------------------------------------------------------------------+
 void CheckStackTradesOnTick(int symbolIndex)
   {
    if(IsBotPaused())
+      return;
+   if(SymbolData[symbolIndex].GridProtectionPending)
       return;
    if(!StackMode)
       return;
@@ -1249,8 +1550,12 @@ void CheckStackTradesOnTick(int symbolIndex)
 // 1. NORMAL MODE STACKING
    if(RiskMode == RISK_MODE_NONE)
      {
-      // This flag is set TRUE only when SL actually moves in ApplyPendingTrail
-      if(SymbolData[symbolIndex].NonGridSLMovedThisTick)
+      // With spacing enabled, once StackStart has been reached, test spacing
+      // every tick. This decouples stack cadence from further SL updates.
+      bool normalStackAttempt=UseStackMinSpacing ?
+         (SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter>=StackStart) :
+         SymbolData[symbolIndex].NonGridSLMovedThisTick;
+      if(normalStackAttempt)
         {
          int profitMoves = SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter;
          int lastOpened = SymbolData[symbolIndex].NonGridStack.LastOpenedProfitMove;
@@ -1259,7 +1564,7 @@ void CheckStackTradesOnTick(int symbolIndex)
          // 1. Basket/trade SL has moved in profit (profitMoves > 0)
          // 2. Number of profit moves is strictly greater than StackStart
          // 3. Exactly one stack trade allowed per profit jump level
-         if(profitMoves > StackStart && profitMoves > lastOpened)
+         if(profitMoves >= StackStart && (UseStackMinSpacing || profitMoves > lastOpened))
            {
             if(!CheckLastTradeLockedInProfit(symbolIndex, false))
               {
@@ -1267,12 +1572,17 @@ void CheckStackTradesOnTick(int symbolIndex)
                return;
               }
 
+            datetime priorStackTime=SymbolData[symbolIndex].LastStackTime;
             OpenStackTrade(symbolIndex);
-            SymbolData[symbolIndex].NonGridStack.LastOpenedProfitMove = profitMoves;
-            SymbolData[symbolIndex].NonGridStack.LastProcessedCounter = SymbolData[symbolIndex].NonGridStack.Counter;
+            if(SymbolData[symbolIndex].LastStackTime>priorStackTime)
+            {
+               SymbolData[symbolIndex].NonGridStack.LastOpenedProfitMove = profitMoves;
+               SymbolData[symbolIndex].NonGridStack.LastProcessedCounter = SymbolData[symbolIndex].NonGridStack.Counter;
+            }
            }
 
-         // Reset Flag immediately
+         // Consume only the one-tick signal; spaced retries continue through
+         // the independent per-tick path above.
          SymbolData[symbolIndex].NonGridSLMovedThisTick = false;
         }
      }
@@ -1280,7 +1590,10 @@ void CheckStackTradesOnTick(int symbolIndex)
    else
       if((RiskMode == RISK_MODE_GRID || RiskMode == RISK_MODE_ZONE_RECOVERY) && SymbolData[symbolIndex].GridPhase2Active)
         {
-         if(SymbolData[symbolIndex].GridSLMovedThisTick)
+         bool gridStackAttempt=UseStackMinSpacing ?
+            (SymbolData[symbolIndex].GridStack.ProfitMoveCounter>=StackStart) :
+            SymbolData[symbolIndex].GridSLMovedThisTick;
+         if(gridStackAttempt)
            {
             int profitMoves = SymbolData[symbolIndex].GridStack.ProfitMoveCounter;
             int lastOpened = SymbolData[symbolIndex].GridStack.LastOpenedProfitMove;
@@ -1289,7 +1602,7 @@ void CheckStackTradesOnTick(int symbolIndex)
             // 1. Basket SL has moved in profit
             // 2. Number of profit moves is strictly greater than StackStart
             // 3. Exactly one stack trade allowed per profit jump level
-            if(profitMoves > StackStart && profitMoves > lastOpened)
+            if(profitMoves >= StackStart && (UseStackMinSpacing || profitMoves > lastOpened))
               {
                if(!CheckLastTradeLockedInProfit(symbolIndex, true))
                  {
@@ -1297,9 +1610,13 @@ void CheckStackTradesOnTick(int symbolIndex)
                   return;
                  }
 
+               int priorStackCount=SymbolData[symbolIndex].GridStackLevels;
                OpenGridStackTrade(symbolIndex);
-               SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = profitMoves;
-               SymbolData[symbolIndex].GridStack.LastProcessedCounter = SymbolData[symbolIndex].GridStack.Counter;
+               if(SymbolData[symbolIndex].GridStackLevels>priorStackCount)
+               {
+                  SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = profitMoves;
+                  SymbolData[symbolIndex].GridStack.LastProcessedCounter = SymbolData[symbolIndex].GridStack.Counter;
+               }
               }
             SymbolData[symbolIndex].GridSLMovedThisTick = false;
            }
@@ -1461,45 +1778,56 @@ void OpenStackTrade(int symbolIndex)
    ENUM_POSITION_TYPE masterType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
    double masterVolume = PositionGetDouble(POSITION_VOLUME);
    double masterSL     = PositionGetDouble(POSITION_SL); // Use live SL as well
+   if(!StackSpacingReady(symbolIndex,masterType,false))
+      return;
 // --- FIX END ---
 
 // 2. Calculate Stack Multiplier
-   int stackLevel = SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter - StackStart;
+   int stackLevel = SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter - StackStart + 1;
    if(stackLevel < 1) stackLevel = 1;
-   double newMultiplier = StackInitial + (StackBoost * (stackLevel - 1));
-   newMultiplier = MathMax(MinStackMultiplier, MathMin(MaxStackMultiplier, newMultiplier));
-
-   if(newMultiplier != SymbolData[symbolIndex].StackMultiplier)
-     {
-      SymbolData[symbolIndex].StackMultiplier = newMultiplier;
-      SymbolData[symbolIndex].StackUpdates++;
-     }
+   double newMultiplier=0.0;
 
 // 3. LOT SIZE CALCULATION
    double baseRawStack = SymbolData[symbolIndex].LastUsedStackRawLot;
-   if(baseRawStack <= 0.000001)
-      baseRawStack = masterVolume;
+   double minMultiplier=MathMax(0.0,MathMin(MinStackMultiplier,MaxStackMultiplier));
+   double maxMultiplier=MathMax(minMultiplier,MathMax(MinStackMultiplier,MaxStackMultiplier));
+   double growthFactor=MathMax(0.0,1.0+StackBoost);
+   double rawStackLot=0.0;
+   if(baseRawStack>0.000001)
+      rawStackLot=baseRawStack*growthFactor;
+   else
+      rawStackLot=masterVolume*MathMax(minMultiplier,MathMin(maxMultiplier,StackInitial));
 
-   double rawStackLot = masterVolume * newMultiplier;
+   double effectiveMultiplier=(masterVolume>0.0 ? rawStackLot/masterVolume : 0.0);
+   effectiveMultiplier=MathMax(minMultiplier,MathMin(maxMultiplier,effectiveMultiplier));
+   rawStackLot=masterVolume*effectiveMultiplier;
 
    if(GridMaxStake > 0.0 && rawStackLot > GridMaxStake)
       rawStackLot = GridMaxStake;
-
-   SymbolData[symbolIndex].LastUsedStackRawLot = rawStackLot;
-   SymbolData[symbolIndex].RawNextStackLot = rawStackLot;
 
 // 4. Broker Normalization
    double minLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MIN);
    double maxLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MAX);
    double lotStep = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_STEP);
 
-   double lotSize = MathMax(minLot, MathMin(maxLot, rawStackLot));
-   lotSize = NormalizeDouble(lotSize / lotStep, 0) * lotStep;
-
-   if(lotSize < minLot)
-      lotSize = minLot;
-   if(lotSize > MaxLotSizePerTrade)
-      lotSize = MaxLotSizePerTrade;
+   double maxAllowed=maxLot;
+   if(MaxLotSizePerTrade>0.0) maxAllowed=MathMin(maxAllowed,MaxLotSizePerTrade);
+   if(GridMaxStake>0.0) maxAllowed=MathMin(maxAllowed,GridMaxStake);
+   if(lotStep<=0.0 || maxAllowed<minLot)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol," stack skipped: invalid volume constraints min=",minLot," maxAllowed=",maxAllowed," step=",lotStep);
+      return;
+   }
+   double lotSize=MathMin(rawStackLot,maxAllowed);
+   lotSize=MathFloor(lotSize/lotStep+1e-9)*lotStep;
+   if(lotSize<minLot)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print(execSymbol," stack skipped: requested lot ",DoubleToString(rawStackLot,8)," is below broker minimum ",DoubleToString(minLot,8),"; it will not be rounded up.");
+      return;
+   }
+   lotSize=NormalizeDouble(lotSize,8);
+   newMultiplier=(masterVolume>0.0 ? lotSize/masterVolume : effectiveMultiplier);
 
 // 5. Execution Setup
    double price = (masterType == POSITION_TYPE_BUY) ?
@@ -1529,16 +1857,26 @@ void OpenStackTrade(int symbolIndex)
       if(IsBridgeRuntimeEnabled())
          SendBridgeSignal((masterType == POSITION_TYPE_BUY), lotSize);
       SymbolData[symbolIndex].LastStackSL = masterSL;
+      double stackFillPrice=Trade.ResultPrice();
+      SymbolData[symbolIndex].LastStackEntryPrice=(stackFillPrice>0.0 ? stackFillPrice : price);
+      SymbolData[symbolIndex].LastStackTime=TimeCurrent();
+      // Preserve fractional growth across volume-step rounding, so small
+      // increments eventually produce the next broker-valid lot size.
+      SymbolData[symbolIndex].LastUsedStackRawLot = rawStackLot;
+      SymbolData[symbolIndex].RawNextStackLot = rawStackLot;
+      if(newMultiplier != SymbolData[symbolIndex].StackMultiplier)
+         SymbolData[symbolIndex].StackUpdates++;
+      SymbolData[symbolIndex].StackMultiplier=newMultiplier;
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " Stack Trade Opened Successfully!");
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("  - Level: ", stackLevel, " | Type: ", EnumToString(masterType));
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("  - Multiplier: ", SymbolData[symbolIndex].StackMultiplier);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("  - Base lot: %.8f | Previous stack lot: %.8f | Growth factor: %.4f | Multiplier: %.4f",
+         masterVolume,baseRawStack,growthFactor,SymbolData[symbolIndex].StackMultiplier);
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("  - Exec Lot: ", lotSize);
      }
    else
      {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(analysisSymbol, " FAILED to open stack trade. Error: ", GetLastError());
-      SymbolData[symbolIndex].StackUpdates--;
       SymbolData[symbolIndex].LastUsedStackRawLot = baseRawStack;
       SymbolData[symbolIndex].NonGridStack.Counter--;
       SymbolData[symbolIndex].NonGridStack.LastProcessedCounter = SymbolData[symbolIndex].NonGridStack.Counter - 1;
@@ -1571,6 +1909,9 @@ void OpenGridStackTrade(int symbolIndex)
    ENUM_POSITION_TYPE gridType = POSITION_TYPE_BUY;
    double totalBuyVol = 0;
    double totalSellVol = 0;
+   double taggedBaseVolume = 0.0;
+   double oldestCoreVolume = 0.0;
+   datetime oldestCoreTime = 0;
    bool foundAny = false;
 
 // Scan ALL open positions for this symbol/magic to determine the winning side
@@ -1580,11 +1921,25 @@ void OpenGridStackTrade(int symbolIndex)
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == execSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
                continue;
+            if(StringFind(c,"Stack")<0)
+            {
+               double coreVolume=PositionGetDouble(POSITION_VOLUME);
+               datetime coreTime=(datetime)PositionGetInteger(POSITION_TIME);
+               if(StringFind(c,"Grid0")>=0 || StringFind(c,"Zone0")>=0)
+                  taggedBaseVolume+=coreVolume;
+               if(oldestCoreTime==0 || coreTime<oldestCoreTime)
+               {
+                  oldestCoreTime=coreTime;
+                  oldestCoreVolume=coreVolume;
+               }
+               else if(coreTime==oldestCoreTime)
+                  oldestCoreVolume+=coreVolume;
+            }
             // Check if trade belongs to the basket (Grid, Zone, or previous Stacks)
             if(StringFind(c, "Grid") >= 0 || StringFind(c, "Zone") >= 0 || StringFind(c, "Stack") >= 0)
               {
@@ -1612,30 +1967,48 @@ void OpenGridStackTrade(int symbolIndex)
       gridType = POSITION_TYPE_SELL;
    else
       gridType = POSITION_TYPE_BUY;
+   if(!StackSpacingReady(symbolIndex,gridType,true))
+      return;
 
 // ---------------------------------------------------------
-// 2. CALCULATE LOT SIZE (Per User Configuration)
-// Formula: Multiplier = StackInitial + (StackLevel - 1) * StackBoost (clamped)
-// Lot = BaseVol * Multiplier
+// 2. CALCULATE LOT SIZE FROM THIS BASKET'S INITIAL LOT
+// First stack = initial basket lot * StackInitial.
+// Later stacks = last successful stack lot * (1 + StackBoost).
 // ---------------------------------------------------------
-   int stackLevel = SymbolData[symbolIndex].GridStack.ProfitMoveCounter - StackStart;
-   if(stackLevel < 1) stackLevel = 1;
-   double currentMult = StackInitial + (StackBoost * (stackLevel - 1));
-   currentMult = MathMax(MinStackMultiplier, MathMin(MaxStackMultiplier, currentMult));
-
-   double baseVol = (gridType == POSITION_TYPE_BUY) ? totalBuyVol : totalSellVol;
-   if(baseVol <= 0.000001)
-      baseVol = (GridFixedLot > 0.0 ? GridFixedLot : FixedLot);
-
-   double calculatedLot = baseVol * currentMult;
-
-   if(GridMaxStake > 0.0 && calculatedLot > GridMaxStake)
-      calculatedLot = GridMaxStake;
-
-   SymbolData[symbolIndex].LastStackLot = calculatedLot;
-   SymbolData[symbolIndex].LastStackMult = currentMult;
-
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " Stack [Level ", stackLevel, "]: Direction=", EnumToString(gridType), " BaseVol=", baseVol, " * Mult=", currentMult, " = ", calculatedLot);
+   double baseVol=SymbolData[symbolIndex].GridBasketBaseLot;
+   if(baseVol<=0.000001)
+      baseVol=(taggedBaseVolume>0.000001 ? taggedBaseVolume : oldestCoreVolume);
+   if(baseVol<=0.000001)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," stack skipped: initial basket lot could not be recovered; refusing to size from aggregate exposure.");
+      return;
+   }
+   SymbolData[symbolIndex].GridBasketBaseLot=baseVol;
+   int stackLevel=SymbolData[symbolIndex].GridStackLevels+1;
+   double minMultiplier=MathMax(0.0,MathMin(MinStackMultiplier,MaxStackMultiplier));
+   double maxMultiplier=MathMax(minMultiplier,MathMax(MinStackMultiplier,MaxStackMultiplier));
+   double previousStackLot=SymbolData[symbolIndex].LastStackLot;
+   double previousSizingLot=(SymbolData[symbolIndex].RawNextStackLot>0.000001 ?
+                              SymbolData[symbolIndex].RawNextStackLot : previousStackLot);
+   double growthFactor=MathMax(0.0,1.0+StackBoost);
+   double currentMult=0.0;
+   double calculatedLot=0.0;
+   if(previousSizingLot>0.000001 && SymbolData[symbolIndex].GridStackLevels>0)
+   {
+      calculatedLot=previousSizingLot*growthFactor;
+      currentMult=calculatedLot/baseVol;
+   }
+   else
+   {
+      currentMult=MathMax(minMultiplier,MathMin(maxMultiplier,StackInitial));
+      calculatedLot=baseVol*currentMult;
+   }
+   currentMult=MathMax(minMultiplier,MathMin(maxMultiplier,currentMult));
+   calculatedLot=baseVol*currentMult;
+   if(GridMaxStake>0.0 && calculatedLot>GridMaxStake)
+      calculatedLot=GridMaxStake;
+   currentMult=calculatedLot/baseVol;
 
 // ---------------------------------------------------------
 // 3. BROKER NORMALIZATION & SAFETY CAPS
@@ -1643,16 +2016,28 @@ void OpenGridStackTrade(int symbolIndex)
    double minLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MIN);
    double maxLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MAX);
    double lotStep = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_STEP);
-
-// Step 1: Clip to Min/Max raw
-   double lotSize = MathMax(minLot, MathMin(maxLot, calculatedLot));
-
-// Step 2: Normalize to Step
-   lotSize = NormalizeDouble(lotSize / lotStep, 0) * lotStep;
-
-// Step 3: Global Max Cap
-   if(lotSize > MaxLotSizePerTrade)
-      lotSize = MaxLotSizePerTrade;
+   double maxAllowed=maxLot;
+   if(MaxLotSizePerTrade>0.0) maxAllowed=MathMin(maxAllowed,MaxLotSizePerTrade);
+   if(GridMaxStake>0.0) maxAllowed=MathMin(maxAllowed,GridMaxStake);
+   if(lotStep<=0.0 || maxAllowed<minLot)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," stack skipped: invalid volume constraints min=",minLot," maxAllowed=",maxAllowed," step=",lotStep);
+      return;
+   }
+   double lotSize=MathMin(calculatedLot,maxAllowed);
+   // Round down: volume-step normalization must not raise the intended stack size.
+   lotSize=MathFloor(lotSize/lotStep+1e-9)*lotStep;
+   if(lotSize<minLot)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," stack skipped: requested lot ",DoubleToString(calculatedLot,8)," is below broker minimum ",DoubleToString(minLot,8),"; it will not be rounded up.");
+      return;
+   }
+   lotSize=NormalizeDouble(lotSize,8);
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("%s Basket B#%d stack sizing: level=%d base_lot=%.8f previous_stack_lot=%.8f previous_sizing_lot=%.8f factor=%.4f raw_lot=%.8f normalized_lot=%.8f",
+         execSymbol,SymbolData[symbolIndex].BasketId,stackLevel,baseVol,previousStackLot,previousSizingLot,growthFactor,calculatedLot,lotSize);
 
 // ---------------------------------------------------------
 // 4. EXECUTION SETUP
@@ -1676,12 +2061,12 @@ void OpenGridStackTrade(int symbolIndex)
      {
       if(gridType == POSITION_TYPE_BUY && basketSL >= price)
         {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol, " Stack Aborted: Price below Basket SL.");
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," Stack Aborted: Price is through the basket SL.");
          return;
         }
       if(gridType == POSITION_TYPE_SELL && basketSL <= price)
         {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol, " Stack Aborted: Price above Basket SL.");
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," Stack Aborted: Price is through the basket SL.");
          return;
         }
      }
@@ -1702,10 +2087,25 @@ void OpenGridStackTrade(int symbolIndex)
    if(tradeResult)
      {
       SymbolData[symbolIndex].GridStackLevels++;
+      SymbolData[symbolIndex].LastStackLot=lotSize;
+      double stackFillPrice=Trade.ResultPrice();
+      SymbolData[symbolIndex].LastStackEntryPrice=(stackFillPrice>0.0 ? stackFillPrice : price);
+      SymbolData[symbolIndex].LastStackTime=TimeCurrent();
+      SymbolData[symbolIndex].RawNextStackLot=calculatedLot;
+      SymbolData[symbolIndex].LastStackMult=(baseVol>0.0 ? lotSize/baseVol : currentMult);
+      SBasketState* stackBasketState=GetOrCreateBasketState(symbolIndex,BasketRuntimeIdForIndex(symbolIndex));
+      if(stackBasketState!=NULL)
+      {
+         stackBasketState.GridStackLevels=SymbolData[symbolIndex].GridStackLevels;
+         stackBasketState.LastStackLot=SymbolData[symbolIndex].LastStackLot;
+         stackBasketState.LastStackMult=SymbolData[symbolIndex].LastStackMult;
+         stackBasketState.GridBasketBaseLot=SymbolData[symbolIndex].GridBasketBaseLot;
+         stackBasketState.LastStackEntryPrice=SymbolData[symbolIndex].LastStackEntryPrice;
+      }
       // Note: We do NOT add this to GridBasketVolume to avoid messing up the original Zone calculations
 
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " ✅ Stack trade opened. Level: ", SymbolData[symbolIndex].GridStackLevels,
-            " | Lot: ", lotSize, " | Mult: ", currentMult);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " ✅ Basket B#",SymbolData[symbolIndex].BasketId," stack trade opened. Level: ", SymbolData[symbolIndex].GridStackLevels,
+            " | Lot: ", lotSize, " | Base: ",baseVol," | Mult: ", SymbolData[symbolIndex].LastStackMult);
      }
    else
      {
@@ -1719,7 +2119,12 @@ void OpenGridStackTrade(int symbolIndex)
 void ApplyPendingTrail(int symbolIndex)
   {
    if(HideSLTPDuringCloseBlock && G_Cache_IsDailyCloseBlock) return;
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData)) return;
+   if(!SymbolData[symbolIndex].HasPendingTrail || SymbolData[symbolIndex].PendingTrailSL == 0.0)
+      return;
    string symbol = SymbolData[symbolIndex].symbol;
+   string execSymbol = GetBaseSymbol(symbol);
+   double requestedSL = NormalizePrice(execSymbol,SymbolData[symbolIndex].PendingTrailSL);
    SBasketState* basketState = NULL;
    if(RiskMode == RISK_MODE_GRID || RiskMode == RISK_MODE_ZONE_RECOVERY)
      {
@@ -1728,114 +2133,183 @@ void ApplyPendingTrail(int symbolIndex)
          MirrorBasketStateToSymbol(symbolIndex, basketState);
      }
 
-   if(SymbolData[symbolIndex].HasPendingTrail && SymbolData[symbolIndex].PendingTrailSL != 0)
+   if(RiskMode == RISK_MODE_NONE)
      {
-      // 1. Master SL Update (Normal Mode Only)
-      if(SymbolData[symbolIndex].MasterTicket != 0 && PositionSelectByTicket(SymbolData[symbolIndex].MasterTicket))
+      ulong ticket=SymbolData[symbolIndex].MasterTicket;
+      if(ticket==0 || !PositionSelectByTicket(ticket))
         {
-         double currentSL = PositionGetDouble(POSITION_SL);
-         if(currentSL != SymbolData[symbolIndex].PendingTrailSL)
-           {
-            if(Trade.PositionModify(SymbolData[symbolIndex].MasterTicket, SymbolData[symbolIndex].PendingTrailSL, 0))
-              {
-               SymbolData[symbolIndex].MasterSL = SymbolData[symbolIndex].PendingTrailSL;
-               SymbolData[symbolIndex].MasterHasValidSL = true;
-               SymbolData[symbolIndex].TrailUpdateCount++;
-               SymbolData[symbolIndex].MasterSLMoved = true;
-               SmartHedge_OnProtectedStopMove(symbolIndex, false);
-
-               // Trigger Normal Mode Stack
-               if(RiskMode == RISK_MODE_NONE)
-                 {
-                  double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-                  ENUM_POSITION_TYPE pType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-                  string execSymbol = GetBaseSymbol(symbol);
-                  double pt = SymbolInfoDouble(execSymbol, SYMBOL_POINT);
-                  bool inProfit = (pType == POSITION_TYPE_BUY) ? (SymbolData[symbolIndex].PendingTrailSL > openPrice + pt)
-                                                               : (SymbolData[symbolIndex].PendingTrailSL < openPrice - pt);
-
-                  SymbolData[symbolIndex].NonGridStack.Counter++;
-                  if(inProfit)
-                     SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter++;
-                  SymbolData[symbolIndex].NonGridSLMovedThisTick = true;
-                 }
-
-               if(StackMode && RiskMode == RISK_MODE_NONE)
-                 {
-                  ApplyMasterSLToStacks(symbolIndex, SymbolData[symbolIndex].MasterTicket, SymbolData[symbolIndex].PendingTrailSL);
-                 }
-              }
-           }
+         SymbolData[symbolIndex].HasPendingTrail=false;
+         SymbolData[symbolIndex].PendingTrailSL=0.0;
+         SymbolData[symbolIndex].PendingTrailMasterMoved=false;
+         return;
         }
 
-      // 2. Grid/Zone Basket SL Update (Phase 2)
-      if(SymbolData[symbolIndex].GridPhase2Active)
+      double currentSL=PositionGetDouble(POSITION_SL);
+      double openPrice=PositionGetDouble(POSITION_PRICE_OPEN);
+      ENUM_POSITION_TYPE positionType=(ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double point=SymbolInfoDouble(execSymbol,SYMBOL_POINT);
+      double tickSize=SymbolInfoDouble(execSymbol,SYMBOL_TRADE_TICK_SIZE);
+      double tolerance=MathMax(point*0.5,(tickSize>0.0 ? tickSize*0.5 : 0.0));
+      bool confirmed=(MathAbs(currentSL-requestedSL)<=tolerance);
+      if(!confirmed)
         {
-         SymbolData[symbolIndex].GridBasketStopLoss = SymbolData[symbolIndex].PendingTrailSL;
-
-         // Execute the modification on all trades (Smart SL/TP)
-         UpdateAllGridStopLosses(symbolIndex);
-
-         SymbolData[symbolIndex].GridTrailUpdates++;
-         SymbolData[symbolIndex].BasketSLMoved = true;
-         SmartHedge_OnProtectedStopMove(symbolIndex, true);
-
-         // Trigger Grid/Zone Stack
-         string execSymbol = GetBaseSymbol(symbol);
-         double buyVol = 0, sellVol = 0, totalProd = 0, totalVol = 0;
-         for(int p = 0; p < PositionsTotal(); p++)
-           {
-            ulong t = PositionGetTicket(p);
-            if(PositionSelectByTicket(t))
-              {
-               if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
-                 {
-                  string c = PositionGetString(POSITION_COMMENT);
-                  if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
-                     continue;
-                  if(StringFind(c, "Grid") >= 0 || StringFind(c, "Zone") >= 0 || StringFind(c, "Stack") >= 0)
-                    {
-                     double v = PositionGetDouble(POSITION_VOLUME);
-                     double pr = PositionGetDouble(POSITION_PRICE_OPEN);
-                     if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
-                        buyVol += v;
-                     else
-                        sellVol += v;
-                     totalProd += (v * pr);
-                     totalVol += v;
-                    }
-                 }
-              }
-           }
-         double avgEntry = (totalVol > 0.0) ? (totalProd / totalVol) : 0.0;
-         bool isBuyBasket = (buyVol >= sellVol);
-         double pt = SymbolInfoDouble(execSymbol, SYMBOL_POINT);
-         bool inProfit = (avgEntry > 0.0) && (isBuyBasket ? (SymbolData[symbolIndex].PendingTrailSL > avgEntry + pt)
-                                                          : (SymbolData[symbolIndex].PendingTrailSL < avgEntry - pt));
-
-         SymbolData[symbolIndex].GridStack.Counter++;
-         if(inProfit)
-            SymbolData[symbolIndex].GridStack.ProfitMoveCounter++;
-         SymbolData[symbolIndex].GridSLMovedThisTick = true;
-
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(symbol, " BASKET SL MOVED! Stack Signal Sent. New Level: ", SymbolData[symbolIndex].GridBasketStopLoss);
+         bool requestOk=Trade.PositionModify(ticket,requestedSL,0.0);
+         uint retcode=Trade.ResultRetcode();
+         bool accepted=(retcode==TRADE_RETCODE_DONE || retcode==TRADE_RETCODE_NO_CHANGES);
+         if(requestOk && accepted && PositionSelectByTicket(ticket))
+         {
+            double actualSL=PositionGetDouble(POSITION_SL);
+            confirmed=(MathAbs(actualSL-requestedSL)<=tolerance);
+            if(confirmed)
+            {
+               SymbolData[symbolIndex].PendingTrailMasterMoved=true;
+               SymbolData[symbolIndex].MasterSL=actualSL;
+               SymbolData[symbolIndex].MasterHasValidSL=true;
+               SymbolData[symbolIndex].MasterSLMoved=true;
+            }
+         }
+         if(!confirmed)
+         {
+            ulong now=GetTickCount64();
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+               (SymbolData[symbolIndex].GridStopUpdateLogMs==0 || now-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000))
+            {
+               SymbolData[symbolIndex].GridStopUpdateLogMs=now;
+               PrintFormat("%s trailing stop pending: ticket=%I64u request_ok=%s retcode=%u (%s) requested=%.*f; will retry.",
+                  execSymbol,ticket,(requestOk?"true":"false"),retcode,Trade.ResultRetcodeDescription(),
+                  (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),requestedSL);
+            }
+            return;
+         }
         }
 
-      SymbolData[symbolIndex].HasPendingTrail = false;
-      SymbolData[symbolIndex].PendingTrailSL = 0;
-      if(basketState != NULL)
-         MirrorSymbolToBasketState(symbolIndex, basketState);
+      SymbolData[symbolIndex].MasterSL=requestedSL;
+      SymbolData[symbolIndex].MasterHasValidSL=true;
+      if(!ApplyMasterSLToStacks(symbolIndex,ticket,requestedSL))
+         return;
+
+      if(SymbolData[symbolIndex].PendingTrailMasterMoved)
+      {
+         SymbolData[symbolIndex].TrailUpdateCount++;
+         double profitPoint=(point>0.0 ? point : _Point);
+         bool inProfit=(positionType==POSITION_TYPE_BUY) ?
+                       (requestedSL>openPrice+profitPoint) : (requestedSL<openPrice-profitPoint);
+         SymbolData[symbolIndex].NonGridStack.Counter++;
+         if(inProfit) SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter++;
+         SymbolData[symbolIndex].NonGridSLMovedThisTick=true;
+         SmartHedge_OnProtectedStopMove(symbolIndex,false);
+      }
+      SymbolData[symbolIndex].PendingTrailMasterMoved=false;
      }
+   else if(RiskMode == RISK_MODE_GRID || RiskMode == RISK_MODE_ZONE_RECOVERY)
+     {
+      bool phase2Active=SymbolData[symbolIndex].GridPhase2Active ||
+                        (basketState!=NULL && basketState.GridPhase2Active);
+      if(!phase2Active)
+      {
+         if(SymbolData[symbolIndex].GridProtectionPending)
+            return;
+         SymbolData[symbolIndex].HasPendingTrail=false;
+         SymbolData[symbolIndex].PendingTrailSL=0.0;
+         SymbolData[symbolIndex].PendingTrailMasterMoved=false;
+         return;
+      }
+
+      // Grid basket stops are monotonic: once secured, a stale or misrouted
+      // pending target may never move the basket's stop back toward loss.
+      if(RiskMode==RISK_MODE_GRID && SymbolData[symbolIndex].GridBasketStopLoss>0.0)
+      {
+         double point=SymbolInfoDouble(execSymbol,SYMBOL_POINT);
+         double tick=SymbolInfoDouble(execSymbol,SYMBOL_TRADE_TICK_SIZE);
+         double tolerance=MathMax(point*0.5,(tick>0.0 ? tick*0.5 : 0.0));
+         bool buyBasket=(SymbolData[symbolIndex].BasketDirection==POSITION_TYPE_BUY);
+         bool regresses=buyBasket ?
+            (requestedSL<SymbolData[symbolIndex].GridBasketStopLoss-tolerance) :
+            (requestedSL>SymbolData[symbolIndex].GridBasketStopLoss+tolerance);
+         if(regresses)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+               PrintFormat("%s basket B#%d rejected regressing trail target: current=%.*f requested=%.*f side=%s",
+                  execSymbol,SymbolData[symbolIndex].BasketId,
+                  (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),SymbolData[symbolIndex].GridBasketStopLoss,
+                  (int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS),requestedSL,buyBasket?"BUY":"SELL");
+            SymbolData[symbolIndex].HasPendingTrail=false;
+            SymbolData[symbolIndex].PendingTrailSL=0.0;
+            SymbolData[symbolIndex].PendingTrailMasterMoved=false;
+            return;
+         }
+      }
+
+      // A basket trail is only committed after every relevant broker position
+      // confirms the requested stop. On partial failure the pending target is
+      // retained and retried on a later tick; stacking is not signalled yet.
+      SymbolData[symbolIndex].GridPhase2Active=true;
+      SymbolData[symbolIndex].GridBasketStopLoss=requestedSL;
+      if(basketState!=NULL) basketState.GridBasketStopLoss=requestedSL;
+      if(!UpdateAllGridStopLosses(symbolIndex,true))
+      {
+         ulong now=GetTickCount64();
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+            (SymbolData[symbolIndex].GridStopUpdateLogMs==0 || now-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000))
+         {
+            SymbolData[symbolIndex].GridStopUpdateLogMs=now;
+            Print(execSymbol," trailing stop pending: broker confirmation incomplete; target retained for retry.");
+         }
+         if(basketState!=NULL) MirrorSymbolToBasketState(symbolIndex,basketState);
+         return;
+      }
+
+      SymbolData[symbolIndex].GridTrailUpdates++;
+      SymbolData[symbolIndex].BasketSLMoved=true;
+      SmartHedge_OnProtectedStopMove(symbolIndex,true);
+
+      double buyVol=0.0,sellVol=0.0,totalProd=0.0,totalVol=0.0;
+      for(int p=0;p<PositionsTotal();p++)
+      {
+         ulong t=PositionGetTicket(p);
+         if(!PositionSelectByTicket(t) || PositionGetString(POSITION_SYMBOL)!=execSymbol ||
+            !IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
+            continue;
+         string comment=PositionGetString(POSITION_COMMENT);
+         if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex,comment)) continue;
+         if(StringFind(comment,"Grid")<0 && StringFind(comment,"Zone")<0 && StringFind(comment,"Stack")<0) continue;
+         double volume=PositionGetDouble(POSITION_VOLUME);
+         double price=PositionGetDouble(POSITION_PRICE_OPEN);
+         if(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY) buyVol+=volume;
+         else sellVol+=volume;
+         totalProd+=volume*price;
+         totalVol+=volume;
+      }
+      double avgEntry=(totalVol>0.0 ? totalProd/totalVol : 0.0);
+      bool isBuyBasket=(buyVol>=sellVol);
+      double point=SymbolInfoDouble(execSymbol,SYMBOL_POINT);
+      bool inProfit=(avgEntry>0.0) && (isBuyBasket ? requestedSL>avgEntry+point : requestedSL<avgEntry-point);
+      SymbolData[symbolIndex].GridStack.Counter++;
+      if(inProfit) SymbolData[symbolIndex].GridStack.ProfitMoveCounter++;
+      SymbolData[symbolIndex].GridSLMovedThisTick=true;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print(execSymbol," BASKET B#",SymbolData[symbolIndex].BasketId," SL confirmed at ",DoubleToString(requestedSL,(int)SymbolInfoInteger(execSymbol,SYMBOL_DIGITS)),"; stack evaluation enabled.");
+     }
+
+   SymbolData[symbolIndex].HasPendingTrail = false;
+   SymbolData[symbolIndex].PendingTrailSL = 0.0;
+   SymbolData[symbolIndex].PendingTrailMasterMoved = false;
+   if(basketState != NULL)
+      MirrorSymbolToBasketState(symbolIndex, basketState);
   }
 
 //+------------------------------------------------------------------+
 //| Apply master SL to all stack trades                              |
 //+------------------------------------------------------------------+
-void ApplyMasterSLToStacks(int symbolIndex, ulong masterTicket, double masterSL)
+bool ApplyMasterSLToStacks(int symbolIndex, ulong masterTicket, double masterSL)
   {
 // --- FIX: USE DYNAMIC SYMBOL ---
    string trackingSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    bool filterByBasket = InpEnableMultiBaskets;
+   double point=SymbolInfoDouble(trackingSymbol,SYMBOL_POINT);
+   double tickSize=SymbolInfoDouble(trackingSymbol,SYMBOL_TRADE_TICK_SIZE);
+   double tolerance=MathMax(point*0.5,(tickSize>0.0 ? tickSize*0.5 : 0.0));
+   bool allConfirmed=true;
 
    for(int i = 0; i < PositionsTotal(); i++)
      {
@@ -1846,7 +2320,7 @@ void ApplyMasterSLToStacks(int symbolIndex, ulong masterTicket, double masterSL)
             continue;
 
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
          string comment = PositionGetString(POSITION_COMMENT);
          if(filterByBasket && !IsPositionInBasket(symbolIndex, comment))
@@ -1855,16 +2329,32 @@ void ApplyMasterSLToStacks(int symbolIndex, ulong masterTicket, double masterSL)
 
             if(isStackTrade)
               {
-               double currentSL = PositionGetDouble(POSITION_SL);
-
-               if(currentSL != masterSL)
-                 {
-                  Trade.PositionModify(ticket, masterSL, 0);
-                 }
+               double currentSL=PositionGetDouble(POSITION_SL);
+               if(MathAbs(currentSL-masterSL)<=tolerance)
+                  continue;
+               bool requestOk=Trade.PositionModify(ticket,masterSL,0.0);
+               uint retcode=Trade.ResultRetcode();
+               bool accepted=(retcode==TRADE_RETCODE_DONE || retcode==TRADE_RETCODE_NO_CHANGES);
+               bool verified=false;
+               if(requestOk && accepted && PositionSelectByTicket(ticket))
+                  verified=(MathAbs(PositionGetDouble(POSITION_SL)-masterSL)<=tolerance);
+               if(!verified)
+               {
+                  allConfirmed=false;
+                  ulong now=GetTickCount64();
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+                     (SymbolData[symbolIndex].GridStopUpdateLogMs==0 || now-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000))
+                  {
+                     SymbolData[symbolIndex].GridStopUpdateLogMs=now;
+                     PrintFormat("%s stack stop pending: ticket=%I64u request_ok=%s retcode=%u (%s); will retry.",
+                        trackingSymbol,ticket,(requestOk?"true":"false"),retcode,Trade.ResultRetcodeDescription());
+                  }
+               }
               }
            }
         }
      }
+   return allConfirmed;
   }
 
 //+------------------------------------------------------------------+
@@ -2202,7 +2692,7 @@ double CloseLargestOppositePosition(int symbolIndex, ENUM_POSITION_TYPE targetTy
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
          string comment = PositionGetString(POSITION_COMMENT);
          if(filterByBasket && !IsPositionInBasket(symbolIndex, comment))
@@ -2297,9 +2787,8 @@ void ManageTrailingStop(int symbolIndex)
    double trailDist = 0.0;
    double stepDist = 0.0;
    double atrValue = 0.0;
-   double atr[1];
-   if(SymbolData[symbolIndex].ATR_Handle != INVALID_HANDLE && CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-      atrValue = atr[0];
+   if(TrailType==TRAIL_ATR && !GetStableATR(symbolIndex,atrValue))
+      return;
 
    if(TrailType == TRAIL_POINTS)
    {
@@ -2308,8 +2797,6 @@ void ManageTrailingStop(int symbolIndex)
    }
    else
    {
-      if(atrValue <= 0.0)
-         atrValue = 500 * point;
       trailDist = atrValue * MathMax(0.0, TrailATR_Multiplier);
       stepDist = atrValue * MathMax(0.0, TrailATR_Update);
    }
@@ -2360,14 +2847,18 @@ void ManageTrailingStop(int symbolIndex)
    {
       if(TrailType == TRAIL_BOX)
       {
-         int stepLevels = MathMax(1, TrailBox_StepLevels);
+         int updateLevels = EffectiveTrailBoxUpdateLevels();
+         double stepOrigin = (currentSL > 0.0) ? currentSL : openPrice;
+         int crossedLevels = CountFavorableBoxLevels(symbolIndex,
+            (isBuy ? POSITION_TYPE_BUY : POSITION_TYPE_SELL),stepOrigin,currentPrice);
+         bool boxStepReady = (currentSL <= 0.0 || crossedLevels >= updateLevels);
          if(isBuy)
          {
-            int count = MathMin(SymbolData[symbolIndex].BoxLowCount, TrailBox_Levels);
-            if(count >= stepLevels)
+            int count = MathMin(SymbolData[symbolIndex].BoxLowCount, EffectiveTrailBoxLookback(symbolIndex));
+            if(count > 0 && boxStepReady)
             {
-               double safestLow = SymbolData[symbolIndex].BoxLow[stepLevels - 1];
-               for(int i = stepLevels; i < count; i++)
+               double safestLow = SymbolData[symbolIndex].BoxLow[0];
+               for(int i = 1; i < count; i++)
                   if(SymbolData[symbolIndex].BoxLow[i] < safestLow) safestLow = SymbolData[symbolIndex].BoxLow[i];
                if(safestLow > currentSL + point && safestLow < currentPrice)
                   newSL = safestLow;
@@ -2375,11 +2866,11 @@ void ManageTrailingStop(int symbolIndex)
          }
          else
          {
-            int count = MathMin(SymbolData[symbolIndex].BoxHighCount, TrailBox_Levels);
-            if(count >= stepLevels)
+            int count = MathMin(SymbolData[symbolIndex].BoxHighCount, EffectiveTrailBoxLookback(symbolIndex));
+            if(count > 0 && boxStepReady)
             {
-               double safestHigh = SymbolData[symbolIndex].BoxHigh[stepLevels - 1];
-               for(int i = stepLevels; i < count; i++)
+               double safestHigh = SymbolData[symbolIndex].BoxHigh[0];
+               for(int i = 1; i < count; i++)
                   if(SymbolData[symbolIndex].BoxHigh[i] > safestHigh) safestHigh = SymbolData[symbolIndex].BoxHigh[i];
                if((currentSL == 0.0 || safestHigh < currentSL - point) && safestHigh > currentPrice)
                   newSL = safestHigh;
@@ -2488,7 +2979,7 @@ void CheckTrailingConditions(int symbolIndex, ulong ticketToTrail = 0)
         {
          if(PositionSelectByTicket(PositionGetTicket(i)))
            {
-            if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
               {
                string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -2526,11 +3017,16 @@ void CheckTrailingConditions(int symbolIndex, ulong ticketToTrail = 0)
 // --- TRAILING CALCULATION (SHARED) ---
    if(TrailType == TRAIL_BOX)
      {
+      int updateLevels=EffectiveTrailBoxUpdateLevels();
+      double stepOrigin=(currentSL>0.0 ? currentSL : entryPrice);
+      int crossedLevels=CountFavorableBoxLevels(symbolIndex,
+         (isBuy ? POSITION_TYPE_BUY : POSITION_TYPE_SELL),stepOrigin,currentPrice);
+      bool boxStepReady=(currentSL<=0.0 || crossedLevels>=updateLevels);
       if(isBuy)
         {
-         // Look at the lowest of the last N segments (TrailBox_Levels)
-         int count = MathMin(SymbolData[symbolIndex].BoxLowCount, TrailBox_Levels);
-         if(count > 0)
+         // Look back by the trail distance translated to box levels.
+         int count = MathMin(SymbolData[symbolIndex].BoxLowCount, EffectiveTrailBoxLookback(symbolIndex));
+         if(count > 0 && boxStepReady)
            {
             double safest = SymbolData[symbolIndex].BoxLow[0];
             for(int i=1; i<count; i++)
@@ -2545,9 +3041,9 @@ void CheckTrailingConditions(int symbolIndex, ulong ticketToTrail = 0)
         }
       else
         {
-         // Look at the highest of the last N segments (TrailBox_Levels)
-         int count = MathMin(SymbolData[symbolIndex].BoxHighCount, TrailBox_Levels);
-         if(count > 0)
+         // Look back by the trail distance translated to box levels.
+         int count = MathMin(SymbolData[symbolIndex].BoxHighCount, EffectiveTrailBoxLookback(symbolIndex));
+         if(count > 0 && boxStepReady)
            {
             double safest = SymbolData[symbolIndex].BoxHigh[0];
             for(int i=1; i<count; i++)
@@ -2564,10 +3060,10 @@ void CheckTrailingConditions(int symbolIndex, ulong ticketToTrail = 0)
    else
       if(TrailType == TRAIL_ATR)
         {
-         double atr[1];
-         if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-           {
-            double val = atr[0];
+         double val=0.0;
+         if(!GetStableATR(symbolIndex,val))
+            return;
+         {
             if(isBuy)
               {
                double dist = currentPrice - currentSL;
@@ -2621,6 +3117,7 @@ void CheckTrailingConditions(int symbolIndex, ulong ticketToTrail = 0)
      {
       SymbolData[symbolIndex].PendingTrailSL = NormalizePrice(execSymbol, newSL);
       SymbolData[symbolIndex].HasPendingTrail = true;
+      SymbolData[symbolIndex].PendingTrailMasterMoved = false;
      }
   }
 

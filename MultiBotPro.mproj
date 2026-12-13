@@ -21,8 +21,6 @@
       <Source>MultiBotPro_GUI.mqh</Source>
       <Source>MultiBotPro_MasterRuntime.mqh</Source>
       <Source>MultiBotPro_ChartFactory.mqh</Source>
-      <Source>MultiBotPro_Renko.mqh</Source>
-      <Source>MultiBotPro_HeikenRenko.mqh</Source>
       <Source>MultiBotPro_HeikenAshi.mqh</Source>
       <Source>MultiBotPro_CustomTime.mqh</Source>
       <Source>MultiBotPro_CustomSymbolPublisher.mqh</Source>

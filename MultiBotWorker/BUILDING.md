@@ -12,7 +12,7 @@ Supported packaging path:
 
 This produces a self-contained `accel.dll` in the project root. After building, copy that DLL into:
 
-- the workspace copy: `MQL5\Experts\MultiBotPro2\accel.dll`
+- the workspace copy: `MQL5\Experts\SynaptixPrime\accel.dll`
 - the MT5 runtime copy: `MQL5\Libraries\accel.dll`
 
 Verification:

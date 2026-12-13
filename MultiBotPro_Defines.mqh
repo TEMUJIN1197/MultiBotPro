@@ -40,13 +40,9 @@ enum ENUM_ANALYSIS_DATA_MODE {
 enum ENUM_MBP_DATA_MODE
 {
    MBP_DATA_LIVE,          // Base/live broker chart
-   MBP_DATA_RENKO,         // Classic Renko
-   MBP_DATA_MEDIAN_RENKO,  // Median Renko
-   MBP_DATA_TURBO_RENKO,   // Turbo Renko
-   MBP_DATA_HYBRID_RENKO,  // Hybrid Renko
    MBP_DATA_HEIKEN_ASHI,   // Heiken Ashi
-   MBP_DATA_HEIKEN_RENKO,  // Heiken Renko
-   MBP_DATA_CUSTOM_TIME    // Custom timeframe
+   MBP_DATA_CUSTOM_TIME,   // Custom timeframe
+   MBP_DATA_RENKO_V3      // Native Renko V3 chart
 };
 
 enum ENUM_COMPUTE_BACKEND {
@@ -58,26 +54,6 @@ enum ENUM_COMPUTE_BACKEND {
 enum ENUM_APP_MODE {  // Legacy Alias support
    APP_MODE_MASTER,
    APP_MODE_SLAVE
-};
-
-enum ENUM_START_MODE 
-{ 
-   MODE_DAYS_BACK, // Days Back
-   MODE_FIXED_DATE // Fixed Date
-};
-
-enum ENUM_HISTORY_DATA_TYPE 
-{ 
-   DATA_M1,   // M1 OHLC (Fast)
-   DATA_TICK, // Real Ticks (Accurate but Slow)
-   DATA_HYBRID // M1 Deep + Ticks Recent (Best of both)
-};
-
-enum ENUM_BLOCK_MODE 
-{ 
-   BLOCK_MODE_POINTS,      // Points
-   BLOCK_MODE_PIPS,        // Pips
-   BLOCK_MODE_ATR_PERCENT  // ATR %
 };
 
 // Global Safety Flag moved to Globals.mqh
@@ -148,31 +124,9 @@ struct SPositionSnapshot
 enum ENUM_MBP_CHART_MODE
 {
    MBP_CHART_STANDARD,      // Standard Chart
-   MBP_CHART_RENKO,         // Renko Chart
    MBP_CHART_HEIKEN_ASHI,   // Heiken Ashi Chart
-   MBP_CHART_HEIKEN_RENKO,  // Heiken Renko Chart
    MBP_CHART_CUSTOM_TIME,   // Custom Timeframe Chart
-   MBP_CHART_MEDIAN_TURBO,  // AZ-Invest Style (Filters Phantom/Gap Bars)
-   MBP_CHART_AUTO           // Auto-detect based on volume patterns (Advanced)
-};
-
-#define ENUM_RENKO_MODE ENUM_MBP_CHART_MODE
-#define RENKO_MODE_AUTO MBP_CHART_AUTO
-#define RENKO_MODE_STANDARD MBP_CHART_STANDARD
-#define RENKO_MODE_MEDIAN_TURBO MBP_CHART_MEDIAN_TURBO
-
-enum ENUM_MBP_RENKO_FAMILY
-{
-   MBP_RENKO_CLASSIC,
-   MBP_RENKO_MEDIAN,
-   MBP_RENKO_TURBO,
-   MBP_RENKO_HYBRID
-};
-
-enum ENUM_MBP_RENKO_LIVE_STYLE
-{
-   MBP_RENKO_LIVE_SMALL_PHANTOM = 0,
-   MBP_RENKO_LIVE_LARGE_DIRECT = 1
+   MBP_CHART_RENKO_V3
 };
 
 // --- ENUMS FOR HEDGE MASTER ---
@@ -254,10 +208,22 @@ enum ENUM_RISK_TYPE
    RISK_FIXED_MONEY
 };
 
+enum ENUM_ACCOUNT_LOSS_SCOPE
+{
+   ACCOUNT_LOSS_ACCOUNT_WIDE = 0, // Existing account-equity threshold; closes bot trades account-wide
+   ACCOUNT_LOSS_PER_SYMBOL = 1   // Apply the same account-equity threshold separately to each symbol
+};
+
 enum ENUM_GRID_DISTANCE_TYPE
 {
    GRID_DIST_POINTS,       // Points
    GRID_DIST_ATR           // ATR multiples
+};
+
+enum ENUM_TARGET_PROFIT_TYPE
+{
+   TARGET_PROFIT_DOLLARS,  // Floating basket profit amount
+   TARGET_PROFIT_ATR       // Favorable price movement in ATR multiples
 };
 
 // --- NEW BASKET SL SETTINGS (CONSOLIDATED) ---
@@ -330,6 +296,29 @@ enum ENUM_BOX_BREAKOUT_SRC
    BOX_BREAK_CLOSE,    // Close Price (Standard)
    BOX_BREAK_HIGHLOW   // High/Low (Wicks)
 };
+
+// Point size for an explicitly named symbol. Synthetic chart engines are
+// instantiated per source symbol, so they must never fall back to chart-wide
+// _Point when a symbol's point metadata is temporarily unavailable.
+double MBP_GetSymbolPointSize(const string symbol)
+{
+   if(symbol == "")
+      return 0.0;
+
+   double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   if(MathIsValidNumber(point) && point > 0.0)
+      return point;
+
+   double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(MathIsValidNumber(tickSize) && tickSize > 0.0)
+      return tickSize;
+
+   long digits = SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   if(digits >= 0 && digits <= 12)
+      return MathPow(10.0, -(double)digits);
+
+   return 0.0;
+}
       
 // --- STRUCTS --- //
 
@@ -393,10 +382,14 @@ public:
    double GridTargetProfit;      // Profit target for this basket (including recovery portion)
    bool   GridTPHit;             // Has the zone/grid impulse or dollar target been hit?
    double GridTPHitPrice;        // The price where the zone/grid TP was marked
-   bool   GridTargetReached;     // True when grid target was hit and transition is pending/complete
+   bool   GridTargetReached;     // True after grid target stop protection is confirmed
+   bool   GridProtectionPending; // Target hit; broker stops still being confirmed
    bool   GridInTrailing;        // Basket-specific phase 2 trailing switch
    bool   GridInStacking;        // Basket-specific phase 2 stacking switch
    double GridBasketStopLoss;    // Basket-specific secured/trailing SL
+   double GridBasketBaseLot;     // Initial logical entry volume; stack sizing anchor
+   double LastStackEntryPrice;   // Most recent stack fill price for this basket
+   ulong  LastStackSpacingLogMs; // Rate-limit stack spacing wait diagnostics
    double PendingTrailSL;        // Pending SL calculated for this basket
    bool   HasPendingTrail;       // True when PendingTrailSL must be applied
    int    GridStackLevels;       // Number of stack trades opened for this basket
@@ -422,9 +415,13 @@ public:
       GridTPHit             = false;
       GridTPHitPrice        = 0.0;
       GridTargetReached     = false;
+      GridProtectionPending = false;
       GridInTrailing        = false;
       GridInStacking        = false;
       GridBasketStopLoss    = 0.0;
+      GridBasketBaseLot     = 0.0;
+      LastStackEntryPrice   = 0.0;
+      LastStackSpacingLogMs = 0;
       PendingTrailSL        = 0.0;
       HasPendingTrail       = false;
       GridStackLevels       = 0;
@@ -495,13 +492,25 @@ struct SSymbolData
    double            BasketInitialEntry;
    ENUM_POSITION_TYPE BasketDirection;
    ENUM_MBP_DATA_MODE DataMode;
-   ENUM_MBP_RENKO_FAMILY RenkoFamily;
 
    CArrayObj         *ChartFactories; // Collection of CChartFactory instances
 
    // Indicator handles
    int               MA_Handles[5][7]; // 5 MAs for 7 timeframes
    int               ATR_Handle;
+   double            ATR_ClosedValue;
+   datetime          ATR_ClosedBarTime;
+   ulong             ATR_LastAttemptMs;
+   ulong             ATR_LastWarnMs;
+   bool              ATR_ClosedReady;
+   int               DailyATR_Handle;
+   double            DailyATR_ClosedValue;
+   datetime          DailyATR_ClosedBarTime;
+   ulong             DailyATR_LastAttemptMs;
+   ulong             DailyATR_LastWarnMs;
+   bool              DailyATR_ClosedReady;
+   ulong             GridStopUpdateAttemptMs;
+   ulong             GridStopUpdateLogMs;
    int               MA_SL_Handle; // Separate handle for MA stop loss
    int               ADX_Handle;
 
@@ -531,6 +540,12 @@ struct SSymbolData
    datetime          LastTradeTime;
    double            DailyProfitLoss;
    datetime          LastDailyReset;
+   double            AccountLossBaselineFloating;
+   double            AccountLossRealizedSinceBaseline;
+   bool              AccountLossBaselineReady;
+   bool              AccountLossBlocked;
+   bool              AccountLossClosePending;
+   datetime          AccountLossResumeTime;
 
    // Grid state tracking
    bool              GridTargetReached;
@@ -540,6 +555,9 @@ struct SSymbolData
    double            GridBasketTakeProfit;
    double            GridBasketEntry;
    double            GridBasketVolume;
+   double            GridBasketBaseLot; // Initial logical entry volume for this basket
+   double            LastStackEntryPrice; // Last stack fill price for this basket
+   ulong             LastStackSpacingLogMs;
    double            GridTargetProfit;    // Raw lot tracking (new)
    double            RawNextGridLot;      // raw (un-normalized) next grid lot to use (keeps precision for next calc)
    double            LastUsedGridRawLot;  // last used raw grid lot (useful for progression reset)
@@ -566,6 +584,7 @@ struct SSymbolData
    // Candle tracking
    datetime          LastCandleTime;
    bool              ProcessedThisCandle;
+   long              RenkoV3EntrySequence;
 
    // Alert variables
    datetime          LastAlertTime;
@@ -603,10 +622,13 @@ struct SSymbolData
    // Grid phase tracking
    bool              GridPhase1Active;     // True when in initial grid mode (no SL/TP)
    bool              GridPhase2Active;     // True when grid basket profit reached and in trailing mode
+   bool              GridProtectionPending; // Target hit; broker stops still being confirmed
+   int               GridProtectionBasketId;
 
    // Temporary trail storage (for end-of-candle execution)
    double            PendingTrailSL;     // SL to apply at end of candle
    bool              HasPendingTrail;      // Flag indicating pending trail update
+   bool              PendingTrailMasterMoved; // Master SL confirmed; waiting for stack SL confirmation
 
    // New grid sequence tracking
    int               CurrentGridSequence;   // Current grid sequence number
@@ -904,63 +926,29 @@ struct RuntimeServiceManager
 
 #ifdef MBP_COMPILE_ACCEL_DLL
    #import "accel.dll"
+long MBP_StartShadowMasterW(string exe,string config,string directory);
+int MBP_ShadowLaunchStatus(long thread,bool release);
       int TestConnection(int value);
-      bool ProcessRenkoTicks(const double &pTicks[], int tickCount, double boxSize, double &pOutBoxesKeys[], int &pOutCount[], int maxBoxes);
       double CalculateGridMath(double startLevel, double multiplier, int maxLevels);
       int MBP_BoxBuildPayloadW(string filePath, const double &values[], int valueCount);
       int MBP_EnsureWorkersW(string runtimeRoot, string requestedBackend);
       int MBP_FileExistsW(string path);
       int MBP_IsWorkerProcessRunningW(string workerRole, string sessionKey, string reserved);
-      int MBP_QueryRenkoBackendW(string runtimeRoot, string requestedBackend);
       int MBP_QueryWorkerStatusW(string runtimeRoot, string workerRole, string sessionKey, int timeoutMs);
       int MBP_StopWorkersW(string runtimeRoot, string workerRole);
-      int MBP_RenkoOpenSessionW(string sessionKey, string customSymbol, int renkoFamily, double pointSize, int digits);
-      int MBP_RenkoResetSessionW(string sessionKey, string customSymbol);
-      int MBP_RenkoCloseSessionW(string sessionKey, string customSymbol);
-      int MBP_RenkoSeedSessionW(string sessionKey, string customSymbol,
-                                double anchorPrice, int trendUp, double blockSize,
-                                double openOffsetPct, double reversalShadowPct, double reversalPct,
-                                int applyOffsetToFirstBar, int offsetDigits, int resetOpenOnNewDay);
-      int MBP_RenkoFeedRatesW(string sessionKey, string customSymbol, const double &prices[], const long &timesMsc[], int rateCount);
-      int MBP_RenkoFeedM1RatesW(string sessionKey, string customSymbol,
-                                const double &opens[], const double &highs[], const double &lows[],
-                                const double &closes[], const long &timesMsc[], int rateCount);
-      int MBP_RenkoFeedTicksW(string sessionKey, string customSymbol, const double &prices[], const long &timesMsc[], int tickCount);
-      int MBP_RenkoReadSnapshotW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[]);
-      int MBP_RenkoGetHistoryInfoW(string sessionKey, string customSymbol, long &outLongs[]);
-      int MBP_RenkoReadHistoryBarsW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[], int maxBars);
-      int MBP_RenkoReadClosedBarsW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[], int maxBars);
    #import
 
    bool MBP_IsAccelDllCompiled() { return true; }
 #else
    bool MBP_IsAccelDllCompiled() { return false; }
    int TestConnection(int value) { return 0; }
-   bool ProcessRenkoTicks(const double &pTicks[], int tickCount, double boxSize, double &pOutBoxesKeys[], int &pOutCount[], int maxBoxes) { return false; }
    double CalculateGridMath(double startLevel, double multiplier, int maxLevels) { return 0.0; }
    int MBP_BoxBuildPayloadW(string filePath, const double &values[], int valueCount) { return 0; }
    int MBP_EnsureWorkersW(string runtimeRoot, string requestedBackend) { return 0; }
    int MBP_FileExistsW(string path) { return 0; }
    int MBP_IsWorkerProcessRunningW(string workerRole, string sessionKey, string reserved) { return 0; }
-   int MBP_QueryRenkoBackendW(string runtimeRoot, string requestedBackend) { return 0; }
    int MBP_QueryWorkerStatusW(string runtimeRoot, string workerRole, string sessionKey, int timeoutMs) { return 0; }
    int MBP_StopWorkersW(string runtimeRoot, string workerRole) { return 0; }
-   int MBP_RenkoOpenSessionW(string sessionKey, string customSymbol, int renkoFamily, double pointSize, int digits) { return 0; }
-   int MBP_RenkoResetSessionW(string sessionKey, string customSymbol) { return 0; }
-   int MBP_RenkoCloseSessionW(string sessionKey, string customSymbol) { return 0; }
-   int MBP_RenkoSeedSessionW(string sessionKey, string customSymbol,
-                             double anchorPrice, int trendUp, double blockSize,
-                             double openOffsetPct, double reversalShadowPct, double reversalPct,
-                             int applyOffsetToFirstBar, int offsetDigits, int resetOpenOnNewDay) { return 0; }
-   int MBP_RenkoFeedRatesW(string sessionKey, string customSymbol, const double &prices[], const long &timesMsc[], int rateCount) { return 0; }
-   int MBP_RenkoFeedM1RatesW(string sessionKey, string customSymbol,
-                             const double &opens[], const double &highs[], const double &lows[],
-                             const double &closes[], const long &timesMsc[], int rateCount) { return 0; }
-   int MBP_RenkoFeedTicksW(string sessionKey, string customSymbol, const double &prices[], const long &timesMsc[], int tickCount) { return 0; }
-   int MBP_RenkoReadSnapshotW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[]) { return 0; }
-   int MBP_RenkoGetHistoryInfoW(string sessionKey, string customSymbol, long &outLongs[]) { return 0; }
-   int MBP_RenkoReadHistoryBarsW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[], int maxBars) { return 0; }
-   int MBP_RenkoReadClosedBarsW(string sessionKey, string customSymbol, double &outDoubles[], long &outLongs[], int maxBars) { return 0; }
 #endif
 
 #import "kernel32.dll"

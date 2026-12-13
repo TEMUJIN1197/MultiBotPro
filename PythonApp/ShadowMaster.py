@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 try:
     import nltk
     from nltk.sentiment import SentimentIntensityAnalyzer
+    if getattr(sys, "frozen", False):
+        nltk.data.path.insert(0, os.path.join(sys._MEIPASS, "nltk_data"))
 except Exception:
     nltk = None
     SentimentIntensityAnalyzer = None
@@ -74,7 +76,7 @@ DEFAULT_CONFIG = {
         "name": RUNTIME_CONTRACT_NAME,
         "version": RUNTIME_CONTRACT_VERSION,
         "transport": RUNTIME_TRANSPORT,
-        "command_file": r"MultiBotPro2\runtime_v3.json",
+        "command_file": r"SynaptixPrime\runtime_v3.json",
         "status_file": "ShadowMasterRuntime.json",
         "shadow_config_prefix": "ShadowConfig",
     },
@@ -1096,6 +1098,12 @@ class ShadowMasterV3:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--check-runtime"]:
+        score = SentimentIntensityAnalyzer().polarity_scores("good")["compound"]
+        if score <= 0:
+            raise RuntimeError("VADER runtime check failed")
+        print("ShadowMaster runtime OK")
+        return
     config_path = ""
     if len(sys.argv) > 1:
         config_path = sys.argv[1]

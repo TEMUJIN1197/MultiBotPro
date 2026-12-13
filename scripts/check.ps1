@@ -1,3 +1,5 @@
+param([switch]$RetryCompile)
+
 $ErrorActionPreference = "Continue"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -75,7 +77,7 @@ try {
         $compileLogCandidates += Get-Item -LiteralPath $currentCompileLog
     }
     $compileLogCandidates += Get-ChildItem -Path . -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like "*.log" -or $_.Name -like "compile*.txt" } |
+        Where-Object { $_.Name -like "*compile*.log" -or $_.Name -eq "MultiBotPro.log" -or $_.Name -like "compile*.txt" } |
         Sort-Object LastWriteTime -Descending
 
     $latestCompileLog = $compileLogCandidates | Select-Object -First 1
@@ -85,13 +87,15 @@ try {
         if ($logText -match "Result:\s*(\d+)\s+errors?,\s*(\d+)\s+warnings?") {
             Write-Host "Log result: $($Matches[1]) errors, $($Matches[2]) warnings"
             if ([int]$Matches[1] -gt 0) {
-                $warnings.Add("Latest log reports compile errors: $($latestCompileLog.Name)")
+                $message = "Latest log reports compile errors: $($latestCompileLog.Name)"
+                if ($RetryCompile) { $warnings.Add($message) } else { $errors.Add($message) }
             }
         } else {
-            $warnings.Add("Latest compile log has no Result line yet: $($latestCompileLog.FullName)")
+            $message = "Latest compile log has no Result line yet: $($latestCompileLog.FullName)"
+            if ($RetryCompile) { $warnings.Add($message) } else { $errors.Add($message) }
         }
     } else {
-        $warnings.Add("No compile log found.")
+        if ($RetryCompile) { $warnings.Add("No compile log found.") } else { $errors.Add("No compile log found.") }
     }
 
     if ((Test-Path "hedgeBridge.mqh") -and (Test-Path "MultiBotPro_HedgeBridge.mqh")) {
@@ -125,6 +129,7 @@ try {
     }
 
     Write-Host "CHECK COMPLETE: $($warnings.Count) warning(s), 0 error(s)." -ForegroundColor Green
+    exit 0
 }
 finally {
     Pop-Location

@@ -218,6 +218,23 @@ double GetDashboardSymbolFloatingProfit(const int symbolIndex)
    return totalProfit;
 }
 
+string MBP_FormatDashboardBankAmount(const double amount)
+{
+   if(!MathIsValidNumber(amount) || amount < 0.0)
+      return "0.00";
+   if(amount >= 1.0e15)
+      return StringFormat("%.2e", amount);
+   if(amount >= 1.0e12)
+      return DoubleToString(amount / 1.0e12, 2) + "T";
+   if(amount >= 1.0e9)
+      return DoubleToString(amount / 1.0e9, 2) + "B";
+   if(amount >= 1.0e6)
+      return DoubleToString(amount / 1.0e6, 2) + "M";
+   if(amount >= 1.0e3)
+      return DoubleToString(amount / 1.0e3, 2) + "K";
+   return DoubleToString(amount, 2);
+}
+
 double GetDashboardSymbolDebt(const int symbolIndex, const bool critical)
 {
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
@@ -244,7 +261,13 @@ double GetDashboardSymbolDebt(const int symbolIndex, const bool critical)
       if(StringCompare(symbolKey, trackedSymbol, false) != 0)
          continue;
 
-      totalDebt += critical ? SymbolData[i].AccumulatedCriticalLoss : SymbolData[i].AccumulatedPruningLoss;
+      double bankValue = critical ? SymbolData[i].AccumulatedCriticalLoss
+                                  : SymbolData[i].AccumulatedPruningLoss;
+      if(!MathIsValidNumber(bankValue) || bankValue < 0.0)
+         continue;
+      totalDebt += bankValue;
+      if(!MathIsValidNumber(totalDebt))
+         return 0.0;
    }
 
    return totalDebt;
@@ -647,6 +670,9 @@ void UpdateWorkerDashboard()
 //+------------------------------------------------------------------+
 void CreateDashboard()
 {
+   if(!DashboardEnabledForThisChart())
+      return;
+
    if(G_DashboardSettingsOpen)
    {
       CreateDashboardSettingsPanel();
@@ -1197,10 +1223,10 @@ void UpdateDashboard(int dummyIndex)
       string plStr = DoubleToString(profit, 2);
       color plClr = (profit >= 0 ? clrLime : clrRed);
       double debt = GetDashboardSymbolDebt(symbolIndex, false);
-      string bankStr = DoubleToString(debt, 2);
+      string bankStr = MBP_FormatDashboardBankAmount(debt);
       color bankClr = (debt > 0 ? clrOrange : clrDarkGray);
       double crit = GetDashboardSymbolDebt(symbolIndex, true);
-      string critStr = DoubleToString(crit, 2);
+      string critStr = MBP_FormatDashboardBankAmount(crit);
       color critClr = (crit > 0 ? clrRed : clrDarkGray);
       string symStr = TruncateString(displaySym, 6);
 

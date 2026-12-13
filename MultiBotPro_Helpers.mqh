@@ -260,8 +260,30 @@ bool TradingSymbolExists(string symbol)
 bool AppendTradingSymbolIfMissing(string symbol)
   {
    string target = TrimString(symbol);
-   if(target == "" || TradingSymbolExists(target))
+   if(target == "")
       return false;
+
+   if(TradingSymbolExists(target))
+     {
+      // An explicitly listed external custom feed takes precedence over its
+      // execution symbol, even if the base symbol appeared earlier in the
+      // inputs or Market Watch. Keep one trading row per underlying symbol.
+      if(MBP_IsExternalCustomAnalysisSymbol(target))
+        {
+         string targetBase = GetBaseSymbol(target);
+         for(int i = 0; i < TradingSymbolsCount; i++)
+           {
+            string existing = TrimString(TradingSymbols[i]);
+            if(StringCompare(GetBaseSymbol(existing), targetBase, false) == 0 &&
+               !MBP_IsExternalCustomAnalysisSymbol(existing))
+              {
+               TradingSymbols[i] = target;
+               return true;
+              }
+           }
+        }
+      return false;
+     }
 
    ArrayResize(TradingSymbols, TradingSymbolsCount + 1);
    TradingSymbols[TradingSymbolsCount] = target;
@@ -570,7 +592,11 @@ double GetPositionCommission(ulong pos_id)
 void ApplyChartStyles(long chartID)
   {
 // 1. Basic Settings
-   ChartSetInteger(chartID, CHART_MODE, CHART_CANDLES);            // Candlesticks
+   // Preserve the display mode selected by an external custom-symbol engine.
+   string styleSymbol = ChartSymbol(chartID);
+   bool isCustomSymbol = (styleSymbol != "" && (bool)SymbolInfoInteger(styleSymbol, SYMBOL_CUSTOM));
+   if(!isCustomSymbol)
+      ChartSetInteger(chartID, CHART_MODE, CHART_CANDLES);
    ChartSetInteger(chartID, CHART_SHOW_GRID, false);               // No Grid
    ChartSetInteger(chartID, CHART_SHOW_PERIOD_SEP, false);          // Show Period Separators
    ChartSetInteger(chartID, CHART_SHOW_ASK_LINE, true);            // Show Ask
@@ -637,7 +663,7 @@ void HighlightActiveNewsBar()
    if(!IsNewsTime())
       return;
 
-// 2. Get Current Bar Data (Renko Chart Time)
+// 2. Get current bar data from the active chart series
    datetime time = iTime(_Symbol, PERIOD_CURRENT, 0);
    double high   = iHigh(_Symbol, PERIOD_CURRENT, 0);
    double low    = iLow(_Symbol, PERIOD_CURRENT, 0);
@@ -649,7 +675,7 @@ void HighlightActiveNewsBar()
    if(ObjectFind(0, objName) < 0)
      {
       // USE RECTANGLE instead of Trendline for better visibility
-      // We assume the bar width is 1 period (e.g. 60 seconds for M1 Renko)
+      // Draw the marker across one chart period.
       if(ObjectCreate(0, objName, OBJ_RECTANGLE, 0, time, high, time + PeriodSeconds(), low))
         {
          ObjectSetInteger(0, objName, OBJPROP_COLOR, NewsWindowColor);
@@ -691,7 +717,7 @@ void SendAlert(string subject, string message)
   }
   
 //+------------------------------------------------------------------+
-//| Helper: Send Signal to RenkoBuilder Bridge                       |
+//| Helper: Draw trade signal marker                                 |
 //+------------------------------------------------------------------+
 void SendBridgeSignal(bool isBuy, double volume)
   {
@@ -1005,7 +1031,7 @@ void DrawNewsLines()
 
             // --- DRAWING LOGIC (THE FIX) ---
             // We cannot use 'values[i].time' (2025) because the chart is in 2020.
-            // Instead, we mark the CURRENT RENKO BAR as the spot where news happened.
+            // Mark the current chart bar as the spot where news was detected.
             datetime chartTime = TimeCurrent();
 
             // Unique Name: "NewsLine_" + RealID
@@ -1026,7 +1052,7 @@ void DrawNewsLines()
                // OPTIONAL: Store the REAL time in the object so popup shows 2025, not 2020
                // (OBJPROP_CREATETIME is read-only, but we can rely on the ID lookup in ShowNewsDetails)
 
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("News Event Stamped: ", event.name, " @ Renko Time ", chartTime);
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("News Event Stamped: ", event.name, " @ chart time ", chartTime);
               }
            }
         }
@@ -1247,7 +1273,7 @@ int CountActiveBasketsForSymbol(string symbol)
          continue;
 
       long tradeMagic = (long)PositionGetInteger(POSITION_MAGIC);
-      if(!IsAppTrade(tradeMagic))
+      if(!IsAnyBotTrade(tradeMagic))
          continue;
 
       string posSymbol = PositionGetString(POSITION_SYMBOL);
@@ -1300,7 +1326,7 @@ int GetNextBasketIdForSymbol(string symbol)
          continue;
 
       long tradeMagic = (long)PositionGetInteger(POSITION_MAGIC);
-      if(!IsAppTrade(tradeMagic))
+      if(!IsAnyBotTrade(tradeMagic))
          continue;
 
       string posSymbol = PositionGetString(POSITION_SYMBOL);
@@ -1335,33 +1361,186 @@ bool BasketDirectionAllowed(string symbol, ENUM_ORDER_TYPE orderType)
       if(!InpAllowOppositeDirectionBaskets && existing != dir)
          return false;
      }
+
+   string targetBase = GetBaseSymbol(symbol);
+   if(targetBase == "") targetBase = symbol;
+   for(int p = PositionsTotal() - 1; p >= 0; p--)
+     {
+      ulong ticket = PositionGetTicket(p);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+         !IsAnyBotTrade((long)PositionGetInteger(POSITION_MAGIC)))
+         continue;
+      string positionSymbol = PositionGetString(POSITION_SYMBOL);
+      string positionBase = GetBaseSymbol(positionSymbol);
+      if(positionBase == "") positionBase = positionSymbol;
+      if(positionBase != targetBase) continue;
+      ENUM_POSITION_TYPE existing = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      if(!InpAllowOppositeDirectionBaskets && existing != dir)
+         return false;
+     }
    return true;
   }
 
 bool BasketDistanceOk(int symbolIndex, double entryPrice)
   {
-   if(!InpEnableMultiBaskets) return true;
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData)) return false;
+   if(InpMinBasketDistanceATR <= 0.0) return true;
    string symbol = SymbolData[symbolIndex].symbol;
-   string execSymbol = GetBaseSymbol(symbol);
+   string targetBase = GetBaseSymbol(symbol);
+   if(targetBase == "") targetBase = symbol;
+
+   double priorEntries[];
+   int priorBasketIds[];
+   long priorMagics[];
+   ArrayResize(priorEntries, 0);
+   ArrayResize(priorBasketIds, 0);
+   ArrayResize(priorMagics, 0);
 
    double atrVal = 0.0;
-   double atr[1];
-   if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-      atrVal = atr[0];
-   if(atrVal <= 0)
-      atrVal = SymbolInfoDouble(execSymbol, SYMBOL_POINT) * 50.0;
-
-   double minDist = atrVal * InpMinBasketDistanceATR;
-
+   // Keep in-memory state as a guard for a just-opened/partially reconciled
+   // basket, but do not depend on it: that state is local to one chart/timeframe.
    for(int i = 0; i < ArraySize(SymbolData); i++)
      {
       if(!BasketSymbolMatchesIndex(i, symbol)) continue;
-      if(!IsBasketActiveIndex(i)) continue;
+      // A basket may be managed under a different risk mode than the current
+      // signal path. Include all live basket state, not only the active mode.
+      bool hasBasketState = HasActiveNormalBasketState(i) ||
+                            HasActiveGridBasketState(i) ||
+                            HasActiveZoneBasketState(i);
+      if(!hasBasketState) continue;
 
       double otherEntry = SymbolData[i].BasketInitialEntry;
-      if(otherEntry > 0 && MathAbs(entryPrice - otherEntry) < minDist)
-         return false;
+      if(otherEntry <= 0.0)
+        {
+         datetime oldestTime = 0;
+         for(int p = 0; p < SymbolData[i].PositionCount; p++)
+           {
+            datetime opened = SymbolData[i].OpenPositions[p].open_time;
+            if(SymbolData[i].OpenPositions[p].entry_price > 0.0 &&
+               (oldestTime == 0 || opened < oldestTime))
+              {
+               oldestTime = opened;
+               otherEntry = SymbolData[i].OpenPositions[p].entry_price;
+              }
+           }
+        }
+      if(otherEntry <= 0.0)
+         continue;
+      int at = ArraySize(priorEntries);
+      ArrayResize(priorEntries, at + 1, 8);
+      ArrayResize(priorBasketIds, at + 1, 8);
+      ArrayResize(priorMagics, at + 1, 8);
+      priorEntries[at] = otherEntry;
+      priorBasketIds[at] = MathMax(1, SymbolData[i].BasketId);
+      priorMagics[at] = 0;
      }
+
+   // Each chart/timeframe has its own SymbolData and worker magic. Scan the
+   // account's live bot positions by execution symbol so a timeframe switch
+   // cannot hide a basket from the spacing gate.
+   long groupMagics[];
+   int groupBasketIds[];
+   datetime groupOldestTimes[];
+   double groupOldestEntries[];
+   bool groupHasPrimary[];
+   ArrayResize(groupMagics, 0);
+   ArrayResize(groupBasketIds, 0);
+   ArrayResize(groupOldestTimes, 0);
+   ArrayResize(groupOldestEntries, 0);
+   ArrayResize(groupHasPrimary, 0);
+
+   for(int p = PositionsTotal() - 1; p >= 0; p--)
+     {
+      ulong ticket = PositionGetTicket(p);
+      if(ticket == 0 || !PositionSelectByTicket(ticket)) continue;
+      long magic = (long)PositionGetInteger(POSITION_MAGIC);
+      if(!IsAnyBotTrade(magic)) continue;
+      string positionSymbol = PositionGetString(POSITION_SYMBOL);
+      string positionBase = GetBaseSymbol(positionSymbol);
+      if(positionBase == "") positionBase = positionSymbol;
+      if(positionBase != targetBase) continue;
+
+      string comment = PositionGetString(POSITION_COMMENT);
+      int basketId = ExtractBasketId(comment);
+      if(basketId < 1) basketId = 1;
+      bool primaryEntry = (StringFind(comment, "Grid0") >= 0 ||
+                           StringFind(comment, "Zone0") >= 0 ||
+                           (StringFind(comment, "Grid") < 0 &&
+                            StringFind(comment, "Zone") < 0 &&
+                            StringFind(comment, "Stack") < 0));
+      int group = -1;
+      for(int g = 0; g < ArraySize(groupMagics); g++)
+         if(groupMagics[g] == magic && groupBasketIds[g] == basketId)
+           { group = g; break; }
+      if(group < 0)
+        {
+         group = ArraySize(groupMagics);
+         ArrayResize(groupMagics, group + 1, 8);
+         ArrayResize(groupBasketIds, group + 1, 8);
+         ArrayResize(groupOldestTimes, group + 1, 8);
+         ArrayResize(groupOldestEntries, group + 1, 8);
+         ArrayResize(groupHasPrimary, group + 1, 8);
+         groupMagics[group] = magic;
+         groupBasketIds[group] = basketId;
+         groupOldestTimes[group] = 0;
+         groupOldestEntries[group] = 0.0;
+         groupHasPrimary[group] = false;
+        }
+
+      datetime opened = (datetime)PositionGetInteger(POSITION_TIME);
+      double positionEntry = PositionGetDouble(POSITION_PRICE_OPEN);
+      if(positionEntry <= 0.0) continue;
+      if(groupOldestTimes[group] == 0 || opened < groupOldestTimes[group])
+        {
+         groupOldestTimes[group] = opened;
+         groupOldestEntries[group] = positionEntry;
+        }
+      if(primaryEntry)
+        {
+         groupHasPrimary[group] = true;
+         int at = ArraySize(priorEntries);
+         ArrayResize(priorEntries, at + 1, 8);
+         ArrayResize(priorBasketIds, at + 1, 8);
+         ArrayResize(priorMagics, at + 1, 8);
+         priorEntries[at] = positionEntry;
+         priorBasketIds[at] = basketId;
+         priorMagics[at] = magic;
+        }
+     }
+
+   // Legacy comments may lack Grid0/Zone0 tags; use the oldest surviving
+   // position in that worker's basket as the recovered initial entry.
+   for(int g = 0; g < ArraySize(groupMagics); g++)
+      if(!groupHasPrimary[g] && groupOldestEntries[g] > 0.0)
+        {
+         int at = ArraySize(priorEntries);
+         ArrayResize(priorEntries, at + 1, 8);
+         ArrayResize(priorBasketIds, at + 1, 8);
+         ArrayResize(priorMagics, at + 1, 8);
+         priorEntries[at] = groupOldestEntries[g];
+         priorBasketIds[at] = groupBasketIds[g];
+         priorMagics[at] = groupMagics[g];
+        }
+
+   if(ArraySize(priorEntries) == 0)
+      return true;
+   if(!GetStableATR(symbolIndex, atrVal) || atrVal <= 0.0)
+     {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat("[Basket] %s entry held: cannot check configured %.2f ATR spacing because stable ATR is unavailable.",
+                     symbol, InpMinBasketDistanceATR);
+      return false;
+     }
+   double minDist = atrVal * InpMinBasketDistanceATR;
+   for(int i = 0; i < ArraySize(priorEntries); i++)
+      if(MathAbs(entryPrice - priorEntries[i]) < minDist)
+        {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("[Basket] %s entry blocked: candidate=%.8f prior_basket=B#%d magic=%I64d entry=%.8f gap=%.8f required=%.8f (ATR=%.8f x %.2f)",
+                        symbol, entryPrice, MathMax(1, priorBasketIds[i]), priorMagics[i], priorEntries[i],
+                        MathAbs(entryPrice-priorEntries[i]), minDist, atrVal, InpMinBasketDistanceATR);
+         return false;
+        }
    return true;
   }
 
@@ -1444,11 +1623,16 @@ int CreateBasketClone(int baseIndex, ENUM_ORDER_TYPE orderType)
 
 int ResolveBasketIndexForSignal(int symbolIndex, ENUM_ORDER_TYPE orderType, double entryPrice)
   {
-   if(!InpEnableMultiBaskets)
-      return symbolIndex;
-
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
       return -1;
+
+   // Every fresh signal is a prospective basket entry. Add-on/recovery/grid/
+   // zone/stack trades do not pass through this router and remain unaffected.
+   if(!BasketDistanceOk(symbolIndex, entryPrice))
+      return -1;
+
+   if(!InpEnableMultiBaskets)
+      return symbolIndex;
 
    if(!SymbolData[symbolIndex].IsPrimaryBasket)
       return -1;
@@ -1464,9 +1648,6 @@ int ResolveBasketIndexForSignal(int symbolIndex, ENUM_ORDER_TYPE orderType, doub
       return -1;
 
    if(!BasketDirectionAllowed(symbol, orderType))
-      return -1;
-
-   if(!BasketDistanceOk(symbolIndex, entryPrice))
       return -1;
 
    if(!HasAnyActiveBasketForSymbol(symbol))
@@ -1554,6 +1735,15 @@ void BuildSymbolList()
             if(ResolveRequestedTradingSymbol(requestedSymbol, resolvedSymbol, usedVariant))
               {
                AppendTradingSymbolIfMissing(resolvedSymbol);
+
+               if(MBP_IsExternalCustomAnalysisSymbol(resolvedSymbol))
+                 {
+                  string executionSymbol = GetBaseSymbol(resolvedSymbol);
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                     Print("[Symbols] External custom analysis feed selected: analysis=", resolvedSymbol,
+                           " execution=", executionSymbol,
+                           ". Coordinator will reuse this feed and will not generate another chart.");
+                 }
 
                if(usedVariant)
                   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("[Symbols] Manual symbol ", requestedSymbol, " mapped to broker symbol ", resolvedSymbol, " and added to Market Watch.");
@@ -1806,7 +1996,7 @@ double CalculateTakeProfit(int symbolIndex, ENUM_ORDER_TYPE orderType, double en
    string execSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    string symbol     = SymbolData[symbolIndex].symbol;
    double tp         = 0;
-   double renkoPoint = SymbolInfoDouble(symbol, SYMBOL_POINT); // Use Renko point for FixedTP calc
+   double symbolPoint = SymbolInfoDouble(symbol, SYMBOL_POINT);
 
 // 1. FIXED POINTS
    if(TakeProfitType == TP_FIXED)
@@ -1814,8 +2004,8 @@ double CalculateTakeProfit(int symbolIndex, ENUM_ORDER_TYPE orderType, double en
       if(FixedTP <= 0.0)
          return 0.0;
       tp = (orderType == ORDER_TYPE_BUY) ?
-           entryPrice + (FixedTP * renkoPoint) :
-           entryPrice - (FixedTP * renkoPoint);
+           entryPrice + (FixedTP * symbolPoint) :
+           entryPrice - (FixedTP * symbolPoint);
      }
 // 2. RISK : REWARD RATIO
    else
@@ -1837,14 +2027,12 @@ double CalculateTakeProfit(int symbolIndex, ENUM_ORDER_TYPE orderType, double en
            {
             if(TP_ATR_Multiplier <= 0.0)
                return 0.0;
-            double atr[1];
-            if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-              {
-               double atrVal = atr[0];
-               tp = (orderType == ORDER_TYPE_BUY) ?
-                    entryPrice + (atrVal * TP_ATR_Multiplier) :
-                    entryPrice - (atrVal * TP_ATR_Multiplier);
-              }
+            double atrVal=0.0;
+            if(!GetStableATR(symbolIndex,atrVal))
+               return 0.0;
+            tp = (orderType == ORDER_TYPE_BUY) ?
+                 entryPrice + (atrVal * TP_ATR_Multiplier) :
+                 entryPrice - (atrVal * TP_ATR_Multiplier);
            }
 
 // VALIDATE AGAINST REAL SYMBOL RULES
@@ -2093,7 +2281,7 @@ bool CheckTakeProfit(ENUM_POSITION_TYPE posType, double currentPrice, double tpP
 //+------------------------------------------------------------------+
 //| Close all global positions                                       |
 //+------------------------------------------------------------------+
-void CloseAllGlobalPositions(string reason)
+bool CloseAllGlobalPositions(string reason)
   {
    int closed = 0;
    for(int i = PositionsTotal()-1; i >= 0; i--)
@@ -2115,11 +2303,26 @@ void CloseAllGlobalPositions(string reason)
         }
      }
 
+   bool remaining = false;
+   for(int i = PositionsTotal()-1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionSelectByTicket(ticket) &&
+         IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+        {
+         remaining = true;
+         break;
+        }
+     }
+
    if(closed > 0)
      {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Closed ", closed, " global positions: ", reason);
       //SendAlert("All Global Positions Closed", reason);
      }
+   if(remaining && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print("Close job pending: bot positions remain after close requests (", reason, "). Will retry.");
+   return !remaining;
   }
 
 //+------------------------------------------------------------------+
@@ -2354,46 +2557,10 @@ void ForceDeleteAllBotObjects()
    ChartRedraw(0);
 }
 
-//+------------------------------------------------------------------+
-//| CORE: Phantom Bar Check (Syntax from Renko_EA_Logic)             |
-//+------------------------------------------------------------------+
-bool IsPhantomBar(string symbol, int index)
-{
-   // In AZ-Invest/Median Renko, 'Filler' bars have 0 volume.
-   // We must skip these to find the true Renko brick.
-   ENUM_TIMEFRAMES tf = (bool)SymbolInfoInteger(symbol, SYMBOL_CUSTOM) ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
-   long tickVol = iTickVolume(symbol, tf, index);
-   long realVol = iRealVolume(symbol, tf, index);
-   
-   return (tickVol == 0 && realVol == 0);
-}
-
-//+------------------------------------------------------------------+
-//| CORE: Get Valid Bar Index (Skips Phantoms)                       |
-//+------------------------------------------------------------------+
 int GetRealBarIndex(int symbolIdx, int requestedIndex)
 {
-   // If Standard Mode, return index directly
-   if(SymbolData[symbolIdx].DataMode == MBP_DATA_LIVE ||
-      SymbolData[symbolIdx].DataMode == MBP_DATA_HEIKEN_ASHI ||
-      SymbolData[symbolIdx].DataMode == MBP_DATA_HEIKEN_RENKO ||
-      SymbolData[symbolIdx].DataMode == MBP_DATA_CUSTOM_TIME)
-      return requestedIndex;
-   
-   string sym = SymbolData[symbolIdx].symbol;
-   int limit = 100; // Search depth limit
-   int validCount = 0;
-   
-   // Scan backwards from 0 to find the 'requestedIndex'th REAL bar
-   for(int i=0; i<1000; i++)
-   {
-      if(!IsPhantomBar(sym, i))
-      {
-         if(validCount == requestedIndex) return i;
-         validCount++;
-      }
-   }
-   return requestedIndex; // Fallback
+   // Published custom feeds are consumed directly without hidden bar remapping.
+   return MathMax(0, requestedIndex);
 }
 
 ENUM_TIMEFRAMES GetManagedSeriesTimeframe(int symbolIdx)
@@ -2402,6 +2569,8 @@ ENUM_TIMEFRAMES GetManagedSeriesTimeframe(int symbolIdx)
       return (ENUM_TIMEFRAMES)ChartPeriod(0);
 
    if(MBP_IsSyntheticDataMode(SymbolData[symbolIdx].DataMode))
+      return PERIOD_M1;
+   if(MBP_IsExternalCustomAnalysisSymbol(GetManagedAnalysisSymbol(symbolIdx)))
       return PERIOD_M1;
 
    return (ENUM_TIMEFRAMES)ChartPeriod(0);
@@ -2479,6 +2648,10 @@ double GetClose(int symbolIdx, int index)
    if(GetManagedBar(symbolIdx, index, bar))
       return bar.close;
 
+   if(symbolIdx >= 0 && symbolIdx < ArraySize(SymbolData) &&
+      MBP_IsExternalCustomAnalysisSymbol(GetManagedAnalysisSymbol(symbolIdx)))
+      return iClose(GetManagedAnalysisSymbol(symbolIdx), PERIOD_M1, MathMax(0, index));
+
    return SymbolInfoDouble(SymbolData[symbolIdx].symbol, SYMBOL_BID);
 }
 
@@ -2487,6 +2660,10 @@ double GetOpen(int symbolIdx, int index)
    SMBPCustomBar bar;
    if(GetManagedBar(symbolIdx, index, bar))
       return bar.open;
+
+   if(symbolIdx >= 0 && symbolIdx < ArraySize(SymbolData) &&
+      MBP_IsExternalCustomAnalysisSymbol(GetManagedAnalysisSymbol(symbolIdx)))
+      return iOpen(GetManagedAnalysisSymbol(symbolIdx), PERIOD_M1, MathMax(0, index));
 
    return SymbolInfoDouble(SymbolData[symbolIdx].symbol, SYMBOL_ASK);
 }
@@ -2497,6 +2674,10 @@ double GetHigh(int symbolIdx, int index)
    if(GetManagedBar(symbolIdx, index, bar))
       return bar.high;
 
+   if(symbolIdx >= 0 && symbolIdx < ArraySize(SymbolData) &&
+      MBP_IsExternalCustomAnalysisSymbol(GetManagedAnalysisSymbol(symbolIdx)))
+      return iHigh(GetManagedAnalysisSymbol(symbolIdx), PERIOD_M1, MathMax(0, index));
+
    return SymbolInfoDouble(SymbolData[symbolIdx].symbol, SYMBOL_ASK);
 }
 
@@ -2505,6 +2686,10 @@ double GetLow(int symbolIdx, int index)
    SMBPCustomBar bar;
    if(GetManagedBar(symbolIdx, index, bar))
       return bar.low;
+
+   if(symbolIdx >= 0 && symbolIdx < ArraySize(SymbolData) &&
+      MBP_IsExternalCustomAnalysisSymbol(GetManagedAnalysisSymbol(symbolIdx)))
+      return iLow(GetManagedAnalysisSymbol(symbolIdx), PERIOD_M1, MathMax(0, index));
 
    return SymbolInfoDouble(SymbolData[symbolIdx].symbol, SYMBOL_BID);
 }
@@ -2523,7 +2708,7 @@ datetime GetTime(int symbolIdx, int index)
 //+------------------------------------------------------------------+
 void LoadShadowConfig(int symbolIndex)
 {
-   if(!InpEnableShadowMaster || !ShadowMaster_ShouldOwnRuntime()) return;
+   if(!InpEnableShadowMaster) return;
 
    string sym = SymbolData[symbolIndex].symbol;
    string runtimeSym = ShadowMaster_RuntimeSymbolForIndex(symbolIndex);

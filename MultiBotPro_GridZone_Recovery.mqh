@@ -37,7 +37,7 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
      {
       if(PositionSelectByTicket(PositionGetTicket(i)))
         {
-         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
@@ -147,7 +147,8 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
 // OPTION A: Close Everything (Default)
    if(GridCloseOnTP)
      {
-      CloseAllGridPositions(symbolIndex, "Grid TP Reached - Closing All");
+      if(!CloseAllGridPositions(symbolIndex, "Grid TP Reached - Closing All"))
+         return;
       basketState.GridPhase1Active = false;
       basketState.GridPhase2Active = false;
       SymbolData[symbolIndex].GridPhase1Active = false;
@@ -180,18 +181,34 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
       SymbolData[symbolIndex].GridBasketStopLoss = NormalizePrice(trackingSymbol, SymbolData[symbolIndex].GridBasketStopLoss);
       basketState.GridBasketStopLoss = SymbolData[symbolIndex].GridBasketStopLoss;
 
-      // 3. Set Phase Flags before applying stops; zone mode uses this gate.
+      // Apply the protective level first. Phase 2 stays pending until every
+      // relevant position reports the expected broker-side SL/TP.
+      SymbolData[symbolIndex].GridProtectionPending=true;
+      SymbolData[symbolIndex].GridProtectionBasketId=basketId;
+      basketState.GridProtectionPending=true;
+      if(!UpdateAllGridStopLosses(symbolIndex,true))
+        {
+         ulong logNow=GetTickCount64();
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) &&
+            (SymbolData[symbolIndex].GridStopUpdateLogMs==0 || logNow-SymbolData[symbolIndex].GridStopUpdateLogMs>=5000))
+           {
+            SymbolData[symbolIndex].GridStopUpdateLogMs=logNow;
+            Print(trackingSymbol," Phase 2 transition pending: broker stop update is not confirmed for every basket position.");
+           }
+         return;
+        }
+
       basketState.GridPhase1Active = false;
       basketState.GridPhase2Active = true;
       basketState.GridTargetReached = true;
       SymbolData[symbolIndex].GridPhase1Active = false;
       SymbolData[symbolIndex].GridPhase2Active = true;
       SymbolData[symbolIndex].GridTargetReached = true;
+      SymbolData[symbolIndex].GridProtectionPending=false;
+      SymbolData[symbolIndex].GridProtectionBasketId=-1;
+      basketState.GridProtectionPending=false;
       SymbolData[symbolIndex].GridTPHit = basketState.GridTPHit;
       SymbolData[symbolIndex].GridTPHitPrice = basketHitPrice;
-
-      // 4. Apply Basket SL to all grid/zone positions
-      UpdateAllGridStopLosses(symbolIndex);
 
       // Enable Trailing (Uses Standard Non-Grid settings)
       SymbolData[symbolIndex].GridInTrailing = UseTrailing;
@@ -216,8 +233,8 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
       basketState.HasPendingTrail = false;
       basketState.PendingTrailSL = 0.0;
 
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(trackingSymbol, " Transitioned to Grid Phase 2 (Basket Secured at Hit Price)");
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("  - Basket SL: ", SymbolData[symbolIndex].GridBasketStopLoss);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " Basket B#",basketId," transitioned to Grid Phase 2 (secured at hit price)");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("  - Basket B#",basketId," SL: ", SymbolData[symbolIndex].GridBasketStopLoss);
       SmartHedge_OnProtectedStopMove(symbolIndex, true);
      }
   }
@@ -243,7 +260,7 @@ void ManageGridPhase2(int symbolIndex, int basketId)
       if(PositionSelectByTicket(PositionGetTicket(i)))
         {
          // BUG-B4 FIX: Use IsAppTrade() for worker-mode compatibility
-         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -334,7 +351,7 @@ void ManageGridPhase2(int symbolIndex, int basketId)
         { /* Block closure */ }
       else
         {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " BASKET SL HIT (Active Monitor). Closing Everything.");
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " Basket B#",basketId," SL hit (active monitor); closing this basket.");
       // This works because trades are still open
       CloseAllGridPositions(symbolIndex, "Basket SL Hit");
 
@@ -391,7 +408,7 @@ void CheckZoneRecovery(int symbolIndex)
      {
       if(PositionSelectByTicket(PositionGetTicket(i)))
         {
-         if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
@@ -412,6 +429,12 @@ void CheckZoneRecovery(int symbolIndex)
    SBasketState* basketState = GetOrCreateBasketState(symbolIndex, lastBasketId);
    if(basketState == NULL) return;
    MirrorBasketStateToSymbol(symbolIndex, basketState);
+
+   if(SymbolData[symbolIndex].GridProtectionPending)
+     {
+      TransitionToGridPhase2(symbolIndex,lastBasketId);
+      return;
+     }
 
    if(basketState.GridPhase2Active)
       return;
@@ -527,6 +550,8 @@ void CheckZoneTarget(int symbolIndex)
    double totalProfit = 0;
    double buyVolume = 0;
    double sellVolume = 0;
+   double buyEntryValue = 0;
+   double sellEntryValue = 0;
    int tradeCount = 0;
 
 // Variables for Impulse Logic
@@ -542,7 +567,7 @@ void CheckZoneTarget(int symbolIndex)
       ulong ticket = PositionGetTicket(i);
       if(PositionSelectByTicket(ticket))
         {
-         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == trackingSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
@@ -561,9 +586,15 @@ void CheckZoneTarget(int symbolIndex)
                double entry = PositionGetDouble(POSITION_PRICE_OPEN);
 
                if(type == POSITION_TYPE_BUY)
+                 {
                   buyVolume += vol;
+                  buyEntryValue += vol * entry;
+                 }
                if(type == POSITION_TYPE_SELL)
+                 {
                   sellVolume += vol;
+                  sellEntryValue += vol * entry;
+                 }
 
                // Capture initial trade data
                initialEntryPrice = entry;
@@ -619,15 +650,19 @@ void CheckZoneTarget(int symbolIndex)
 // =======================================================================
    if(basketState.ZoneSeqCount == 1)
      {
-      double atr[1];
-      double atrValue = 0;
-      if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
-         atrValue = atr[0];
-      if(atrValue == 0)
-         atrValue = SymbolInfoDouble(trackingSymbol, SYMBOL_POINT) * 50;
+      double atrValue = 0.0;
+      if(!GetStableATR(symbolIndex,atrValue))
+         return;
 
       // 1. Calculate Distances
-      double impulseDist = atrValue * ZoneImpulseATR;
+      double impulseMultiplier = ZoneImpulseATR;
+      if(ZoneTargetType == TARGET_PROFIT_ATR)
+        {
+         if(ZoneTargetATR <= 0.0 || !MathIsValidNumber(ZoneTargetATR))
+            return;
+         impulseMultiplier = ZoneTargetATR;
+        }
+      double impulseDist = atrValue * impulseMultiplier;
       double bufferDist  = 0.0;
 
       // Calculate Buffer (ATR or Points) based on ZoneTransitionDist input
@@ -686,15 +721,52 @@ void CheckZoneTarget(int symbolIndex)
         }
      }
 // =======================================================================
-// LOGIC B: RECOVERY MODE (Standard Dollar Target)
+// LOGIC B: RECOVERY MODE (Dollar profit or directional ATR target)
 // =======================================================================
    else
      {
-      if(totalProfit >= basketState.GridTargetProfit)
+      bool targetReached = false;
+      double targetMarkPrice = currentPrice;
+      double targetDistance = 0.0;
+      ENUM_POSITION_TYPE targetDirection = winningIsBuy ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+      double targetCurrentPrice = (targetDirection == POSITION_TYPE_BUY)
+                                  ? SymbolInfoDouble(trackingSymbol, SYMBOL_BID)
+                                  : SymbolInfoDouble(trackingSymbol, SYMBOL_ASK);
+
+      if(ZoneTargetType == TARGET_PROFIT_DOLLARS)
+        {
+         targetReached = (totalProfit >= basketState.GridTargetProfit);
+         targetMarkPrice = targetCurrentPrice;
+        }
+      else if(ZoneTargetType == TARGET_PROFIT_ATR)
+        {
+         if(ZoneTargetATR <= 0.0 || !MathIsValidNumber(ZoneTargetATR))
+            return;
+         double targetAtr=0.0;
+         if(!GetStableATR(symbolIndex,targetAtr))
+            return;
+         targetDistance = targetAtr * ZoneTargetATR;
+         double directionalEntry = (targetDirection == POSITION_TYPE_BUY)
+                                   ? ((buyVolume > 0.0) ? buyEntryValue / buyVolume : initialEntryPrice)
+                                   : ((sellVolume > 0.0) ? sellEntryValue / sellVolume : initialEntryPrice);
+         targetMarkPrice = (targetDirection == POSITION_TYPE_BUY)
+                           ? directionalEntry + targetDistance
+                           : directionalEntry - targetDistance;
+         targetReached = (targetDirection == POSITION_TYPE_BUY)
+                         ? (targetCurrentPrice >= targetMarkPrice)
+                         : (targetCurrentPrice <= targetMarkPrice);
+        }
+
+      if(targetReached)
         {
          if(ZoneCloseOnTP)
            {
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " Zone TP Hit ($", totalProfit, ") - Closing All.");
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("%s Zone target reached (%s): net=$%.2f target=$%.2f mark=%s ATR_distance=%g - closing all.",
+                           trackingSymbol, EnumToString(ZoneTargetType), totalProfit,
+                           basketState.GridTargetProfit,
+                           DoubleToString(targetMarkPrice, (int)SymbolInfoInteger(trackingSymbol, SYMBOL_DIGITS)),
+                           targetDistance);
             CloseAllGridPositions(symbolIndex, "Zone TP Hit");
             basketState.ZoneActive = false;
             basketState.ZoneResolved = true;
@@ -722,23 +794,48 @@ void CheckZoneTarget(int symbolIndex)
            }
          else
            {
-            // Transition Logic for Recovery (Uses standard Dollar Hit -> Buffer)
+            // Mark the qualifying dollar or ATR price, then wait for the configured buffer.
             if(!basketState.GridTPHit)
               {
                basketState.GridTPHit = true;
-               basketState.GridTPHitPrice = currentPrice; // Lock at current price (dollar-based)
+               basketState.GridTPHitPrice = targetMarkPrice;
                SymbolData[symbolIndex].GridTPHit = true;
-               SymbolData[symbolIndex].GridTPHitPrice = currentPrice;
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " Zone Recovery TP Met. Marked Price: ", currentPrice);
+               SymbolData[symbolIndex].GridTPHitPrice = targetMarkPrice;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                  PrintFormat("%s Zone target reached: type=%s basket=%d net=$%.2f target=$%.2f mark=%s ATR_distance=%g",
+                              trackingSymbol, EnumToString(ZoneTargetType), lastBasketId, totalProfit,
+                              basketState.GridTargetProfit,
+                              DoubleToString(targetMarkPrice, (int)SymbolInfoInteger(trackingSymbol, SYMBOL_DIGITS)),
+                              targetDistance);
               }
 
             double point = SymbolInfoDouble(trackingSymbol, SYMBOL_POINT);
-            double buffer = ZoneTransitionDist * point;
+            double buffer = 0.0;
+            if(ZoneTransitionDist > 0.0)
+              {
+               double bufferAtr=0.0;
+               if(!GetStableATR(symbolIndex,bufferAtr))
+                  return;
+               buffer = ZoneTransitionDist * bufferAtr;
+              }
 
-            if(winningIsBuy && currentPrice >= (basketState.GridTPHitPrice + buffer))
+            if(targetDirection == POSITION_TYPE_BUY && targetCurrentPrice >= (basketState.GridTPHitPrice + buffer))
                readyToTransition = true;
-            if(!winningIsBuy && currentPrice <= (basketState.GridTPHitPrice - buffer))
+            if(targetDirection == POSITION_TYPE_SELL && targetCurrentPrice <= (basketState.GridTPHitPrice - buffer))
                readyToTransition = true;
+           }
+        }
+      else if(basketState.GridTPHit && ZoneTargetType == TARGET_PROFIT_ATR && targetDistance > 0.0)
+        {
+         bool retraced = (targetDirection == POSITION_TYPE_BUY)
+                         ? (targetCurrentPrice < basketState.GridTPHitPrice - targetDistance * 0.2)
+                         : (targetCurrentPrice > basketState.GridTPHitPrice + targetDistance * 0.2);
+         if(retraced)
+           {
+            basketState.GridTPHit = false;
+            basketState.GridTPHitPrice = 0.0;
+            SymbolData[symbolIndex].GridTPHit = false;
+            SymbolData[symbolIndex].GridTPHitPrice = 0.0;
            }
         }
      }
@@ -803,7 +900,7 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
          if(PositionSelectByTicket(ticket))
            {
             // Filter: Must match Symbol and Magic Number
-            if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
               {
                string c = PositionGetString(POSITION_COMMENT);
                if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -905,7 +1002,7 @@ void EnforceVolumeBalance(int symbolIndex, ENUM_POSITION_TYPE winningDirection)
      {
       if(PositionSelectByTicket(PositionGetTicket(i)))
         {
-         if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+         if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -944,7 +1041,7 @@ void EnforceVolumeBalance(int symbolIndex, ENUM_POSITION_TYPE winningDirection)
             ulong t = PositionGetTicket(i);
             if(PositionSelectByTicket(t))
               {
-               if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+               if(PositionGetString(POSITION_SYMBOL) == execSymbol && IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
                  {
                   string c = PositionGetString(POSITION_COMMENT);
                   if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))

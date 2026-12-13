@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Renko V3 feature review</title>
+<style>body{font:1rem system-ui;max-width:50rem;margin:2rem auto;padding:0 1rem;color:#172438}fieldset{margin:1rem 0;border:1px solid #aab5c5;border-radius:.5rem}label{display:block;padding:.35rem;cursor:pointer}input{margin-right:.6rem}button,textarea{font:inherit}textarea{width:100%;min-height:4rem;box-sizing:border-box}</style>
+<h1>Renko V3 feature review</h1><p>Mark the features you want, or load the recommended set and adjust it. Copy the selection below and paste it into the chat.</p>
+<button type="button" id="recommended">Load recommended choices</button>
+<fieldset><legend>Brick rules and sizing</legend><label><input type="checkbox" value="A1">A1 Standard Renko geometry and two-brick reversal</label><label><input type="checkbox" value="A2">A2 Emit every crossed brick on a price jump</label><label><input type="checkbox" value="A3">A3 Fixed size in points or pips</label><label><input type="checkbox" value="A4">A4 ATR percentage sizing from completed bars</label><label><input type="checkbox" value="A5">A5 Optional wicks, off by default</label><label><input type="checkbox" value="A6">A6 Optional forming-brick preview</label></fieldset><fieldset><legend>History and controls</legend><label><input type="checkbox" value="A7">A7 Tick history with lookback or fixed start date</label><label><input type="checkbox" value="A8">A8 Optional approximate M1 visual history</label><label><input type="checkbox" value="A9">A9 Resume by default with explicit force rebuild</label><label><input type="checkbox" value="A10">A10 Reuse Synaptix Prime’s dashboard and overlays</label><label><input type="checkbox" value="A11">A11 Include V3’s separate MA crossover strategy</label></fieldset><fieldset><legend>Multi-symbol and multi-terminal integration</legend><label><input type="checkbox" value="B1">B1 One V3-derived engine for tick history, catch-up and live ticks</label><label><input type="checkbox" value="B2">B2 One producer per symbol and configuration, with worker consumers</label><label><input type="checkbox" value="B3">B3 Independent tick cursors and background warm-up</label><label><input type="checkbox" value="B4">B4 Terminal-local storage and read-only external chart reuse</label><label><input type="checkbox" value="B5">B5 Sequenced worker recovery without replaying historical entries</label><label><input type="checkbox" value="B6">B6 Batched publishing and redraws</label></fieldset><fieldset><legend>Display options</legend><label><input type="checkbox" value="C1">C1 Evenly spaced rectangles with real server times on hover</label><label><input type="checkbox" value="C2">C2 Server-time overlay with variable spacing</label><label><input type="checkbox" value="C3">C3 Native custom symbol chart with a separate display timeline</label><label><input type="checkbox" value="C4">C4 Optional stable chart scaling and short name tags</label></fieldset>
+<label for="selection">Selection to paste into chat</label><textarea id="selection" readonly></textarea>
+<script>
+const choices = Array.from(document.querySelectorAll('input'));
+const selection = document.getElementById('selection');
+function update(){selection.value = 'Use Renko V3. Selected features: ' + choices.filter(choice => choice.checked).map(choice => choice.value).join(', ');}
+document.addEventListener('change', update);
+document.getElementById('recommended').onclick = () => {
+  choices.forEach(choice => choice.checked = !['A8','A11','C2','C3'].includes(choice.value));
+  update();
+};
+selection.onclick = () => selection.select();
+update();
+</script></html>

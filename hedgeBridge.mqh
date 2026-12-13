@@ -97,7 +97,7 @@ bool V3_RuntimeEnabled(const bool enabled, const string sqlitePath)
 string V3_GetDbFileName(string sqlitePath)
 {
    if(StringLen(sqlitePath) == 0)
-      return "MultiBotPro_v3.db";
+      sqlitePath = "MultiBotPro_v3.db";
 
    int lastSep = -1;
    for(int i = 0; i < StringLen(sqlitePath); i++)
@@ -107,10 +107,24 @@ string V3_GetDbFileName(string sqlitePath)
          lastSep = i;
    }
 
-   if(lastSep >= 0 && (lastSep + 1) < StringLen(sqlitePath))
-      return StringSubstr(sqlitePath, lastSep + 1);
+   string fileName = (lastSep >= 0 && (lastSep + 1) < StringLen(sqlitePath)) ?
+                     StringSubstr(sqlitePath, lastSep + 1) : sqlitePath;
+   if(fileName == "")
+      fileName = "MultiBotPro_v3.db";
 
-   return sqlitePath;
+   int lastDot = -1;
+   for(int i = StringLen(fileName) - 1; i >= 0; i--)
+   {
+      if(StringSubstr(fileName, i, 1) == ".")
+      {
+         lastDot = i;
+         break;
+      }
+   }
+   string suffix = "_T" + MBP_TerminalInstanceToken();
+   if(lastDot > 0)
+      return StringSubstr(fileName, 0, lastDot) + suffix + StringSubstr(fileName, lastDot);
+   return fileName + suffix + ".db";
 }
 
 string V3_SqlEscape(string value)

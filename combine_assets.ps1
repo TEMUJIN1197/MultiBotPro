@@ -4,8 +4,6 @@ $dllSrc = "$cwd\..\..\Libraries\accel.dll"
 $dllDst = "$cwd\accel.bmp"
 $aiSrc = "$cwd\PythonApp\ShadowMaster.exe"
 $aiDst = "$cwd\PythonApp\ShadowMaster.bmp"
-$renkoSrc = "$cwd\PythonApp\renko_fallback.exe"
-$renkoDst = "$cwd\PythonApp\renko_fallback.bmp"
 
 if (!(Test-Path $headerPath)) { Write-Error "Missing header.bin"; exit }
 $header = [System.IO.File]::ReadAllBytes($headerPath)
@@ -26,4 +24,3 @@ function Combine($src, $dst) {
 
 Combine $dllSrc $dllDst
 Combine $aiSrc $aiDst
-Combine $renkoSrc $renkoDst

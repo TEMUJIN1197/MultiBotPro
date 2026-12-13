@@ -18,8 +18,14 @@ struct SIndicatorOverlayState
    int               activeMAPeriods[5];
    int               maHandles[5];
    int               atrHandle;
+   double            atrClosedValue;
+   datetime          atrClosedBarTime;
+   ulong             atrLastAttemptMs;
+   bool              atrClosedReady;
    datetime          lastBarTime;
    uint              lastFullRedrawTick;
+   uint              lastVisualPulse;
+   bool              handlesChanged;
 };
 
 enum ENUM_OVERLAY_SERIES
@@ -47,6 +53,22 @@ long GetIndicatorOverlayChartID()
    return G_IndicatorOverlayContextChartID;
 }
 
+struct OverlayHistoryBatch
+{
+   MqlRates rates[];
+   double ma1[];
+   double ma2[];
+   double ma3[];
+   double ma4[];
+   double ma5[];
+   double vwap1[];
+   double vwap3[];
+   double vwapHigh[];
+   double vwapLow[];
+   int cursor,oldest,pruneRemaining;
+   bool refreshAfterBatch;
+};
+OverlayHistoryBatch g_historyBatches[];
 int FindIndicatorOverlayStateIndex(const long chartID)
 {
    for(int i = 0; i < ArraySize(G_IndicatorOverlayStates); i++)
@@ -249,8 +271,14 @@ void ResetIndicatorOverlayState()
    G_IndicatorOverlay.firstVisibleBar = -1;
    G_IndicatorOverlay.visibleBars = -1;
    G_IndicatorOverlay.atrHandle = INVALID_HANDLE;
+   G_IndicatorOverlay.atrClosedValue = 0.0;
+   G_IndicatorOverlay.atrClosedBarTime = 0;
+   G_IndicatorOverlay.atrLastAttemptMs = 0;
+   G_IndicatorOverlay.atrClosedReady = false;
    G_IndicatorOverlay.lastBarTime = 0;
    G_IndicatorOverlay.lastFullRedrawTick = 0;
+   G_IndicatorOverlay.lastVisualPulse = 0;
+   G_IndicatorOverlay.handlesChanged = true;
 
    for(int i = 0; i < 5; i++)
    {
@@ -279,6 +307,7 @@ void ReleaseIndicatorOverlayHandles()
 
 void DeleteIndicatorOverlayObjects()
 {
+   ForgetOverlayGeometry();
    ObjectsDeleteAll(GetIndicatorOverlayChartID(), MBV_PREFIX, -1, -1);
 }
 
@@ -415,6 +444,48 @@ bool OverlayCopyIndicatorValues(const int handle, const int barsToCopy, double &
    return true;
 }
 
+// Bounded direct-mapped cache. A collision only forces a chart lookup.
+struct OverlayGeometry
+{
+   long chart;
+   string name;
+   datetime t1,t2;
+   double p1,p2;
+   ulong checked;
+};
+OverlayGeometry g_geometry[8192];
+int OverlayGeometrySlot(const long chart,const string name)
+{
+   uint hash=(uint)chart;
+   for(int i=0;i<StringLen(name);i++)
+      hash=hash*31+StringGetCharacter(name,i);
+   return (int)(hash%8192);
+}
+void ForgetOverlayGeometry()
+{
+   for(int i=0;i<ArraySize(g_geometry);i++) g_geometry[i].checked=0;
+}
+bool GeometryIsRecent(const int slot,const long chart,const string name)
+{
+   return g_geometry[slot].checked!=0 && GetTickCount64()-g_geometry[slot].checked<5000 &&
+          g_geometry[slot].chart==chart && g_geometry[slot].name==name;
+}
+bool GeometryMatches(const int slot,const long chart,const string name,
+                     const datetime t1,const double p1,const datetime t2,const double p2)
+{
+   return GeometryIsRecent(slot,chart,name) &&
+          g_geometry[slot].t1==t1 && g_geometry[slot].p1==p1 &&
+          g_geometry[slot].t2==t2 && g_geometry[slot].p2==p2;
+}
+void RememberGeometry(const int slot,const long chart,const string name,
+                      const datetime t1,const double p1,const datetime t2,const double p2)
+{
+   g_geometry[slot].chart=chart; g_geometry[slot].name=name;
+   g_geometry[slot].t1=t1; g_geometry[slot].p1=p1;
+   g_geometry[slot].t2=t2; g_geometry[slot].p2=p2;
+   g_geometry[slot].checked=GetTickCount64();
+}
+
 void OverlayUpsertTrendSegment(const string name,
                                const datetime time1,
                                const double price1,
@@ -430,9 +501,22 @@ void OverlayUpsertTrendSegment(const string name,
    if(chartID < 0)
       return;
 
+   int slot=OverlayGeometrySlot(chartID,name);
+   if(GeometryMatches(slot,chartID,name,time1,price1,time2,price2)) return;
+   if(GeometryIsRecent(slot,chartID,name))
+   {
+      if(ObjectMove(chartID,name,0,time1,price1) && ObjectMove(chartID,name,1,time2,price2))
+      {
+         // Keep the last verification time so external deletions eventually get repaired.
+         g_geometry[slot].t1=time1; g_geometry[slot].p1=price1;
+         g_geometry[slot].t2=time2; g_geometry[slot].p2=price2;
+         return;
+      }
+      g_geometry[slot].checked=0;
+   }
    if(ObjectFind(chartID, name) < 0)
    {
-      ObjectCreate(chartID, name, OBJ_TREND, 0, time1, price1, time2, price2);
+      if(!ObjectCreate(chartID, name, OBJ_TREND, 0, time1, price1, time2, price2)) return;
       ObjectSetInteger(chartID, name, OBJPROP_RAY_RIGHT, false);
       ObjectSetInteger(chartID, name, OBJPROP_COLOR, lineColor);
       ObjectSetInteger(chartID, name, OBJPROP_STYLE, lineStyle);
@@ -453,11 +537,15 @@ void OverlayUpsertTrendSegment(const string name,
       if(curT1 == time1 && curT2 == time2 &&
          MathAbs(curP1 - price1) < _Point * 0.001 &&
          MathAbs(curP2 - price2) < _Point * 0.001)
+      {
+         RememberGeometry(slot,chartID,name,time1,price1,time2,price2);
          return;
+      }
 
-      ObjectMove(chartID, name, 0, time1, price1);
-      ObjectMove(chartID, name, 1, time2, price2);
+      if(!ObjectMove(chartID, name, 0, time1, price1)) return;
+      if(!ObjectMove(chartID, name, 1, time2, price2)) return;
    }
+   RememberGeometry(slot,chartID,name,time1,price1,time2,price2);
 }
 
 void OverlayUpsertFillSegment(const string name,
@@ -480,9 +568,22 @@ void OverlayUpsertFillSegment(const string name,
       bottomPrice = temp;
    }
 
+   int slot=OverlayGeometrySlot(chartID,name);
+   if(GeometryMatches(slot,chartID,name,time1,topPrice,time2,bottomPrice)) return;
+   if(GeometryIsRecent(slot,chartID,name))
+   {
+      if(ObjectMove(chartID,name,0,time1,topPrice) && ObjectMove(chartID,name,1,time2,bottomPrice))
+      {
+         // Keep the last verification time so external deletions eventually get repaired.
+         g_geometry[slot].t1=time1; g_geometry[slot].p1=topPrice;
+         g_geometry[slot].t2=time2; g_geometry[slot].p2=bottomPrice;
+         return;
+      }
+      g_geometry[slot].checked=0;
+   }
    if(ObjectFind(chartID, name) < 0)
    {
-      ObjectCreate(chartID, name, OBJ_RECTANGLE, 0, time1, topPrice, time2, bottomPrice);
+      if(!ObjectCreate(chartID, name, OBJ_RECTANGLE, 0, time1, topPrice, time2, bottomPrice)) return;
       ObjectSetInteger(chartID, name, OBJPROP_COLOR, ColorToARGB(fillColor, 45));
       ObjectSetInteger(chartID, name, OBJPROP_FILL, true);
       ObjectSetInteger(chartID, name, OBJPROP_BACK, true);
@@ -503,11 +604,15 @@ void OverlayUpsertFillSegment(const string name,
       if(curT1 == time1 && curT2 == time2 &&
          MathAbs(curP1 - topPrice) < _Point * 0.001 &&
          MathAbs(curP2 - bottomPrice) < _Point * 0.001)
+      {
+         RememberGeometry(slot,chartID,name,time1,topPrice,time2,bottomPrice);
          return;
+      }
 
-      ObjectMove(chartID, name, 0, time1, topPrice);
-      ObjectMove(chartID, name, 1, time2, bottomPrice);
+      if(!ObjectMove(chartID, name, 0, time1, topPrice)) return;
+      if(!ObjectMove(chartID, name, 1, time2, bottomPrice)) return;
    }
+   RememberGeometry(slot,chartID,name,time1,topPrice,time2,bottomPrice);
 }
 
 void OverlayUpdateTextLabel(const string name,
@@ -562,6 +667,7 @@ void RefreshIndicatorOverlayHandles()
    if(!needsRebuild)
       return;
 
+   G_IndicatorOverlay.handlesChanged=true;
    ReleaseIndicatorOverlayHandles();
 
    G_IndicatorOverlay.chartSymbol = chartSymbol;
@@ -608,6 +714,12 @@ void InitIndicatorOverlay()
 
 void DestroyIndicatorOverlayForChart(const long chartID)
 {
+   int slot=FindIndicatorOverlayStateIndex(chartID);
+   if(slot>=0 && slot<ArraySize(g_historyBatches))
+   {
+      OverlayHistoryBatch empty;
+      g_historyBatches[slot]=empty;
+   }
    BeginIndicatorOverlayContext(chartID);
    ReleaseIndicatorOverlayHandles();
    DeleteIndicatorOverlayObjects();
@@ -1017,10 +1129,27 @@ void UpdateIndicatorOverlayLabels()
    if(copied < 1)
       return;
 
-   double atrValues[];
    double atrValue = 0.0;
-   if(OverlayCopyIndicatorValues(G_IndicatorOverlay.atrHandle, 1, atrValues))
-      atrValue = atrValues[0];
+   datetime closedBarTime=iTime(G_IndicatorOverlay.chartSymbol,G_IndicatorOverlay.chartPeriod,1);
+   if(closedBarTime>0 && closedBarTime!=G_IndicatorOverlay.atrClosedBarTime)
+   {
+      G_IndicatorOverlay.atrClosedReady=false;
+      ulong nowMs=GetTickCount64();
+      if(nowMs-G_IndicatorOverlay.atrLastAttemptMs>=1000)
+      {
+         G_IndicatorOverlay.atrLastAttemptMs=nowMs;
+         double atrBuffer[1];
+         if(G_IndicatorOverlay.atrHandle!=INVALID_HANDLE && CopyBuffer(G_IndicatorOverlay.atrHandle,0,1,1,atrBuffer)==1 &&
+            atrBuffer[0]>0.0 && MathIsValidNumber(atrBuffer[0]))
+         {
+            G_IndicatorOverlay.atrClosedValue=atrBuffer[0];
+            G_IndicatorOverlay.atrClosedBarTime=closedBarTime;
+            G_IndicatorOverlay.atrClosedReady=true;
+         }
+      }
+   }
+   if(G_IndicatorOverlay.atrClosedReady)
+      atrValue=G_IndicatorOverlay.atrClosedValue;
 
    double maCurrent[5];
    ArrayInitialize(maCurrent, 0.0);
@@ -1079,69 +1208,78 @@ void UpdateIndicatorOverlayLabels()
                           ANCHOR_LEFT_UPPER);
 }
 
-void RedrawIndicatorOverlayHistory()
+bool RedrawIndicatorOverlayHistory(OverlayHistoryBatch &batch)
 {
    if(!InpShowIndicatorOverlay || G_IndicatorOverlay.chartSymbolIndex < 0)
    {
       DeleteIndicatorOverlayObjects();
-      return;
+      return false;
    }
 
-   int totalBars = Bars(G_IndicatorOverlay.chartSymbol, G_IndicatorOverlay.chartPeriod);
-   if(totalBars < 3)
-      return;
-
-   int leftVisible = (G_IndicatorOverlay.firstVisibleBar >= 0) ? G_IndicatorOverlay.firstVisibleBar : 0;
-   int visibleBars = (G_IndicatorOverlay.visibleBars > 0) ? G_IndicatorOverlay.visibleBars : 150;
-   int historyMargin = 25;
-   int historyDepth = MathMin(totalBars, MathMax(leftVisible + historyMargin + 2, 2500));
-
-   MqlRates rates[];
-   ArraySetAsSeries(rates, true);
-   int copied = CopyRates(G_IndicatorOverlay.chartSymbol, G_IndicatorOverlay.chartPeriod, 0, historyDepth, rates);
-   if(copied < 3)
-      return;
-
-   int leftShift = MathMin(copied - 1, leftVisible + historyMargin);
-   int rightShift = MathMax(1, leftVisible - visibleBars - historyMargin);
-
-   double ma1[];
-   double ma2[];
-   double ma3[];
-   double ma4[];
-   double ma5[];
-
-   OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[0], copied, ma1);
-   OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[1], copied, ma2);
-   OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[2], copied, ma3);
-   OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[3], copied, ma4);
-   OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[4], copied, ma5);
-
-   double vwap1[];
-   double vwap3[];
-   double vwapHigh[];
-   double vwapLow[];
-   ComputeOverlayVWAPSeries(rates, copied, vwap1, vwap3, vwapHigh, vwapLow);
-
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_MA1, rates, ma1, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_MA2, rates, ma2, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_MA3, rates, ma3, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_MA4, rates, ma4, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_MA5, rates, ma5, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP1, rates, vwap1, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP3, rates, vwap3, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP_HIGH, rates, vwapHigh, copied, leftShift, rightShift);
-   DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP_LOW, rates, vwapLow, copied, leftShift, rightShift);
-   DrawOverlayCloudHistory(rates, vwapHigh, vwapLow, copied, leftShift, rightShift);
-
-   // Smooth in-place redraw: prune only segments that scrolled past visible history margin
-   long currentOverlayChartID = GetIndicatorOverlayChartID();
-   if(currentOverlayChartID >= 0 && leftShift < copied)
+   if(batch.cursor == 0 && batch.pruneRemaining==0)
    {
-      datetime oldestAllowed = rates[leftShift].time;
-      int totalObjs = ObjectsTotal(currentOverlayChartID, 0, -1);
-      for(int k = totalObjs - 1; k >= 0; k--)
+      int totalBars = Bars(G_IndicatorOverlay.chartSymbol, G_IndicatorOverlay.chartPeriod);
+      if(totalBars < 3)
+         return false;
+
+      int leftVisible = (G_IndicatorOverlay.firstVisibleBar >= 0) ? G_IndicatorOverlay.firstVisibleBar : 0;
+      int visibleBars = (G_IndicatorOverlay.visibleBars > 0) ? G_IndicatorOverlay.visibleBars : 150;
+      int historyMargin = 25;
+      int historyDepth = MathMin(totalBars, MathMax(leftVisible + historyMargin + 2, 2500));
+
+      ArraySetAsSeries(batch.rates, true);
+      int copied = CopyRates(G_IndicatorOverlay.chartSymbol, G_IndicatorOverlay.chartPeriod, 0, historyDepth, batch.rates);
+      if(copied < 3)
+         return false;
+
+      int leftShift = MathMin(copied - 1, leftVisible + historyMargin);
+      int rightShift = MathMax(1, leftVisible - visibleBars - historyMargin);
+
+
+      OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[0], copied, batch.ma1);
+      OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[1], copied, batch.ma2);
+      OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[2], copied, batch.ma3);
+      OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[3], copied, batch.ma4);
+      OverlayCopyIndicatorValues(G_IndicatorOverlay.maHandles[4], copied, batch.ma5);
+
+      ComputeOverlayVWAPSeries(batch.rates, copied, batch.vwap1, batch.vwap3, batch.vwapHigh, batch.vwapLow);
+
+      batch.oldest=leftShift;
+      batch.cursor=rightShift;
+   }
+   int copied=ArraySize(batch.rates);
+   long currentOverlayChartID=GetIndicatorOverlayChartID();
+   if(batch.pruneRemaining==0)
+   {
+      int rightShift=batch.cursor;
+      int leftShift=MathMin(batch.oldest,rightShift+32);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_MA1, batch.rates, batch.ma1, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_MA2, batch.rates, batch.ma2, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_MA3, batch.rates, batch.ma3, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_MA4, batch.rates, batch.ma4, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_MA5, batch.rates, batch.ma5, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP1, batch.rates, batch.vwap1, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP3, batch.rates, batch.vwap3, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP_HIGH, batch.rates, batch.vwapHigh, copied, leftShift, rightShift);
+      DrawOverlaySeriesHistory(OVERLAY_SERIES_VWAP_LOW, batch.rates, batch.vwapLow, copied, leftShift, rightShift);
+      DrawOverlayCloudHistory(batch.rates, batch.vwapHigh, batch.vwapLow, copied, leftShift, rightShift);
+
+      if(leftShift < batch.oldest)
       {
+         batch.cursor=leftShift;
+         return false;
+      }
+      batch.cursor=0;
+      // Smooth in-place redraw: prune only segments that scrolled past visible history margin
+      batch.pruneRemaining=ObjectsTotal(currentOverlayChartID,0,-1);
+   }
+   if(batch.oldest<copied && batch.pruneRemaining>0)
+   {
+      datetime oldestAllowed=batch.rates[batch.oldest].time;
+      int limit=MathMax(0,batch.pruneRemaining-64);
+      while(batch.pruneRemaining>limit)
+      {
+         int k=--batch.pruneRemaining;
          string objName = ObjectName(currentOverlayChartID, k, 0, -1);
          if(StringFind(objName, MBV_PREFIX + "SEG_") == 0 || StringFind(objName, MBV_PREFIX + "FILL_") == 0)
          {
@@ -1152,9 +1290,11 @@ void RedrawIndicatorOverlayHistory()
       }
    }
 
-   UpdateIndicatorOverlayTail();
-   UpdateIndicatorOverlayLabels();
+   if(batch.pruneRemaining>0) return false;
    RequestChartRedraw(currentOverlayChartID);
+   bool completed=!batch.refreshAfterBatch;
+   batch.refreshAfterBatch=false;
+   return completed;
 }
 
 void RefreshIndicatorOverlayForChart(const long chartID,
@@ -1163,6 +1303,7 @@ void RefreshIndicatorOverlayForChart(const long chartID,
                                      const int preferredSymbolIndex,
                                      const bool allowFullRedraw)
 {
+   ulong started=GetTickCount64();
    BeginIndicatorOverlayContext(chartID, preferredSymbol, preferredPeriod, preferredSymbolIndex);
 
    if(G_IS_DEINIT)
@@ -1173,14 +1314,24 @@ void RefreshIndicatorOverlayForChart(const long chartID,
 
    if(!InpShowIndicatorOverlay)
    {
-      DestroyIndicatorOverlayForChart(chartID);
+      if(G_IndicatorOverlay.initialized) DestroyIndicatorOverlayForChart(chartID);
+      else EndIndicatorOverlayContext();
       return;
    }
 
    if(!G_IndicatorOverlay.initialized)
       InitIndicatorOverlay();
 
+   uint pulse=GetTickCount();
+   if(IsDragging || (!allowFullRedraw && pulse-G_IndicatorOverlay.lastVisualPulse<40))
+   {
+      EndIndicatorOverlayContext();
+      return;
+   }
+   G_IndicatorOverlay.lastVisualPulse=pulse;
    RefreshIndicatorOverlayHandles();
+   bool contextChanged=G_IndicatorOverlay.handlesChanged;
+   G_IndicatorOverlay.handlesChanged=false;
 
    string chartSymbol = ResolveOverlaySymbol();
    ENUM_TIMEFRAMES chartPeriod = preferredPeriod;
@@ -1190,8 +1341,9 @@ void RefreshIndicatorOverlayForChart(const long chartID,
    int firstVisible = (int)ChartGetInteger(chartID, CHART_FIRST_VISIBLE_BAR);
    int visibleBars = (int)ChartGetInteger(chartID, CHART_VISIBLE_BARS);
 
-   if(MathAbs(firstVisible - G_IndicatorOverlay.firstVisibleBar) > 2 ||
-      MathAbs(visibleBars - G_IndicatorOverlay.visibleBars) > 2)
+   bool viewportChanged=(MathAbs(firstVisible - G_IndicatorOverlay.firstVisibleBar) > 2 ||
+      MathAbs(visibleBars - G_IndicatorOverlay.visibleBars) > 2);
+   if(viewportChanged)
    {
       G_IndicatorOverlay.firstVisibleBar = firstVisible;
       G_IndicatorOverlay.visibleBars = visibleBars;
@@ -1205,20 +1357,31 @@ void RefreshIndicatorOverlayForChart(const long chartID,
       G_IndicatorOverlay.dirty = true;
    }
 
-   if((allowFullRedraw || isNewBar) && G_IndicatorOverlay.dirty)
+   int stateIndex = FindIndicatorOverlayStateIndex(chartID);
+   if(stateIndex < 0)
    {
-      uint now = GetTickCount();
-      if(now - G_IndicatorOverlay.lastFullRedrawTick >= 300)
-      {
-         RedrawIndicatorOverlayHistory();
-         G_IndicatorOverlay.lastFullRedrawTick = now;
-         G_IndicatorOverlay.dirty = false;
-      }
+      SaveIndicatorOverlayContext();
+      stateIndex = FindIndicatorOverlayStateIndex(chartID);
+   }
+   if(ArraySize(g_historyBatches)<=stateIndex) ArrayResize(g_historyBatches,stateIndex+1);
+   if(viewportChanged || contextChanged)
+   {
+      g_historyBatches[stateIndex].cursor=0;
+      g_historyBatches[stateIndex].pruneRemaining=0;
+   }
+   else if(isNewBar && (g_historyBatches[stateIndex].cursor!=0 || g_historyBatches[stateIndex].pruneRemaining!=0))
+      g_historyBatches[stateIndex].refreshAfterBatch=true;
+   uint now=GetTickCount();
+   if(G_IndicatorOverlay.dirty && !IsDragging && now-G_IndicatorOverlay.lastFullRedrawTick>=40)
+   {
+      G_IndicatorOverlay.dirty=!RedrawIndicatorOverlayHistory(g_historyBatches[stateIndex]);
+      G_IndicatorOverlay.lastFullRedrawTick=now;
    }
 
    UpdateIndicatorOverlayTail();
    UpdateIndicatorOverlayLabels();
    EndIndicatorOverlayContext();
+   RecordEventDuration(3,started);
 }
 
 void RefreshIndicatorOverlay(const bool allowFullRedraw)

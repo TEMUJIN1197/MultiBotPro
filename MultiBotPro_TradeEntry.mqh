@@ -30,41 +30,287 @@ bool MBP_ShouldLogEntrySignalDiagnostic(const int symbolIndex, const string dire
 //+------------------------------------------------------------------+
 //| Check entry signals (FIXED: Reverse Logic + MA Sell Fix)         |
 //+------------------------------------------------------------------+
+void WorkerEntryDiagnostic(int index,string detail)
+{
+   if(!InpLogEntrySignalDiagnostics || index<0 || index>=ArraySize(SymbolData) || index>=100)
+      return;
+   static datetime lastGateBar[100];
+   datetime barTime = iTime(SymbolData[index].symbol, PERIOD_CURRENT, 0);
+   if(barTime <= 0) barTime = TimeCurrent();
+   if(lastGateBar[index] == barTime) return;
+   lastGateBar[index] = barTime;
+   PrintFormat("[EntryCheck] %s bar=%s blocked_before_signal=%s | last_shadow_update=%s",
+               SymbolData[index].symbol,
+               TimeToString(barTime,TIME_DATE|TIME_MINUTES),detail,
+               SymbolData[index].LastShadowUpdate > 0 ?
+                  TimeToString(SymbolData[index].LastShadowUpdate,TIME_DATE|TIME_SECONDS) : "none");
+}
+
+string EntryPassText(const bool pass)
+{
+   return pass ? "PASS" : "FAIL";
+}
+
+void LogEntrySignalSnapshot(const int symbolIndex,
+                            const bool maBuy,const bool maSell,
+                            const bool vwapBuy,const bool vwapSell,
+                            const bool adxPass,const bool boxBuy,const bool boxSell,
+                            const bool macroBuy,const bool macroSell,
+                            const double baseStrength,const double quoteStrength,
+                            const double activeDelta,const bool spreadPass,
+                            const bool rawBuy,const bool rawSell)
+{
+   if(!InpLogEntrySignalDiagnostics || symbolIndex < 0 ||
+      symbolIndex >= ArraySize(SymbolData) || symbolIndex >= 100)
+      return;
+   static datetime lastSnapshotBar[100];
+   string symbol = SymbolData[symbolIndex].symbol;
+   datetime barTime = iTime(symbol, PERIOD_CURRENT, 0);
+   if(barTime <= 0) barTime = TimeCurrent();
+   if(lastSnapshotBar[symbolIndex] == barTime) return;
+   lastSnapshotBar[symbolIndex] = barTime;
+
+   string execSymbol = GetBaseSymbol(symbol);
+   int digits = (int)SymbolInfoInteger(execSymbol, SYMBOL_DIGITS);
+   if(digits < 0 || digits > 12) digits = _Digits;
+   string maTrace = "";
+   bool aiMaMode = (InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0);
+   for(int tf=0; tf<7; tf++)
+   {
+      if(!TimeframeEnabled[tf]) continue;
+      double values[5];
+      double previous[5];
+      bool ready = true;
+      for(int ma=0; ma<5; ma++)
+      {
+         int handle = SymbolData[symbolIndex].MA_Handles[ma][tf];
+         double copied[2];
+         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
+                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         if(handle == INVALID_HANDLE || shift < 0 || CopyBuffer(handle,0,shift,2,copied) < 2)
+         {
+            ready = false;
+            values[ma] = 0.0;
+            previous[ma] = 0.0;
+            continue;
+         }
+         // CopyBuffer places the older (shift 1) sample first in physical memory.
+         previous[ma] = copied[0];
+         values[ma] = copied[1];
+      }
+
+      bool tfBuy = false;
+      bool tfSell = false;
+      if(ready)
+      {
+         if(aiMaMode)
+         {
+            tfBuy = (values[0] > values[1]);
+            tfSell = (values[0] < values[1]);
+         }
+         else
+         {
+            tfBuy = (values[0] >= values[1] && values[1] >= values[2] &&
+                     values[2] >= values[3] && values[3] >= values[4]);
+            tfSell = (values[0] <= values[1] && values[1] <= values[2] &&
+                      values[2] <= values[3] && values[3] <= values[4]);
+         }
+      }
+
+      string tfName = EnumToString(Timeframes[tf]);
+      StringReplace(tfName,"PERIOD_","");
+      string tfValues = "";
+      for(int ma=0; ma<5; ma++)
+      {
+         if(ma > 0) tfValues += ",";
+         tfValues += StringFormat("MA%d(%d)=%s->%s",ma+1,GetActiveMAPeriod(symbolIndex,ma),
+                                  ready ? DoubleToString(previous[ma],digits) : "n/a",
+                                  ready ? DoubleToString(values[ma],digits) : "n/a");
+      }
+      if(maTrace != "") maTrace += " | ";
+      maTrace += StringFormat("%s{%s; B=%s S=%s}",tfName,tfValues,
+                              ready ? EntryPassText(tfBuy) : "NO_DATA",
+                              ready ? EntryPassText(tfSell) : "NO_DATA");
+   }
+
+   string adxTrace = "off/pass";
+   if(UseADX)
+   {
+      if(SymbolData[symbolIndex].ADX_Handle == INVALID_HANDLE)
+         adxTrace = "enabled,handle-invalid/pass-by-current-code";
+      else
+      {
+         double adxValues[2];
+         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
+                           ? MBP_RenkoV3CompletedShift(symbol, _Period) : 0;
+         if(shift < 0 || CopyBuffer(SymbolData[symbolIndex].ADX_Handle,0,shift,2,adxValues) < 2)
+            adxTrace = "enabled,no-data/fail";
+         else
+         {
+            bool aiADX = (InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0 &&
+                          TimeCurrent()-SymbolData[symbolIndex].LastShadowUpdate < 172800 &&
+                          SymbolData[symbolIndex].Dyn_ADX_MinLevel > 0.0);
+            double threshold = aiADX ? SymbolData[symbolIndex].Dyn_ADX_MinLevel : ADX_MinLevel;
+            double currentADX = adxValues[1];
+            bool pass = ADX_TradeAbove ? (currentADX >= threshold) : (currentADX <= threshold);
+            adxTrace = StringFormat("%s->%s %s %.2f %s (%s)",
+                                    DoubleToString(adxValues[0],2),DoubleToString(currentADX,2),
+                                    ADX_TradeAbove ? ">=" : "<=",threshold,
+                                    EntryPassText(pass),aiADX ? "ShadowMaster" : "input");
+         }
+      }
+   }
+
+   double bid = SymbolInfoDouble(execSymbol,SYMBOL_BID);
+   double ask = SymbolInfoDouble(execSymbol,SYMBOL_ASK);
+   double spread = (ask > 0.0 && bid > 0.0) ? ask-bid : 0.0;
+   double atrValue = 0.0;
+   string spreadTrace = "off/pass";
+   if(MaxSpreadATR > 0.0)
+   {
+      if(GetStableATR(symbolIndex,atrValue) && atrValue > 0.0)
+         spreadTrace = StringFormat("%s/ATR=%.4f limit=%.2f currentGate=%s",
+                                    DoubleToString(spread,digits),spread/atrValue,MaxSpreadATR,
+                                    EntryPassText(spreadPass));
+      else
+         spreadTrace = StringFormat("spread=%s ATR=unavailable currentGate=%s",
+                                    DoubleToString(spread,digits),EntryPassText(spreadPass));
+   }
+
+   string vwapTrace = "off/pass";
+   if(UseVWAP && RequireVWAPConfirmation)
+   {
+      double previousClose = MBP_IsExternalCustomAnalysisSymbol(symbol) ?
+                              iClose(symbol,PERIOD_M1,1) : iClose(execSymbol,PERIOD_CURRENT,1);
+      vwapTrace = StringFormat("enabled[1=%s 2=%s 3=%s] B=%s S=%s bid=%s prevClose=%s VW1=%s VW2H=%s VW2L=%s VW3=%s",
+                  UseVWAP1 ? "yes" : "no",UseVWAP2 ? "yes" : "no",UseVWAP3 ? "yes" : "no",
+                  EntryPassText(vwapBuy),EntryPassText(vwapSell),DoubleToString(bid,digits),
+                  DoubleToString(previousClose,digits),DoubleToString(SymbolData[symbolIndex].VWAP1.Value,digits),
+                  DoubleToString(SymbolData[symbolIndex].VWAP2_High.Value,digits),
+                  DoubleToString(SymbolData[symbolIndex].VWAP2_Low.Value,digits),
+                  DoubleToString(SymbolData[symbolIndex].VWAP3.Value,digits));
+   }
+
+   string macroTrace = UseCurrencyStrength ?
+      StringFormat("base=%.2f quote=%.2f delta=%.2f B=%s S=%s",baseStrength,quoteStrength,activeDelta,
+                   EntryPassText(macroBuy),EntryPassText(macroSell)) : "off/pass";
+   bool finalBuy = ReverseStrategy ? rawSell : rawBuy;
+   bool finalSell = ReverseStrategy ? rawBuy : rawSell;
+   string sourceTag = MBP_IsExternalCustomAnalysisSymbol(symbol) ? "external-custom" : "configured-feed";
+   PrintFormat("[EntryTrace] %s analysis=%s execution=%s source=%s bar=%s price(BID/ASK)=%s/%s | MA mode=%s rule=%s [%s] overall=%s/%s | VWAP %s | ADX %s | Box %s B=%s S=%s | Strength %s | Spread %s | result B=%s S=%s reverse=%s shadow_update=%s",
+               GetBaseSymbol(symbol),symbol,execSymbol,sourceTag,TimeToString(barTime,TIME_DATE|TIME_MINUTES),DoubleToString(bid,digits),DoubleToString(ask,digits),
+               aiMaMode ? "ShadowMaster" : "manual",aiMaMode ? "MA1 vs MA2" : "5-MA cascade",
+               maTrace,EntryPassText(maBuy),EntryPassText(maSell),vwapTrace,adxTrace,
+               UseBoxTrendFilter ? "enabled" : "off",EntryPassText(boxBuy),EntryPassText(boxSell),
+               macroTrace,spreadTrace,EntryPassText(spreadPass && finalBuy),EntryPassText(spreadPass && finalSell),
+               ReverseStrategy ? "yes" : "no",
+               SymbolData[symbolIndex].LastShadowUpdate > 0 ?
+                  TimeToString(SymbolData[symbolIndex].LastShadowUpdate,TIME_DATE|TIME_SECONDS) : "none");
+}
+
+#include "MultiBotPro_RenkoV3Journal.mqh"
+
+bool MBP_AllowRenkoV3EntryEvaluation(const int symbolIndex)
+{
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
+      return false;
+   if(SymbolData[symbolIndex].DataMode != MBP_DATA_RENKO_V3)
+      return true;
+   const string output = SymbolData[symbolIndex].symbol;
+   if(MBP_RenkoV3ExternalSymbol(output))
+   {
+      const long closed = (long)iTime(output, PERIOD_M1, 1);
+      const long previous = SymbolData[symbolIndex].RenkoV3EntrySequence;
+      if(closed <= 0 || closed == previous)
+         return false;
+      SymbolData[symbolIndex].RenkoV3EntrySequence = closed;
+      return previous > 0 && closed > previous;
+   }
+   double published = 0;
+   if(!MBP_RenkoV3FeedReady(output) ||
+      MBP_RenkoV3CompletedShift(output, PERIOD_M1) < 0 ||
+      !GlobalVariableGet(MBP_RenkoV3SequenceKey(output), published) || published <= 0)
+      return false;
+   const long previous = SymbolData[symbolIndex].RenkoV3EntrySequence;
+   const long latest = (long)published;
+   if(latest == previous)
+      return false;
+   SRenkoV3Brick brick;
+   const string journal = MBP_RenkoV3CheckpointPath(output, MathMax(1, InpRenkoV3HistoryDays)) + ".bricks";
+   if(previous <= 0 || latest < previous)
+   {
+      if(MBP_ReadRenkoV3Brick(journal, latest, brick))
+         SymbolData[symbolIndex].RenkoV3EntrySequence = latest;
+      return false;
+   }
+
+   const long through = MathMin(latest, previous + 32);
+   const long consumed = MBP_ReadRenkoV3Through(journal, previous, through);
+   SymbolData[symbolIndex].RenkoV3EntrySequence = consumed;
+   // Catch-up records are historical. Evaluate entries only at the live edge.
+   return consumed == latest;
+}
+
 void CheckEntrySignals(int symbolIndex)
   {   
+   if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
+      return;
    // --- FIX: CHECK HEDGE BLOCK FIRST ---
-   if(IsHedgeBlocked()) return;
+   if(IsHedgeBlocked())
+     {
+      WorkerEntryDiagnostic(symbolIndex,"hedge block");
+      return;
+     }
    
    // ==========================================================
    // --- NEW: ASYNC BRIDGE HANDSHAKE LOCK ---
    // Stop processing new signals if we are waiting on the Slave
    // ==========================================================
-   if(G_BridgePending.active || G_BridgePending.approved) return;
+   if(G_BridgePending.active || G_BridgePending.approved)
+     {
+      WorkerEntryDiagnostic(symbolIndex,"pending bridge approval");
+      return;
+     }
 
    // 1. GLOBAL COOLDOWN BLOCK
-   if(IsGlobalCooldownActive()) return;
+   if(IsGlobalCooldownActive())
+     {
+      WorkerEntryDiagnostic(symbolIndex,"global cooldown");
+      return;
+     }
 
    // 2. FORCE THROTTLE (Prevents Machine-Gun Effect)
    // Array ensures every symbol gets its own independent 2-second timer.
    static ulong lastCheckArr[100] = {0};
    if(symbolIndex < 0 || symbolIndex >= 100) return;
-   if(GetTickCount() - lastCheckArr[symbolIndex] < 2000) return;
+   if(!InpProcessSignalsPerBar && GetTickCount() - lastCheckArr[symbolIndex] < 2000) return;
    lastCheckArr[symbolIndex] = GetTickCount();
 
    // --- NEW: MAX TRADES FILTER ---
-   if(!CheckMaxOpenTrades(symbolIndex)) return;
+   if(!CheckMaxOpenTrades(symbolIndex))
+     {
+      WorkerEntryDiagnostic(symbolIndex,"open-trade limit");
+      return;
+     }
    // ------------------------------
    
   UpdateFilterStats(symbolIndex);
   
-   if(!CheckFilters(symbolIndex)) return;
+   if(!CheckFilters(symbolIndex))
+     {
+      WorkerEntryDiagnostic(symbolIndex,"configured filters");
+      return;
+     }
    
    // --- NEW: RECONCILE PREVIOUS TRADES BEFORE NEW SIGNAL ---
    ReconcileNormalTrade(symbolIndex);
    // --------------------------------------------------------
    
    if(IsBotPaused())
+     {
+      WorkerEntryDiagnostic(symbolIndex,"paused");
       return;
+     }
    string symbol = SymbolData[symbolIndex].symbol;
    
    // ==========================================================
@@ -115,7 +361,7 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
                if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, posComment))
                   continue;
                long posMagic = PositionGetInteger(POSITION_MAGIC);
-               if(!IsAppTrade(posMagic))
+               if(!IsAnyBotTrade(posMagic))
                   continue;
 
                // In MULTIBASKET mode the magic alone isn't enough — many baskets
@@ -140,7 +386,10 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
    if(!InpEnableMultiBaskets)
      {
       if(SymbolData[symbolIndex].PositionCount > 0)
-         return;
+     {
+      WorkerEntryDiagnostic(symbolIndex,"existing basket position");
+      return;
+     }
      }
    else
      {
@@ -149,10 +398,13 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
      }
    // ==========================================================
 
-// --- NEW: SPREAD CHECK ---
-   if(!CheckSpread(symbolIndex))
-      return;
-// -------------------------
+   bool spreadPass = true;
+   if(!InpLogEntrySignalDiagnostics)
+   {
+      // Keep the old fast path when detailed logging is disabled.
+      spreadPass = CheckSpread(symbolIndex,InpProcessSignalsPerBar);
+      if(!spreadPass) return;
+   }
 
 // 2. MA Logic
    bool maBuy = CheckMABuySignal(symbolIndex);
@@ -166,7 +418,9 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
 
    if(UseVWAP && RequireVWAPConfirmation)
      {
-      double price = SymbolInfoDouble(symbol, SYMBOL_BID);
+      // Compare the VWAP with the analysis feed's current bar price. External
+      // custom symbols often publish rates without a Market Watch bid/ask tick.
+      double price = GetClose(symbolIndex, 0);
       vwapBuy = CheckVWAPBuySignal(symbolIndex, price);
       vwapSell = CheckVWAPSellSignal(symbolIndex, price);
      }
@@ -183,14 +437,16 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
    // ==========================================================
    bool macroBuy  = true;
    bool macroSell = true;
+   double baseStrength = 50.0;
+   double quoteStrength = 50.0;
 
     if(UseCurrencyStrength)
    {
       string baseCurrency  = StringSubstr(symbol, 0, 3);
       string quoteCurrency = StringSubstr(symbol, 3, 3);
 
-      double baseStrength  = GetCurrencyStrength(baseCurrency);
-      double quoteStrength = GetCurrencyStrength(quoteCurrency);
+      baseStrength  = GetCurrencyStrength(baseCurrency);
+      quoteStrength = GetCurrencyStrength(quoteCurrency);
 
       // ==========================================================
       // --- NEW FAILSAFE: Bypass for Metals/Crypto or Missing Data ---
@@ -216,7 +472,20 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
    // 4. Combine Signals (Final Gatekeeper)
    bool finalBuySignal  = (maBuy && vwapBuy && adxPass && boxBuy && macroBuy);
    bool finalSellSignal = (maSell && vwapSell && adxPass && boxSell && macroSell);
-   
+
+   // Evaluate the spread gate after collecting the signal inputs so a blocked
+   // spread still leaves a complete, per-bar explanation in the Experts log.
+   if(InpLogEntrySignalDiagnostics)
+   {
+      spreadPass = CheckSpread(symbolIndex,InpProcessSignalsPerBar);
+      LogEntrySignalSnapshot(symbolIndex,maBuy,maSell,vwapBuy,vwapSell,adxPass,
+                             boxBuy,boxSell,macroBuy,macroSell,baseStrength,
+                             quoteStrength,activeDelta,spreadPass,
+                             finalBuySignal,finalSellSignal);
+   }
+   if(!spreadPass)
+      return;
+
 // 5. MASTER REVERSE LOGIC
    if(ReverseStrategy)
      {
@@ -287,7 +556,9 @@ bool CheckMABuySignal(int symbolIndex)
            }
 
          double ma[1];
-         if(CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, 0, 1, ma) < 1)
+         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
+                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         if(shift < 0 || CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, shift, 1, ma) < 1)
            {
             return false;
            }
@@ -352,7 +623,9 @@ bool CheckMASellSignal(int symbolIndex)
            }
 
          double ma[1];
-         if(CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, 0, 1, ma) < 1)
+         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
+                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         if(shift < 0 || CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, shift, 1, ma) < 1)
            {
             return false;
            }
@@ -406,7 +679,8 @@ bool CheckVWAPBuySignal(int symbolIndex, double currentPrice)
       // We compare Current Price vs Current VWAP, and Previous Close vs Current VWAP
       // (Using current VWAP for both simplifies the check and avoids history lag issues)
 
-      double prevPrice = iClose(symbol, PERIOD_CURRENT, 1);
+      double prevPrice = MBP_IsExternalCustomAnalysisSymbol(symbol) ?
+                         iClose(symbol, PERIOD_M1, 1) : iClose(symbol, PERIOD_CURRENT, 1);
       double vwapHigh = SymbolData[symbolIndex].VWAP2_High.Value;
 
       // 1. Currently Above
@@ -455,7 +729,8 @@ bool CheckVWAPSellSignal(int symbolIndex, double currentPrice)
      {
       // LOGIC: Sell if price CROSSES BELOW the Low VWAP
 
-      double prevPrice = iClose(symbol, PERIOD_CURRENT, 1);
+      double prevPrice = MBP_IsExternalCustomAnalysisSymbol(symbol) ?
+                         iClose(symbol, PERIOD_M1, 1) : iClose(symbol, PERIOD_CURRENT, 1);
       double vwapLow = SymbolData[symbolIndex].VWAP2_Low.Value;
 
       // 1. Currently Below
@@ -489,6 +764,8 @@ bool CheckVWAPSellSignal(int symbolIndex, double currentPrice)
 //+------------------------------------------------------------------+
 void CheckORReversalSignals(int symbolIndex)
   {
+   if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
+      return;
    string symbol = SymbolData[symbolIndex].symbol;
    MqlDateTime ny_time;
    ConvertToNYTime(TimeCurrent(), ny_time);
@@ -548,10 +825,10 @@ void CheckORReversalSignals(int symbolIndex)
             double range = high - low;
 
             // Check ATR Threshold
-            double atr[1];
-            if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
+            double atrValue=0.0;
+            if(GetStableATR(symbolIndex,atrValue))
               {
-               if(range >= (atr[0] * OR_ATR_Threshold))
+               if(range >= (atrValue * OR_ATR_Threshold))
                  {
                   // FIX 2: Calculate Expiry based on the BAR CLOSE time, not current time
                   datetime expiry = barCloseTime + (OR_WindowMinutes * 60);
@@ -672,7 +949,7 @@ void CheckORReversalSignals(int symbolIndex)
 //+------------------------------------------------------------------+
 //| Check Spread vs ATR Filter                                       |
 //+------------------------------------------------------------------+
-bool CheckSpread(int symbolIndex)
+bool CheckSpread(int symbolIndex, const bool forceRefresh=false)
   {
    if(MaxSpreadATR <= 0.0)
       return true; // Filter disabled
@@ -682,7 +959,7 @@ bool CheckSpread(int symbolIndex)
    static bool s_lastSpreadPass[200];
 
    long nowMs = (long)GetTickCount();
-   if(symbolIndex < 200)
+   if(symbolIndex < 200 && !forceRefresh)
      {
       int intervalMs = (InpV3_SpreadCheckMs > 0) ? InpV3_SpreadCheckMs : 1000;
       if((nowMs - s_lastSpreadCheckMs[symbolIndex]) < intervalMs)
@@ -697,17 +974,26 @@ bool CheckSpread(int symbolIndex)
    double bid = SymbolInfoDouble(execSymbol, SYMBOL_BID);
    double spread = ask - bid;
 
-   double atr[1];
-   if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) <= 0)
+   double atrValue=0.0;
+   if(!GetStableATR(symbolIndex,atrValue))
      {
-      if(symbolIndex < 200) s_lastSpreadPass[symbolIndex] = true;
-      return true;
+      // Do not cache a transient data-read failure as a real spread rejection.
+      if(symbolIndex < 200)
+        {
+         s_lastSpreadCheckMs[symbolIndex] = 0;
+         s_lastSpreadPass[symbolIndex] = false;
+        }
+      return false;
      }
 
-   double maxAllowed = atr[0] * MaxSpreadATR;
+   double maxAllowed = atrValue * MaxSpreadATR;
    bool pass = (spread <= maxAllowed);
 
-   if(symbolIndex < 200) s_lastSpreadPass[symbolIndex] = pass;
+   if(symbolIndex < 200)
+     {
+      s_lastSpreadPass[symbolIndex] = pass;
+      if(forceRefresh) s_lastSpreadCheckMs[symbolIndex] = nowMs;
+     }
    return pass;
   }
 
@@ -720,7 +1006,7 @@ bool CheckMaxOpenTrades(int symbolIndex)
    if(Filter_MaxOpenTrades <= 0) return true;
 
    int count = 0;
-   // Determine which symbol we are checking (Base Symbol handles suffixes like _Renko)
+   // Determine which symbol we are checking (base-symbol parsing handles custom suffixes).
    string checkSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    if(checkSymbol == "") checkSymbol = SymbolData[symbolIndex].symbol;
 

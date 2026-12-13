@@ -29,6 +29,16 @@ bool IsCustomTerminalSymbol(string symbol)
    return (isCustom != 0);
 }
 
+bool MBP_IsExternalCustomAnalysisSymbol(const string symbol)
+{
+   return (IsCustomTerminalSymbol(symbol) && !MBP_OwnsCustomSymbol(symbol));
+}
+
+bool MBP_IsSymbolNameSeparator(const ushort ch)
+{
+   return (ch == '_' || ch == '.' || ch == ' ' || ch == '-' || ch == '/' || ch == '\\');
+}
+
 int GetRequestedTradingSymbolMatchRank(string requestedUpper, string candidateUpper)
 {
    if(requestedUpper == "" || candidateUpper == "")
@@ -63,9 +73,10 @@ bool ResolveRequestedTradingSymbol(string requestedSymbol, string &resolvedSymbo
    if(requestedTrimmed == "")
       return false;
 
-   long exactIsCustom = 0;
-   bool hasExactInfo = SymbolInfoInteger(requestedTrimmed, SYMBOL_CUSTOM, exactIsCustom);
-   if(SymbolSelect(requestedTrimmed, true) && (!hasExactInfo || exactIsCustom == 0))
+   // Exact custom symbols are valid analysis inputs (for example a Renko
+   // symbol created by another EA). Keep the requested name intact; callers
+   // can derive the execution symbol separately with GetBaseSymbol().
+   if(SymbolSelect(requestedTrimmed, true))
      {
       resolvedSymbol = requestedTrimmed;
       return true;
@@ -81,7 +92,7 @@ bool ResolveRequestedTradingSymbol(string requestedSymbol, string &resolvedSymbo
    for(int i = 0; i < totalSymbols; i++)
      {
       string candidate = SymbolName(i, false);
-      if(candidate == "" || IsCustomTerminalSymbol(candidate))
+      if(candidate == "")
          continue;
 
       string candidateUpper = NormalizeSymbolLookupValue(candidate);
@@ -128,6 +139,93 @@ bool ResolveRequestedTradingSymbol(string requestedSymbol, string &resolvedSymbo
  */
 string GetBaseSymbol(string analysisSymbol)
 {
+   if(analysisSymbol == "")
+      return "";
+
+   // For terminal custom symbols, resolve the longest real broker symbol
+   // embedded at either end of the custom name. This supports suffixes
+   // (ETHUSD_V3, BTCUSD_ATR, EURUSD.raw_Renko) and prefixes (R_EURUSD)
+   // without hardcoding a particular external chart producer's naming scheme.
+   if(IsCustomTerminalSymbol(analysisSymbol))
+   {
+      string customUpper = NormalizeSymbolLookupValue(analysisSymbol);
+      string bestBase = "";
+      int bestLength = 0;
+      int total = SymbolsTotal(false);
+      for(int i = 0; i < total; i++)
+      {
+         string candidate = SymbolName(i, false);
+         if(candidate == "" || StringCompare(candidate, analysisSymbol, false) == 0)
+            continue;
+         bool candidateCustom = false;
+         if(!SymbolExist(candidate, candidateCustom) || candidateCustom)
+            continue;
+
+         string candidateUpper = NormalizeSymbolLookupValue(candidate);
+         int pos = StringFind(customUpper, candidateUpper);
+         while(pos >= 0)
+         {
+            int candidateLength = StringLen(candidateUpper);
+            int after = pos + candidateLength;
+            bool leftBoundary = (pos == 0 || MBP_IsSymbolNameSeparator((ushort)StringGetCharacter(customUpper, pos - 1)));
+            bool rightBoundary = (after >= StringLen(customUpper) || MBP_IsSymbolNameSeparator((ushort)StringGetCharacter(customUpper, after)));
+            if(leftBoundary && rightBoundary && candidateLength > bestLength)
+            {
+               bestBase = candidate;
+               bestLength = candidateLength;
+            }
+            pos = StringFind(customUpper, candidateUpper, pos + 1);
+         }
+      }
+      if(bestBase != "")
+         return bestBase;
+
+      // Some data providers strip the broker's own suffix from the custom
+      // symbol (for example broker ETHUSD.a becomes ETHUSD_V3). Match the
+      // longest symbol-like token in the custom name to the start of a real
+      // broker symbol, preferring the closest length when several variants
+      // share the same root.
+      string tokenizedName = customUpper;
+      StringReplace(tokenizedName, ".", "_");
+      StringReplace(tokenizedName, "-", "_");
+      StringReplace(tokenizedName, " ", "_");
+      StringReplace(tokenizedName, "/", "_");
+      StringReplace(tokenizedName, "\\", "_");
+      string nameTokens[];
+      int tokenCount = StringSplit(tokenizedName, '_', nameTokens);
+      string tokenBase = "";
+      int tokenLength = 0;
+      int tokenExtra = 2147483647;
+      for(int t = 0; t < tokenCount; t++)
+      {
+         string token = nameTokens[t];
+         int len = StringLen(token);
+         if(len < 4)
+            continue;
+         for(int i = 0; i < total; i++)
+         {
+            string candidate = SymbolName(i, false);
+            if(candidate == "")
+               continue;
+            bool candidateCustom = false;
+            if(!SymbolExist(candidate, candidateCustom) || candidateCustom)
+               continue;
+            string candidateUpper = NormalizeSymbolLookupValue(candidate);
+            if(StringFind(candidateUpper, token) != 0)
+               continue;
+            int extra = StringLen(candidateUpper) - len;
+            if(len > tokenLength || (len == tokenLength && extra < tokenExtra))
+            {
+               tokenBase = candidate;
+               tokenLength = len;
+               tokenExtra = extra;
+            }
+         }
+      }
+      if(tokenBase != "")
+         return tokenBase;
+   }
+
    string candidates[];
    string guess = "";
    

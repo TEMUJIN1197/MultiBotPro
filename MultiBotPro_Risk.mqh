@@ -7,6 +7,17 @@
 #property copyright "Copyright 2025, MetaQuotes Ltd."
 #property link      "https://discord.com/channels/929723953415589918/929723953415589920"
 
+double FixedMoneyGridVolume(double budget,double lossPerLot,double minimum,
+                           double maximum,double step)
+{
+   if(budget<=0 || lossPerLot<=0 || step<=0 || minimum<=0 || maximum<minimum)
+      return 0;
+   double limit=MathMin(budget/lossPerLot,maximum);
+   double volume=NormalizeDouble(MathFloor(limit/step+1e-10)*step,8);
+   if(volume*lossPerLot>budget+1e-8) volume=NormalizeDouble(volume-step,8);
+   return volume>=minimum ? volume : 0;
+}
+
 double CalculateGridStartLotFromRisk(string execSymbol, int symbolIndex, double entryPrice,
                                       double stopLoss, ENUM_ORDER_TYPE orderType)
   {
@@ -19,56 +30,17 @@ double CalculateGridStartLotFromRisk(string execSymbol, int symbolIndex, double 
       GridRiskType == RISK_PERCENT_BALANCE ||
       GridRiskType == RISK_FIXED_MONEY)
      {
-      double tickVal  = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE);
-      double tickSize = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_SIZE);
-
-      // When no explicit SL is provided, derive the risk distance from the
-      // grid step — the distance the price would need to move against the trade
-      // to reach the next grid level. This gives a meaningful lot size even when
-      // the user has not set a hard stop loss on grid entries.
-      if(stopLoss <= 0 && symbolIndex >= 0 && tickSize > 0 && tickVal > 0)
-        {
-         double point = SymbolInfoDouble(execSymbol, SYMBOL_POINT);
-         if(point <= 0.0) point = 1.0;
-
-         double gridDist = 0.0;
-         if(GridDistanceType == GRID_DIST_POINTS)
-           {
-            gridDist = GridDistance * point;
-           }
-         else // GRID_DIST_ATR
-           {
-            double atr[1];
-            if(symbolIndex < ArraySize(SymbolData) &&
-               CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 1, 1, atr) > 0)
-               gridDist = atr[0] * GridDistance;
-            else
-               gridDist = MinGridDistance * point;
-           }
-
-         double minDist = MinGridDistance * point;
-         if(gridDist < minDist) gridDist = minDist;
-
-         // One grid step against the direction acts as the effective SL distance
-         stopLoss = (orderType == ORDER_TYPE_BUY)
-                    ? entryPrice - gridDist
-                    : entryPrice + gridDist;
-
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " [GridRisk] No SL set — using grid step (",
-               DoubleToString(gridDist / point, 0), " pts) as effective SL distance for lot sizing.");
-        }
-
-      if(tickSize <= 0 || tickVal <= 0 || stopLoss <= 0)
-        {
-         if(GridRiskType == RISK_FIXED_MONEY && stopLoss <= 0)
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("ERROR: Grid fixed money risk: could not derive SL distance. Reverting to GridFixedLot.");
-         return lotSize;
-        }
-
-      double priceDist = MathAbs(entryPrice - stopLoss);
-      double profitPerLot = (priceDist / tickSize) * tickVal;
-      if(profitPerLot <= 0.000001)
-         return lotSize;
+      // Sizing the opening leg projects the series after its first fill (depth 1).
+      double next = NextGridPrice(symbolIndex, execSymbol, 1, entryPrice, orderType == ORDER_TYPE_BUY,true);
+      double distance = MathAbs(entryPrice - next);
+      double profitPerLot = 0.0;
+      if(next > 0 && distance > 0)
+         profitPerLot = ComputeBridgeRiskMoneyFromStop(execSymbol, orderType, entryPrice, next, 1.0);
+      if(profitPerLot <= 0 || !MathIsValidNumber(profitPerLot))
+      {
+         PrintFormat("Grid start deferred for %s: entry=%g next=%g loss/lot=%g", execSymbol, entryPrice, next, profitPerLot);
+         return 0.0;
+      }
 
       double riskAmt = 0.0;
       if(GridRiskType == RISK_FIXED_MONEY)
@@ -78,11 +50,22 @@ double CalculateGridStartLotFromRisk(string execSymbol, int symbolIndex, double 
       else
          riskAmt = AccountInfoDouble(ACCOUNT_BALANCE) * (GridRiskPercent / 100.0);
 
+      if(GridRiskType==RISK_FIXED_MONEY)
+      {
+         double minimum=SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_MIN);
+         double maximum=SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_MAX);
+         if(MaxLotSizePerTrade>0) maximum=MathMin(maximum,MaxLotSizePerTrade);
+         double volume=FixedMoneyGridVolume(riskAmt,profitPerLot,minimum,maximum,
+                                            SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_STEP));
+         PrintFormat("Grid start sizing %s: entry=%g next=%g distance=%g GridRiskMoney=%g %s loss/lot=%g broker_step=%g lots=%g projected loss=%g",
+                        execSymbol,entryPrice,next,distance,riskAmt,AccountInfoString(ACCOUNT_CURRENCY),profitPerLot,SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_STEP),volume,volume*profitPerLot);
+         return volume;
+      }
       if(riskAmt > 0.0)
          lotSize = riskAmt / profitPerLot;
 
       string typeStr = (GridRiskType == RISK_FIXED_MONEY) ? "FixedMoney" : "Percent";
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(execSymbol, " Grid ", typeStr, " Calc: Dist=", DoubleToString(priceDist, 5),
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(execSymbol, " Grid ", typeStr, " Calc: Dist=", DoubleToString(distance, 5),
             " | Val/Lot=$", DoubleToString(profitPerLot, 2),
             " | TargetRisk=$", DoubleToString(riskAmt, 2),
             " -> Lots: ", DoubleToString(lotSize, 2));
@@ -211,9 +194,8 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
                
                if(RiskType == RISK_FIXED_MONEY)
                  {
-                  // NEW: Use the direct dollar amount input
-                  // (Make sure 'RiskMoney' matches your input variable name)
-                  riskAmt = RiskMoney; 
+                  // Normal-mode fixed-money sizing uses its own budget.
+                  riskAmt = RiskMoney;
                  }
                else if(RiskType == RISK_PERCENT_EQUITY)
                  {
@@ -265,6 +247,9 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
    // FINAL NORMALIZATION
    // ==============================================================================
    
+   if(lotSize <= 0 || lotStep <= 0) return 0.0;
+   if(isGridStart && GridRiskType==RISK_FIXED_MONEY && (!UseGridLotPerEquity || GridLot_Per_Equity_Step<=0))
+      return lotSize; // Already rounded down and checked against the money budget.
    // 1. Round to nearest Broker Step (e.g., 0.01)
    lotSize = NormalizeDouble(lotSize / lotStep, 0) * lotStep;
    
@@ -299,46 +284,27 @@ double CalculateAggressiveGridLot(int symbolIndex, ENUM_ORDER_TYPE type, double 
 // ----------------------------------------------------------------
 // 1. CALCULATE BASE RECOVERY DISTANCE (ATR or POINTS)
 // ----------------------------------------------------------------
-   double baseRecovDist = 0.0;
+   double atr;
+   string source;
+   double baseRecovDist=ConfiguredGridBase(symbolIndex,execSymbol,atr,source);
+   if(baseRecovDist<=0) return 0;
+   int levelIndex=MathMax(0,SymbolData[symbolIndex].GridLevels);
+   double finalRecoveryDist=baseRecovDist*MathPow(GridAggressiveRecovMult,levelIndex);
+   if(finalRecoveryDist<=0 || !MathIsValidNumber(finalRecoveryDist)) return 0;
+   double maxPriceDistance=0.0;
+   double dailyAtr=0.0;
+   if(!GetMaxGridDistancePrice(symbolIndex,maxPriceDistance,dailyAtr))
+      return 0;
+   double minPriceDistance=MinGridDistance*point;
+   if(maxPriceDistance>0.0 && maxPriceDistance<minPriceDistance)
+      return 0;
+   finalRecoveryDist=MathMax(finalRecoveryDist,minPriceDistance);
+   if(maxPriceDistance>0.0) finalRecoveryDist=MathMin(finalRecoveryDist,maxPriceDistance);
+   PrintFormat("Grid recovery %s: base=%g unit=%s base_ATR=%g source=%s recovery_multiplier=%g level=%d cap_D1_ATR_Period=%d cap_D1_ATR=%g cap_multiple=%g cap_price_distance=%g effective_distance=%g",
+               execSymbol,GridAggressiveRecovDist,EnumToString(GridAggressiveDistType),atr,source,
+               GridAggressiveRecovMult,levelIndex,MaxGridDistanceATRPeriod,dailyAtr,
+               MaxGridDistanceDailyATR,maxPriceDistance,finalRecoveryDist);
 
-   if(GridAggressiveDistType == GRID_DIST_POINTS)
-     {
-      // Value is treated as Points (e.g., 50)
-      baseRecovDist = GridAggressiveRecovDist * point;
-     }
-   else // GRID_DIST_ATR
-     {
-      // Value is treated as Multiplier (e.g., 5.0 * ATR)
-      double atr[1];
-      // Get ATR (Shift 1 to get closed bar value for stability)
-      if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 1, 1, atr) > 0)
-        {
-         baseRecovDist = atr[0] * GridAggressiveRecovDist;
-        }
-      else
-        {
-         // Fallback if ATR fails
-         baseRecovDist = 50 * point;
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Error: ATR copy failed for Aggressive Calc. Using 50 pts fallback.");
-        }
-     }
-
-// ----------------------------------------------------------------
-// 2. APPLY LEVEL MULTIPLIER
-// Formula: Base * (Mult ^ Level)
-// ----------------------------------------------------------------
-   int levelIndex = SymbolData[symbolIndex].GridLevels; // 0-based index relative to grid adds
-   if(levelIndex < 0)
-      levelIndex = 0;
-
-   double distMult = MathPow(GridAggressiveRecovMult, levelIndex);
-   double finalRecoveryDist = baseRecovDist * distMult;
-
-// Safety clamp (Min 10 points)
-   if(finalRecoveryDist < 10 * point)
-      finalRecoveryDist = 10 * point;
-
-// ----------------------------------------------------------------
 // 3. DETERMINE TARGET PRICE (Retracement Point)
 // ----------------------------------------------------------------
    double targetPrice = 0.0;
@@ -596,14 +562,15 @@ double CalculateInitialStopLoss(int symbolIndex, ENUM_ORDER_TYPE orderType, doub
      {
       case SL_ATR:
         {
-         double atr[1];
-         if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atr) > 0)
+         double atrValue=0.0;
+         if(!GetStableATR(symbolIndex,atrValue))
            {
-            double atrValue = atr[0];
-            sl = (orderType == ORDER_TYPE_BUY) ?
-                 entryPrice - (atrValue * ATR_Multiplier) :
-                 entryPrice + (atrValue * ATR_Multiplier);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(symbol," ATR stop loss unavailable: closed-bar ATR cache is not ready; entry blocked.");
+            return 0.0;
            }
+         sl = (orderType == ORDER_TYPE_BUY) ?
+              entryPrice - (atrValue * ATR_Multiplier) :
+              entryPrice + (atrValue * ATR_Multiplier);
          break;
         }
 
@@ -840,9 +807,243 @@ void CheckGlobalLimits()
 //+------------------------------------------------------------------+
 //| Check Account Equity Limits (Profit/Loss hard stop)              |
 //+------------------------------------------------------------------+
+double GetAccountLimitSymbolFloatingPnl(const string symbol)
+{
+   string target=GetBaseSymbol(symbol);
+   double pnl=0.0;
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+      if(GetBaseSymbol(PositionGetString(POSITION_SYMBOL))!=target ||
+         !IsAppTrade(PositionGetInteger(POSITION_MAGIC))) continue;
+      pnl+=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
+   }
+   return pnl;
+}
+
+string AccountLossSymbolGV(const string symbol)
+{
+   string base=GetBaseSymbol(symbol);
+   uint hash=2166136261;
+   for(int i=0;i<StringLen(base);i++) hash=(hash^(uint)StringGetCharacter(base,i))*16777619;
+   return StringFormat("MBP_AL_%I64d_%I64d_%u",AccountInfoInteger(ACCOUNT_LOGIN),MagicNumber,hash);
+}
+
+string AccountLossSymbolResumeGV(const string symbol)
+{
+   return AccountLossSymbolGV(symbol)+"_UNTIL";
+}
+
+void StoreAccountLossSymbolResumeTime(const string symbol,const datetime resumeTime)
+{
+   string key=AccountLossSymbolResumeGV(symbol);
+   if(resumeTime>0)
+      GlobalVariableSet(key,(double)resumeTime);
+   else if(GlobalVariableCheck(key))
+      GlobalVariableDel(key);
+}
+
+bool IsAccountLossSymbolBlocked(const int symbolIndex)
+{
+   if(symbolIndex<0 || symbolIndex>=ArraySize(SymbolData)) return false;
+   if(SymbolData[symbolIndex].AccountLossBlocked) return true;
+   string key=AccountLossSymbolGV(SymbolData[symbolIndex].symbol);
+   return GlobalVariableCheck(key) && GlobalVariableGet(key)>0.5;
+}
+
+void SetAccountLossSymbolBlocked(const string symbol,const bool blocked)
+{
+   string key=AccountLossSymbolGV(symbol);
+   if(blocked) GlobalVariableSet(key,1.0);
+   else
+   {
+      if(GlobalVariableCheck(key)) GlobalVariableDel(key);
+      StoreAccountLossSymbolResumeTime(symbol,0);
+   }
+   string base=GetBaseSymbol(symbol);
+   for(int i=0;i<ArraySize(SymbolData);i++)
+      if(StringCompare(GetBaseSymbol(SymbolData[i].symbol),base,false)==0)
+         SymbolData[i].AccountLossBlocked=blocked;
+}
+
+void ResetPerSymbolAccountLossBaselines(const bool clearLossLocks=false)
+{
+   // In coordinator mode, workers consume the coordinator's shared per-symbol
+   // lock. They must never clear it during their own startup/reset sequence.
+   if(IsParallelWorkerMode()) return;
+
+   for(int i=0;i<ArraySize(SymbolData);i++)
+   {
+      bool primary=(!InpEnableMultiBaskets || SymbolData[i].IsPrimaryBasket);
+      if(!SymbolData[i].active || !primary) continue;
+
+      string lockKey=AccountLossSymbolGV(SymbolData[i].symbol);
+      string resumeKey=AccountLossSymbolResumeGV(SymbolData[i].symbol);
+      bool persistedBlocked=(GlobalVariableCheck(lockKey) && GlobalVariableGet(lockKey)>0.5);
+      datetime persistedResume=(GlobalVariableCheck(resumeKey) ? (datetime)GlobalVariableGet(resumeKey) : 0);
+      if(!clearLossLocks && (persistedBlocked || persistedResume>0))
+      {
+         SymbolData[i].AccountLossBlocked=true;
+         SymbolData[i].AccountLossResumeTime=persistedResume;
+         SymbolData[i].AccountLossBaselineReady=true;
+         SymbolData[i].AccountLossRealizedSinceBaseline=0.0;
+         bool positionsRemain=false;
+         string base=GetBaseSymbol(SymbolData[i].symbol);
+         for(int p=PositionsTotal()-1;p>=0;p--)
+         {
+            ulong ticket=PositionGetTicket(p);
+            if(ticket==0 || !PositionSelectByTicket(ticket)) continue;
+            if(GetBaseSymbol(PositionGetString(POSITION_SYMBOL))==base &&
+               IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            {
+               positionsRemain=true;
+               break;
+            }
+         }
+         SymbolData[i].AccountLossClosePending=positionsRemain;
+         SetAccountLossSymbolBlocked(SymbolData[i].symbol,true);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("[AccountLimit] %s restored persisted loss lock; close_pending=%s resume=%s",
+               SymbolData[i].symbol,positionsRemain?"true":"false",
+               persistedResume>0?TimeToString(persistedResume,TIME_DATE|TIME_MINUTES):"immediate/disabled");
+         continue;
+      }
+
+      SymbolData[i].AccountLossBaselineFloating=GetAccountLimitSymbolFloatingPnl(SymbolData[i].symbol);
+      SymbolData[i].AccountLossRealizedSinceBaseline=0.0;
+      SymbolData[i].AccountLossBaselineReady=true;
+      SymbolData[i].AccountLossBlocked=false;
+      SymbolData[i].AccountLossClosePending=false;
+      SymbolData[i].AccountLossResumeTime=0;
+      SetAccountLossSymbolBlocked(SymbolData[i].symbol,false);
+   }
+}
+
+void RecordPerSymbolAccountLossDeal(const string symbol,const double netProfit)
+{
+   int index=GetPrimarySymbolIndexByBase(symbol,true);
+   if(index<0 || index>=ArraySize(SymbolData)) return;
+   if(!SymbolData[index].AccountLossBaselineReady)
+   {
+      SymbolData[index].AccountLossBaselineFloating=GetAccountLimitSymbolFloatingPnl(symbol);
+      SymbolData[index].AccountLossRealizedSinceBaseline=0.0;
+      SymbolData[index].AccountLossBaselineReady=true;
+   }
+   SymbolData[index].AccountLossRealizedSinceBaseline+=netProfit;
+}
+
+void ResetAccountLossSymbolAfterClose(const int primaryIndex)
+{
+   string base=GetBaseSymbol(SymbolData[primaryIndex].symbol);
+   datetime now=TimeCurrent();
+   for(int i=0;i<ArraySize(SymbolData);i++)
+   {
+      if(StringCompare(GetBaseSymbol(SymbolData[i].symbol),base,false)!=0) continue;
+      SymbolData[i].AccumulatedPruningLoss=0.0;
+      SymbolData[i].AccumulatedCriticalLoss=0.0;
+      SymbolData[i].CurrentRecoveryPortion=0.0;
+      SymbolData[i].RecoveryIteration=1;
+      SymbolData[i].LastGridReset=now+10;
+      ResetGridTracking(i,true,BasketRuntimeIdForIndex(i));
+      string debtName="Debt_"+SymbolData[i].symbol;
+      if(GlobalVariableCheck(debtName)) GlobalVariableDel(debtName);
+   }
+   SymbolData[primaryIndex].AccountLossRealizedSinceBaseline=0.0;
+   SymbolData[primaryIndex].AccountLossBaselineFloating=0.0;
+   SymbolData[primaryIndex].AccountLossBaselineReady=true;
+}
+
+void CheckPerSymbolAccountLossLimits(const bool allowNewLossLocks)
+{
+   if(ReferenceEquity<=0.0) return;
+   double lossLimit=ReferenceEquity*(AccountLossLimitPct/100.0);
+   for(int i=0;i<ArraySize(SymbolData);i++)
+   {
+      if(!SymbolData[i].active || (InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)) continue;
+      string symbol=SymbolData[i].symbol;
+
+      if(SymbolData[i].AccountLossBlocked)
+      {
+         if(SymbolData[i].AccountLossClosePending)
+         {
+            string reason="Per-symbol account loss limit: "+symbol;
+            if(!CloseAllBotPositionsForSymbol(symbol,reason)) continue;
+            SymbolData[i].AccountLossClosePending=false;
+            ResetAccountLossSymbolAfterClose(i);
+            if(RestartAfterLimit && AccountLimitCooldownMinutes>0)
+               SymbolData[i].AccountLossResumeTime=TimeCurrent()+AccountLimitCooldownMinutes*60;
+            StoreAccountLossSymbolResumeTime(symbol,SymbolData[i].AccountLossResumeTime);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("[AccountLimit] %s close confirmed; symbol risk state reset. resume=%s",
+                  symbol,RestartAfterLimit ? (AccountLimitCooldownMinutes>0 ? TimeToString(SymbolData[i].AccountLossResumeTime,TIME_DATE|TIME_MINUTES) : "immediate") : "disabled");
+         }
+         if(RestartAfterLimit && !SymbolData[i].AccountLossClosePending &&
+            (SymbolData[i].AccountLossResumeTime==0 || TimeCurrent()>=SymbolData[i].AccountLossResumeTime))
+         {
+            SymbolData[i].AccountLossBlocked=false;
+            SetAccountLossSymbolBlocked(symbol,false);
+            SymbolData[i].AccountLossResumeTime=0;
+            SymbolData[i].AccountLossBaselineFloating=GetAccountLimitSymbolFloatingPnl(symbol);
+            SymbolData[i].AccountLossRealizedSinceBaseline=0.0;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print("[AccountLimit] ",symbol," per-symbol loss lock released.");
+         }
+         continue;
+      }
+
+      if(!SymbolData[i].AccountLossBaselineReady)
+      {
+         SymbolData[i].AccountLossBaselineFloating=GetAccountLimitSymbolFloatingPnl(symbol);
+         SymbolData[i].AccountLossRealizedSinceBaseline=0.0;
+         SymbolData[i].AccountLossBaselineReady=true;
+      }
+      // Always service a lock created earlier, even if the user has since
+      // disabled account limits or changed its scope. Only creating a new lock
+      // depends on the current per-symbol limit being enabled.
+      if(!allowNewLossLocks || AccountLossLimitPct<=0.0) continue;
+      double floating=GetAccountLimitSymbolFloatingPnl(symbol);
+      double netChange=SymbolData[i].AccountLossRealizedSinceBaseline+floating-
+                       SymbolData[i].AccountLossBaselineFloating;
+      if(netChange<=-lossLimit)
+      {
+         SymbolData[i].AccountLossBlocked=true;
+         SymbolData[i].AccountLossClosePending=true;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            PrintFormat("[AccountLimit] %s limit hit: symbol_change=%.2f threshold=-%.2f reference_equity=%.2f pct=%.2f%%. Closing only this symbol.",
+               symbol,netChange,lossLimit,ReferenceEquity,AccountLossLimitPct);
+         // Block every basket clone for this symbol while closures are pending.
+         SetAccountLossSymbolBlocked(symbol,true);
+         if(CloseAllBotPositionsForSymbol(symbol,"Per-symbol account loss limit: "+symbol))
+         {
+            SymbolData[i].AccountLossClosePending=false;
+            ResetAccountLossSymbolAfterClose(i);
+            if(RestartAfterLimit && AccountLimitCooldownMinutes>0)
+               SymbolData[i].AccountLossResumeTime=TimeCurrent()+AccountLimitCooldownMinutes*60;
+            StoreAccountLossSymbolResumeTime(symbol,SymbolData[i].AccountLossResumeTime);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("[AccountLimit] %s positions closed; symbol remains blocked until %s",
+                  symbol,SymbolData[i].AccountLossResumeTime>0 ?
+                  TimeToString(SymbolData[i].AccountLossResumeTime,TIME_DATE|TIME_MINUTES) :
+                  (RestartAfterLimit ? "immediate cooldown expiry" : "restart disabled"));
+         }
+      }
+   }
+}
+
 void CheckAccountEquityLimits()
 {
-   if(!UseAccountLimits || ReferenceEquity <= 0) return;
+   if(ReferenceEquity <= 0) return;
+
+   // Run lock maintenance independently of the trigger toggle/scope. This
+   // lets a persisted close-pending lock finish closing positions and lets a
+   // saved cooldown expire after reinitialization.
+   bool allowNewSymbolLossLocks=(UseAccountLimits &&
+                                AccountLossScope==ACCOUNT_LOSS_PER_SYMBOL &&
+                                AccountLossLimitPct>0.0);
+   CheckPerSymbolAccountLossLimits(allowNewSymbolLossLocks);
+
+   if(!UseAccountLimits) return;
 
    double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    
@@ -851,7 +1052,11 @@ void CheckAccountEquityLimits()
    double lossLimit    = ReferenceEquity * (1.0 - (AccountLossLimitPct / 100.0));
 
    bool hitProfit = (currentEquity >= profitTarget);
-   bool hitLoss   = (currentEquity <= lossLimit);
+   bool hitLoss   = (AccountLossScope==ACCOUNT_LOSS_ACCOUNT_WIDE && currentEquity <= lossLimit);
+
+   // The profit limit remains account-wide. Only the loss guard can be scoped
+   // independently to each symbol.
+   if(AccountLossScope==ACCOUNT_LOSS_PER_SYMBOL && !hitProfit) return;
 
    if(hitProfit || hitLoss)
    {
@@ -904,6 +1109,7 @@ void CheckAccountEquityLimits()
 
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(">>> Resetting Reference Equity to: ", DoubleToString(currentEquity, 2));
          ReferenceEquity = currentEquity; // Reset Baseline
+         ResetPerSymbolAccountLossBaselines(true);
       }
       else
       {

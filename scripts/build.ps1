@@ -28,7 +28,8 @@ try {
     New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 
     Write-Host "== MultiBotPro build wrapper =="
-    & (Join-Path $PSScriptRoot "check.ps1")
+    & (Join-Path $PSScriptRoot "check.ps1") -RetryCompile:(!$SkipMql -and !$CheckOnly)
+    if ($LASTEXITCODE -ne 0) { throw "Repository check failed." }
     if ($CheckOnly) {
         Write-Host "Check-only mode complete." -ForegroundColor Green
         return
@@ -43,7 +44,7 @@ try {
             Write-Host "[DLL] Running native build helper..."
             & $nativeBuild
         } else {
-            Write-Warning "[DLL] Native build helper not found; skipping."
+            throw "Native build helper missing. Use -SkipDll to omit the DLL build."
         }
     }
 
@@ -55,31 +56,10 @@ try {
         if ($metaEditor) {
             $compileLog = Join-Path $LogRoot "compile_current.log"
             Write-Host "[MQL] Compiling MultiBotPro.mq5..."
-            $oldMetaLogStamp = $null
-            if (Test-Path -LiteralPath $compileLog) {
-                $oldMetaLogStamp = (Get-Item -LiteralPath $compileLog).LastWriteTimeUtc
-            }
-
-            # MetaEditor is picky about include resolution. Compile from repo root with
-            # the same relative target a developer would use in the IDE.
-            & $metaEditor /compile:MultiBotPro.mq5 /log:"build\logs\compile_current.log"
-
-            $deadline = (Get-Date).AddSeconds(30)
-            while ((Get-Date) -lt $deadline) {
-                if (Test-Path -LiteralPath $compileLog) {
-                    $newMetaLogStamp = (Get-Item -LiteralPath $compileLog).LastWriteTimeUtc
-                    if ($null -eq $oldMetaLogStamp -or $newMetaLogStamp -gt $oldMetaLogStamp) {
-                        break
-                    }
-                }
-                Start-Sleep -Milliseconds 500
-            }
-            if (-not (Test-Path -LiteralPath $compileLog)) {
-                Write-Warning "[MQL] MetaEditor did not create $compileLog; compile truth could not be established."
-                $logText = ""
-            } else {
-                $logText = Get-Content -LiteralPath $compileLog -Raw -ErrorAction SilentlyContinue
-            }
+            if (Test-Path -LiteralPath $compileLog) { Remove-Item -LiteralPath $compileLog }
+            $arguments = '/compile:"' + (Join-Path $Root "MultiBotPro.mq5") + '" /log:"' + $compileLog + '"'
+            Start-Process -FilePath $metaEditor -ArgumentList $arguments -WorkingDirectory $Root -WindowStyle Hidden -Wait
+            $logText = Get-Content -LiteralPath $compileLog -Raw
             if ($logText -match "Result:\s*(\d+)\s+errors?,\s*(\d+)\s+warnings?") {
                 $compileErrors = [int]$Matches[1]
                 $compileWarnings = [int]$Matches[2]
@@ -88,10 +68,10 @@ try {
                 }
                 Write-Host "[MQL] Compile OK: $compileWarnings warning(s)."
             } else {
-                Write-Warning "[MQL] Compile completed but result line was not found in $compileLog"
+                throw "[MQL] Compile completed but result line was not found in $compileLog"
             }
         } else {
-            Write-Warning "[MQL] MetaEditor not found; skipping compile."
+            throw "MetaEditor is required unless -SkipMql is specified."
         }
     }
 
@@ -99,13 +79,10 @@ try {
         $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
         if ($pythonCmd) {
             Write-Host "[Python] Syntax checking ShadowMaster.py..."
-            try {
-                & $pythonCmd.Source -m py_compile (Join-Path $Root "PythonApp\ShadowMaster.py") (Join-Path $Root "PythonApp\init_database.py")
-            } catch {
-                Write-Warning "[Python] Syntax check could not run in this desktop session: $($_.Exception.Message)"
-            }
+            & $pythonCmd.Source -m py_compile (Join-Path $Root "PythonApp\ShadowMaster.py") (Join-Path $Root "PythonApp\init_database.py")
+            if ($LASTEXITCODE -ne 0) { throw "Python syntax check failed (exit $LASTEXITCODE)." }
         } else {
-            Write-Warning "[Python] Python not found; skipping syntax check."
+            throw "Python is required unless -SkipPython is specified."
         }
     }
 
@@ -115,7 +92,7 @@ try {
             Write-Host "[Installer] Running existing installer build script..."
             & $installerScript
         } else {
-            Write-Warning "[Installer] build_installer.ps1 not found; skipping."
+            throw "Installer build script missing. Use -SkipInstaller to omit packaging."
         }
     }
 

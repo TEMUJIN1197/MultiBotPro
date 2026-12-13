@@ -43,6 +43,9 @@ void MirrorBasketStateToSymbol(int symbolIndex, SBasketState* basketState)
    SymbolData[symbolIndex].GridInTrailing = basketState.GridInTrailing;
    SymbolData[symbolIndex].GridInStacking = basketState.GridInStacking;
    SymbolData[symbolIndex].GridBasketStopLoss = basketState.GridBasketStopLoss;
+   SymbolData[symbolIndex].GridBasketBaseLot = basketState.GridBasketBaseLot;
+   SymbolData[symbolIndex].LastStackEntryPrice = basketState.LastStackEntryPrice;
+   SymbolData[symbolIndex].LastStackSpacingLogMs = basketState.LastStackSpacingLogMs;
    SymbolData[symbolIndex].PendingTrailSL = basketState.PendingTrailSL;
    SymbolData[symbolIndex].HasPendingTrail = basketState.HasPendingTrail;
    SymbolData[symbolIndex].GridStackLevels = basketState.GridStackLevels;
@@ -73,6 +76,9 @@ void MirrorSymbolToBasketState(int symbolIndex, SBasketState* basketState)
    basketState.GridInTrailing = SymbolData[symbolIndex].GridInTrailing;
    basketState.GridInStacking = SymbolData[symbolIndex].GridInStacking;
    basketState.GridBasketStopLoss = SymbolData[symbolIndex].GridBasketStopLoss;
+   basketState.GridBasketBaseLot = SymbolData[symbolIndex].GridBasketBaseLot;
+   basketState.LastStackEntryPrice = SymbolData[symbolIndex].LastStackEntryPrice;
+   basketState.LastStackSpacingLogMs = SymbolData[symbolIndex].LastStackSpacingLogMs;
    basketState.PendingTrailSL = SymbolData[symbolIndex].PendingTrailSL;
    basketState.HasPendingTrail = SymbolData[symbolIndex].HasPendingTrail;
    basketState.GridStackLevels = SymbolData[symbolIndex].GridStackLevels;

@@ -73,6 +73,11 @@ public:
       // heavier management work later in this timer pass.
       PublishHeartbeats(coordinatorMode);
 
+      // Start click-originated commands before account synchronization,
+      // message draining, or chart maintenance. Close/reset work is phased
+      // through the timer lane, so command acknowledgement stays lightweight.
+      ConsumeUiCommands();
+
       // Drain worker IPC before heavier account/chart/UI work so the bounded
       // queue cannot fill during long coordinator management passes.
       if(coordinatorMode)
@@ -80,27 +85,29 @@ public:
 
       if(!m_systemState || !m_riskEngine) return;
 
-      // Sync system state with current account
+      // Advance reset/close control work before account synchronization,
+      // dashboard rendering, and chart housekeeping so button actions get
+      // the earliest timer slice after command intake.
+      ProcessTradeControl();
+
+      // Sync system state with current account after urgent UI control work.
       if(ShouldRun(m_lastAccountSyncMs, timerNowMs, 500))
          SyncAccountState();
 
-      // Consume UI commands
-      ConsumeUiCommands();
-
       // Manage coordinator-specific logic
-      if(coordinatorMode && ShouldRun(m_lastCoordinatorManageMs, timerNowMs, 1000))
+      if(coordinatorMode && !MasterIsUiPriorityWindowActive() &&
+         ShouldRun(m_lastCoordinatorManageMs, timerNowMs, 1000))
       {
          ManageCoordinatorMode();
       }
 
       // Dashboard UI management
-      uint dashboardCadenceMs = MasterIsUiPriorityWindowActive() ? 50 : 75;
+      uint dashboardCadenceMs = MasterIsUiPriorityWindowActive() ? 125 : 200;
       if(ShouldRun(m_lastDashboardUiMs, timerNowMs, dashboardCadenceMs))
          ManageDashboardUi(workerMode);
 
-      // Trade control and processing
-      ProcessTradeControl();
-      if(ShouldRun(m_lastBridgeProcessMs, timerNowMs, 250))
+      // Bridge processing
+      if(ShouldRun(m_lastBridgeProcessMs, timerNowMs, 500))
          ProcessBridgeRequests();
 
       // Periodic maintenance
@@ -240,7 +247,7 @@ private:
                                       (ShowManualSection || ShowTradeList || Panel_IsModifying || MQLInfoInteger(MQL_TESTER)));
       bool uiPriorityActive = MasterIsUiPriorityWindowActive() || shouldManageDashboardUi;
 
-      if(ShowDashboard && !IsDragging && !G_DashboardDragArmed)
+      if(DashboardEnabledForThisChart() && !IsDragging && !G_DashboardDragArmed)
       {
          if(workerMode)
          {
@@ -301,12 +308,8 @@ private:
 
    void ProcessSyntheticPump(ulong timerNowMs, bool coordinatorMode)
    {
-      if(coordinatorMode) return;
-
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
-      int configuredPumpMs = MBP_IsRenkoDataMode(InpDataMode)
-                             ? InpRenkoLivePoolMs
-                             : InpSyntheticPumpIntervalMs;
+      int configuredPumpMs = InpSyntheticPumpIntervalMs;
       uint syntheticPumpIntervalMs = (configuredPumpMs <= 0) ? 0 : (uint)configuredPumpMs;
       uint effectivePumpIntervalMs = syntheticPumpIntervalMs;
 
@@ -385,7 +388,8 @@ private:
       if(MQLInfoInteger(MQL_TESTER) && !workerMode)
          MasterPollDashboardButtons();
 
-      if(ForceTimerExecution && !MasterIsUiPriorityWindowActive() && !coordinatorMode)
+      const bool renko = MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3;
+      if((ForceTimerExecution || renko) && !MasterIsUiPriorityWindowActive() && !coordinatorMode)
          Master_OnTick();
    }
 
@@ -481,7 +485,10 @@ private:
                                       queuedCommand == MBP_UI_CMD_SETTINGS_SCALE_UP ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_SCALE_DOWN ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_MODE_NEXT ||
-                                      queuedCommand == MBP_UI_CMD_SETTINGS_APPLY_MODE);
+                                      queuedCommand == MBP_UI_CMD_SETTINGS_APPLY_MODE ||
+                                      queuedCommand == MBP_UI_CMD_MASTER_RESET ||
+                                      queuedCommand == MBP_UI_CMD_CLOSE_ALL ||
+                                      queuedCommand == MBP_UI_CMD_CLOSE_SYMBOL);
 
          if(!MQLInfoInteger(MQL_TESTER) && isImmediateUiCommand)
          {
@@ -710,7 +717,7 @@ private:
 
    bool IsDashboardDragHandlePoint(const int mouseX, const int mouseY)
    {
-      if(!ShowDashboard || ObjectFind(0, "Dash_BG") < 0)
+      if(!DashboardEnabledForThisChart() || ObjectFind(0, "Dash_BG") < 0)
          return false;
 
       int width = GetDashboardWidth();
@@ -732,20 +739,25 @@ private:
       {
          if(IsDragging || G_DashboardDragArmed)
          {
+            if(IsDragging)
+            {
+               DashboardX = MathMax(0, mouseX - DragInteractionX);
+               DashboardY = MathMax(0, mouseY - DragInteractionY);
+            }
             IsDragging = false;
             G_DashboardDragArmed = false;
             DragInteractionX = 0;
             DragInteractionY = 0;
             ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
-            if(!InpLiveDragging)
-               MoveDashboard(DashboardX, DashboardY);
+            MoveDashboard(DashboardX, DashboardY);
+            SyncDashboardHeartbeatLayout();
             SaveFastChartSwitchDashboardState();
             ChartRedraw(0);
          }
          return;
       }
 
-      if(!ShowDashboard || (DashboardCollapsed && ObjectFind(0, "Dash_BG") < 0))
+      if(!DashboardEnabledForThisChart() || (DashboardCollapsed && ObjectFind(0, "Dash_BG") < 0))
          return;
 
       if(!IsDragging)
@@ -769,11 +781,14 @@ private:
 
       DashboardX = newX;
       DashboardY = newY;
+      static ulong lastPaintMs = 0;
+      ulong now = GetTickCount64();
+      if(now - lastPaintMs < 16) return;
+      lastPaintMs = now;
       if(InpLiveDragging)
          MoveDashboard(DashboardX, DashboardY);
       else
          MoveDashboardFrameOnly(DashboardX, DashboardY);
-      SyncDashboardHeartbeatLayout();
       G_MasterUiPriorityUntilMs = GetTickCount() + 500;
    }
 

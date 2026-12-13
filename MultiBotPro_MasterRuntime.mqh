@@ -25,34 +25,108 @@ static string  G_ShadowMasterStatus = "";
 
 bool MBP_IsSyntheticChartMode(ENUM_MBP_CHART_MODE mode)
 {
-   return (mode == MBP_CHART_RENKO ||
-           mode == MBP_CHART_HEIKEN_RENKO ||
-           mode == MBP_CHART_HEIKEN_ASHI ||
-           mode == MBP_CHART_CUSTOM_TIME);
+   return (mode == MBP_CHART_HEIKEN_ASHI ||
+           mode == MBP_CHART_CUSTOM_TIME || mode == MBP_CHART_RENKO_V3);
 }
 
 string MBP_ResolveDataModeSuffix(const ENUM_MBP_DATA_MODE mode)
 {
    switch(mode)
    {
-      case MBP_DATA_RENKO:         return InpRenkoSuffix;
-      case MBP_DATA_MEDIAN_RENKO:  return InpMedianRenkoSuffix;
-      case MBP_DATA_TURBO_RENKO:   return InpTurboRenkoSuffix;
-      case MBP_DATA_HYBRID_RENKO:  return InpHybridRenkoSuffix;
-      case MBP_DATA_HEIKEN_RENKO:  return InpHeikenRenkoSuffix;
       case MBP_DATA_HEIKEN_ASHI:   return InpHeikenAshiSuffix;
       case MBP_DATA_CUSTOM_TIME:   return InpCustomTimeSuffix;
+      case MBP_DATA_RENKO_V3:      return "V3";
       default:                     return "";
    }
 }
 
 string ResolveSyntheticChartSymbolName(string baseSymbol, ENUM_MBP_DATA_MODE mode)
 {
+   if(mode == MBP_DATA_RENKO_V3)
+      return MBP_RenkoV3OutputSymbol(baseSymbol);
    string suffix = MBP_ResolveDataModeSuffix(mode);
    if(suffix != "" && StringSubstr(suffix, 0, 1) != "_" && StringSubstr(suffix, 0, 1) != ".")
       suffix = "_" + suffix;
 
-   return (suffix == "") ? (baseSymbol + "_Custom") : (baseSymbol + suffix);
+   return MBP_TerminalScopedCustomSymbolName(baseSymbol, suffix);
+}
+
+void MBP_DeselectTerminalTaggedCustomSymbols(const string baseSymbol, const string suffix)
+{
+   string normalizedSuffix = suffix;
+   if(normalizedSuffix == "") normalizedSuffix = "_Custom";
+   else if(StringSubstr(normalizedSuffix, 0, 1) != "_" && StringSubstr(normalizedSuffix, 0, 1) != ".")
+      normalizedSuffix = "_" + normalizedSuffix;
+   string taggedPrefix = baseSymbol + normalizedSuffix + "_T";
+   int total = SymbolsTotal(true);
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string oldName = SymbolName(i, true);
+      if(StringFind(oldName, taggedPrefix) != 0 ||
+         (StringLen(oldName) != StringLen(taggedPrefix) + 8 && StringLen(oldName) != StringLen(taggedPrefix) + 7) ||
+         !SymbolInfoInteger(oldName, SYMBOL_CUSTOM))
+         continue;
+      bool legacyTag = true;
+      for(int c = StringLen(taggedPrefix); c < StringLen(oldName); c++)
+      {
+         ushort ch = StringGetCharacter(oldName, c);
+         if(!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z')))
+         {
+            legacyTag = false;
+            break;
+         }
+      }
+      if(!legacyTag)
+         continue;
+      if(StringFind(SymbolInfoString(oldName, SYMBOL_PATH), "SynaptixPrime") < 0)
+         continue;
+      bool chartOpen = false;
+      for(long chartId = ChartFirst(); chartId >= 0; chartId = ChartNext(chartId))
+      {
+         if(StringCompare(ChartSymbol(chartId), oldName, false) == 0)
+         {
+            chartOpen = true;
+            break;
+         }
+      }
+      if(chartOpen)
+         continue; // Existing tagged charts remain usable until the user closes them.
+      if(SymbolSelect(oldName, false) && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[ChartIsolation] Removed terminal-tagged custom symbol from Market Watch: ", oldName,
+               "; terminal separation now uses custom-symbol group ", MBP_TerminalCustomSymbolGroup());
+   }
+}
+
+void MBP_DeselectForeignTerminalCustomSymbols()
+{
+   const string productGroupRoot = "SynaptixPrime";
+   string currentGroup = MBP_TerminalCustomSymbolGroup();
+   for(int i = SymbolsTotal(true) - 1; i >= 0; i--)
+   {
+      string name = SymbolName(i, true);
+      if(!SymbolInfoInteger(name, SYMBOL_CUSTOM))
+         continue;
+      string path = SymbolInfoString(name, SYMBOL_PATH);
+      bool belongsToProduct = (StringCompare(path, productGroupRoot, false) == 0 ||
+                               StringFind(path, productGroupRoot + "\\") == 0);
+      if(!belongsToProduct || MBP_OwnsCustomSymbol(name))
+         continue;
+
+      bool chartOpen = false;
+      for(long chartId = ChartFirst(); chartId >= 0; chartId = ChartNext(chartId))
+      {
+         if(StringCompare(ChartSymbol(chartId), name, false) == 0)
+         {
+            chartOpen = true;
+            break;
+         }
+      }
+      if(chartOpen)
+         continue;
+      if(SymbolSelect(name, false) && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[ChartIsolation] Removed custom symbol from another terminal namespace: ",
+               name, " path=", path, " current_group=", currentGroup);
+   }
 }
 
 bool MBP_InitFactoryForDataMode(CChartFactory &factory, const string baseSym, const ENUM_MBP_DATA_MODE dataMode)
@@ -61,71 +135,20 @@ bool MBP_InitFactoryForDataMode(CChartFactory &factory, const string baseSym, co
    if(!MBP_IsSyntheticChartMode(chartMode))
       return false;
 
-   ENUM_MBP_RENKO_FAMILY renkoFamily = MBP_DataModeToRenkoFamily(dataMode);
-   double openOffsetPct = MathAbs(InpRenkoOpenOffsetPct) / 100.0;
-   double reversalShadowPct = MathMax(0.01, MathAbs(InpRenkoReversalShadowPct) / 100.0);
-   double reversalPct = MathMax(1.0, MathAbs(InpRenkoReversalPct) / 100.0);
-
-   switch(dataMode)
-   {
-      case MBP_DATA_RENKO:
-         renkoFamily = MBP_RENKO_CLASSIC;
-         openOffsetPct = 0.0;
-         reversalShadowPct = 1.0;
-         reversalPct = 2.0;
-         break;
-      case MBP_DATA_MEDIAN_RENKO:
-         renkoFamily = MBP_RENKO_MEDIAN;
-         if(openOffsetPct <= 0.0) openOffsetPct = 0.50;
-         if(reversalShadowPct <= 0.01) reversalShadowPct = 0.50;
-         if(reversalPct <= 1.0) reversalPct = 1.50;
-         break;
-      case MBP_DATA_TURBO_RENKO:
-         renkoFamily = MBP_RENKO_TURBO;
-         openOffsetPct = 0.75;
-         reversalShadowPct = 0.75;
-         reversalPct = 1.50;
-         break;
-      case MBP_DATA_HYBRID_RENKO:
-         renkoFamily = MBP_RENKO_HYBRID;
-         openOffsetPct = 0.75;
-         reversalShadowPct = 0.50;
-         reversalPct = 1.50;
-         break;
-      default:
-         break;
-   }
+   MBP_DeselectTerminalTaggedCustomSymbols(baseSym, MBP_ResolveDataModeSuffix(dataMode));
 
    switch(chartMode)
    {
-      case MBP_CHART_RENKO:
-         factory.Init(baseSym, chartMode, MBP_ResolveDataModeSuffix(dataMode),
-                      InpRenkoBlockMode, InpRenkoBlockValue,
-                      InpRenkoATRTimeframe, InpRenkoATRPeriod, InpRenkoShowWicks,
-                      InpRenkoAdaptiveATR, InpRenkoATRRefreshMs, InpRenkoStartMode,
-                      InpRenkoHistType, InpRenkoHistoryDays, InpRenkoFixedDate,
-                      InpRenkoForceRebuild, renkoFamily, openOffsetPct,
-                      reversalShadowPct, reversalPct, InpRenkoApplyOffsetToFirstBar,
-                      InpRenkoOffsetDigits, InpRenkoResetOpenOnNewDay,
-                      InpRenkoLiveStyle, InpRenkoLivePoolMs);
-         return true;
-      case MBP_CHART_HEIKEN_RENKO:
-         factory.Init(baseSym, chartMode, MBP_ResolveDataModeSuffix(dataMode),
-                      BLOCK_MODE_POINTS, InpHeikenRenkoPoints,
-                      PERIOD_D1, 14, false, true, 250, MODE_DAYS_BACK,
-                      DATA_M1, InpHeikenRenkoHistoryDays, 0, false);
-         return true;
       case MBP_CHART_HEIKEN_ASHI:
          factory.Init(baseSym, chartMode, MBP_ResolveDataModeSuffix(dataMode),
-                      BLOCK_MODE_POINTS, 0,
-                      PERIOD_D1, 14, false, true, 250, MODE_DAYS_BACK,
-                      DATA_M1, InpHeikenAshiHistoryDays, 0, false);
+                      0, InpHeikenAshiHistoryDays);
          return true;
       case MBP_CHART_CUSTOM_TIME:
          factory.Init(baseSym, chartMode, MBP_ResolveDataModeSuffix(dataMode),
-                      BLOCK_MODE_POINTS, InpCustomTimeSeconds,
-                      PERIOD_D1, 14, false, true, 250, MODE_DAYS_BACK,
-                      DATA_M1, InpCustomTimeHistoryDays, 0, false);
+                      InpCustomTimeSeconds, InpCustomTimeHistoryDays);
+         return true;
+      case MBP_CHART_RENKO_V3:
+         factory.Init(baseSym, chartMode, "V3", 0, InpRenkoV3HistoryDays);
          return true;
       default:
          return false;
@@ -146,10 +169,7 @@ CChartFactory *GetStartupFactoryForMode(const int symbolIndex, const ENUM_MBP_DA
          continue;
       if(factory.GetChartType() != MBP_DataModeToChartMode(requestedMode))
          continue;
-      if(factory.GetChartType() == MBP_CHART_RENKO &&
-         factory.GetRenkoFamily() != MBP_DataModeToRenkoFamily(requestedMode))
-         continue;
-      if(factory.GetChartType() == MBP_CHART_RENKO || factory.GetChartType() == MBP_DataModeToChartMode(requestedMode))
+      if(factory.GetChartType() == MBP_DataModeToChartMode(requestedMode))
          return factory;
    }
 
@@ -261,6 +281,7 @@ bool EnsureAssociatedChartVisibleForSymbol(const int symbolIndex,
          return false;
 
       ApplyChartStyles(chartID);
+      factory.DrawVisuals(0);
       ChartRedraw(chartID);
       ScheduleMasterHostVisibilityHeal();
       RestoreMasterHostChartFocus();
@@ -400,7 +421,12 @@ void BatchPrepareSyntheticCharts(const ENUM_MBP_DATA_MODE requestedMode)
 
       if(factory.PrepareStartup(1, 1, shouldOpenDedicatedChart))
       {
-         if(shouldOpenDedicatedChart)
+         if(factory.IsHistoryPending())
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print("[MasterRuntime] History warm-up pending for ", factory.GetCustomSymbol(), ".");
+         }
+         else if(shouldOpenDedicatedChart)
          {
             openedVisibleChart = true;
             if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print("[MasterRuntime] Synthetic startup ready for ", factory.GetCustomSymbol(), ".");
@@ -421,10 +447,8 @@ void BatchPrepareSyntheticCharts(const ENUM_MBP_DATA_MODE requestedMode)
 
 bool WorkerShouldOpenDedicatedSyntheticChart(const string baseSymbol)
 {
-   if(!IsParallelWorkerMode())
-      return true;
-
-   return true;
+   // Only the worker launcher opens coordinator V3 charts, after warm-up.
+   return !(IsParallelCoordinatorMode() && MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3);
 }
 
 bool PrepareSymbolStartupChart(int symbolIndex, ENUM_MBP_DATA_MODE requestedMode, string &analysisSymbol)
@@ -453,15 +477,11 @@ bool PrepareSymbolStartupChart(int symbolIndex, ENUM_MBP_DATA_MODE requestedMode
    {
       string previousWorkerHeartbeatState = G_WorkerHeartbeatStateOverride;
       bool publishBuildingHeartbeat = (IsParallelWorkerMode() &&
-                                       (requestedMode == MBP_DATA_RENKO ||
-                                        requestedMode == MBP_DATA_MEDIAN_RENKO ||
-                                        requestedMode == MBP_DATA_TURBO_RENKO ||
-                                        requestedMode == MBP_DATA_HYBRID_RENKO ||
-                                        requestedMode == MBP_DATA_HEIKEN_RENKO));
+                                       MBP_IsSyntheticDataMode(requestedMode));
       if(publishBuildingHeartbeat)
       {
-         G_WorkerHeartbeatStateOverride = "BUILDING_RENKO";
-         MasterPublishWorkerHeartbeatState("BUILDING_RENKO", true);
+         G_WorkerHeartbeatStateOverride = "BUILDING_CUSTOM_CHART";
+         MasterPublishWorkerHeartbeatState("BUILDING_CUSTOM_CHART", true);
       }
 
       if(factory.PrepareStartup(1, 1, shouldOpenDedicatedChart))
@@ -523,9 +543,6 @@ int MBP_RuntimeTickBatchLimit()
 
 int MBP_ProcessSyntheticTickBatch(const int symbolIndex, const MqlTick &ticks[])
 {
-   if(IsParallelCoordinatorMode())
-      return 0;
-
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
       return 0;
    if(CheckPointer(SymbolData[symbolIndex].ChartFactories) == POINTER_INVALID)
@@ -575,7 +592,11 @@ int MBP_ProcessSyntheticTickBatch(const int symbolIndex, const MqlTick &ticks[])
    {
       CChartFactory *factory = (CChartFactory*)SymbolData[symbolIndex].ChartFactories.At(j);
       if(CheckPointer(factory) != POINTER_INVALID)
+      {
+         if(factory.IsHistoryPending())
+            continue;
          factory.ProcessTickBatch(ticks, firstProcessIndex, processed);
+      }
    }
 
    SymbolData[symbolIndex].LastProcessedSourceTickMsc = finalCursorMsc;
@@ -586,9 +607,6 @@ int MBP_ProcessSyntheticTickBatch(const int symbolIndex, const MqlTick &ticks[])
 
 void MasterServiceSyntheticSymbol(const int symbolIndex, const bool withHeartbeat)
 {
-   if(IsParallelCoordinatorMode())
-      return;
-
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
       return;
    if(!SymbolData[symbolIndex].active)
@@ -596,10 +614,38 @@ void MasterServiceSyntheticSymbol(const int symbolIndex, const bool withHeartbea
    if(CheckPointer(SymbolData[symbolIndex].ChartFactories) == POINTER_INVALID)
       return;
 
+   // The Renko reader owns its source cursor, including same-millisecond
+   // ordinals. Avoid copying the same broker ticks through the legacy pump.
+   if(SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3)
+   {
+      CChartFactory *renko = GetStartupFactoryForMode(symbolIndex, MBP_DATA_RENKO_V3);
+      if(withHeartbeat && CheckPointer(renko) != POINTER_INVALID)
+         renko.ProcessTimer();
+      return;
+   }
+
    string baseSym = GetManagedBaseSymbol(symbolIndex);
    if(baseSym == "")
       baseSym = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    if(baseSym == "")
+      return;
+
+   // Allow each DLL's independent history worker to finish before advancing
+   // that symbol's live tick cursor. This preserves strict history/live order
+   // while every symbol's history is transformed concurrently in the DLL.
+   MqlTick emptyPollTick;
+   ZeroMemory(emptyPollTick);
+   bool historyStillPending = false;
+   for(int j = 0; j < SymbolData[symbolIndex].ChartFactories.Total(); j++)
+   {
+      CChartFactory *factory = (CChartFactory*)SymbolData[symbolIndex].ChartFactories.At(j);
+      if(CheckPointer(factory) == POINTER_INVALID || !factory.IsHistoryPending())
+         continue;
+      factory.ProcessTimer(emptyPollTick, false);
+      if(factory.IsHistoryPending())
+         historyStillPending = true;
+   }
+   if(historyStillPending)
       return;
 
    MqlTick heartbeatTick;
@@ -689,14 +735,13 @@ void ShutdownMasterAnalysisEngine()
 //+------------------------------------------------------------------+
 void MasterPumpRuntimeServices()
 {
-   if(IsParallelCoordinatorMode())
-      return;
-
    int total = ArraySize(SymbolData);
    if(total <= 0)
       return;
 
-   int budget = MasterIsUiPriorityWindowActive() ? 1 : MathMin(4, total);
+   // Each Renko V3 symbol has an independent DLL engine. Feed more of those
+   // async queues per pass; keep UI interaction on a one-symbol slice.
+   int budget = MasterIsUiPriorityWindowActive() ? 1 : MathMin(8, total);
    for(int step = 0; step < budget; step++)
    {
       int index = (G_RuntimePumpCursor + step) % total;
@@ -710,16 +755,10 @@ void MasterPumpRuntimeServices()
 //+------------------------------------------------------------------+
 void MasterPumpTimerServices()
 {
-   if(IsParallelCoordinatorMode())
-   {
-      MaintainMasterHostChartVisibility();
-      return;
-   }
-
    int total = ArraySize(SymbolData);
    if(total > 0)
    {
-      int budget = MasterIsUiPriorityWindowActive() ? 1 : MathMin(4, total);
+      int budget = MasterIsUiPriorityWindowActive() ? 1 : MathMin(8, total);
       for(int step = 0; step < budget; step++)
       {
          int index = (G_TimerPumpCursor + step) % total;
@@ -823,14 +862,11 @@ void ShutdownMasterRuntime()
 
 int Master_OnInit_Runtime()
 {
-   // Worker charts are execution-only children of a coordinator. They must
-   // never enter the standalone/coordinator master initializer.
-   if(IsParallelWorkerMode())
-      return INIT_SUCCEEDED;
-
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Initializing Master Runtime...");
+   if(!IsParallelWorkerMode() && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      Print(EmojiBrain(), " Initializing Master Runtime...");
    G_MasterHostChartID = ChartID();
-   ScheduleMasterHostVisibilityHeal(10000);
+   if(!IsParallelWorkerMode())
+      ScheduleMasterHostVisibilityHeal(10000);
    
    Bundle_SetupEnvironment();
    
@@ -841,6 +877,8 @@ int Master_OnInit_Runtime()
    
    if(GlobalVariableCheck(InpHedgeChannel + "_COOLDOWN_TIMER"))
       G_MasterStopTradingUntil = (ulong)GlobalVariableGet(InpHedgeChannel + "_COOLDOWN_TIMER");
+
+   MBP_DeselectForeignTerminalCustomSymbols();
 
    for(int i = 0; i < ArraySize(SymbolData); i++)
    {
@@ -861,11 +899,17 @@ int Master_OnInit_Runtime()
       ENUM_MBP_DATA_MODE activeDataMode = SymbolData[i].DataMode;
       bool prepareOnlyActiveMode = MBP_IsSyntheticDataMode(activeDataMode);
 
-      if(!IsParallelCoordinatorMode() && prepareOnlyActiveMode)
+      // V3 has one producer per symbol in the coordinator or standalone EA.
+      // Worker factories consume the published series without rebuilding it.
+      bool workerOwnsSymbol = (!IsParallelWorkerMode() || MBP_RuntimeWorkerOwnsSymbol(baseSym));
+      bool coordinatorProduces = activeDataMode == MBP_DATA_RENKO_V3;
+      if(prepareOnlyActiveMode && (!IsParallelCoordinatorMode() || coordinatorProduces) && workerOwnsSymbol)
       {
          CChartFactory *f = new CChartFactory();
          if(MBP_InitFactoryForDataMode(f, baseSym, activeDataMode))
          {
+            if(IsParallelWorkerMode() && activeDataMode == MBP_DATA_RENKO_V3)
+               f.EnsureStartupShell(1, false);
             SymbolData[i].ChartFactories.Add(f);
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("[MasterRuntime] Startup factory created for ", baseSym, " in mode ", MBP_DataModeToText(activeDataMode), ".");
          }
@@ -882,7 +926,8 @@ int Master_OnInit_Runtime()
    }
 
    ENUM_MBP_DATA_MODE effectiveMode = MBP_EffectiveDataMode();
-   if(MBP_IsSyntheticDataMode(effectiveMode) && !IsParallelCoordinatorMode())
+   if(MBP_IsSyntheticDataMode(effectiveMode) &&
+      (!IsParallelCoordinatorMode() || effectiveMode == MBP_DATA_RENKO_V3))
    {
       BatchOpenSyntheticChartWindows(effectiveMode);
       BatchPrepareSyntheticCharts(effectiveMode);

@@ -1,111 +1,243 @@
 #ifndef __MULTIBOTPRO_CHARTFACTORY_MQH__
 #define __MULTIBOTPRO_CHARTFACTORY_MQH__
 
-//+------------------------------------------------------------------+
-//|                                     MultiBotPro_ChartFactory.mqh |
-//+------------------------------------------------------------------+
 #include "MultiBotPro_Defines.mqh"
-#include "MultiBotPro_Renko.mqh"
-#include "MultiBotPro_HeikenRenko.mqh"
 #include "MultiBotPro_HeikenAshi.mqh"
 #include "MultiBotPro_CustomTime.mqh"
+#include "MultiBotPro_RenkoV3Engine.mqh"
 
 class CChartFactory : public CObject
 {
 private:
-   string               m_symbol;
-   string               m_customSymbol;
-   ENUM_MBP_CHART_MODE  m_chartType;
-   ENUM_MBP_RENKO_FAMILY m_renkoFamily;
-   int                  m_historyDays;
-   long                 m_chartID;
-   bool                 m_isPrepared;
-   
-   CRenkoEngine         m_renko;
-   CHeikenRenkoEngine   m_heikenRenko;
-   CHeikenAshiEngine    m_heikenAshi;
-   CCustomTimeEngine    m_customTime;
+   string              m_symbol;
+   string              m_customSymbol;
+   ENUM_MBP_CHART_MODE m_chartType;
+   int                 m_historyDays;
+   long                m_chartID;
+   bool                m_isPrepared;
+   CHeikenAshiEngine   m_heikenAshi;
+   CCustomTimeEngine   m_customTime;
+   CRenkoV3Engine      m_renko;
+   bool                m_externalRenko;
+   ulong               m_lastLevels;
+   string              m_levelsSignature;
+
+   void Level(const string key, const double price, const color ink,
+              const string caption, const string tooltip)
+   {
+      if(price <= 0) return;
+      string name = "SP.V3.Live." + key;
+      if(ObjectFind(m_chartID, name) < 0)
+         ObjectCreate(m_chartID, name, OBJ_HLINE, 0, 0, price);
+      ObjectSetDouble(m_chartID, name, OBJPROP_PRICE, price);
+      ObjectSetInteger(m_chartID, name, OBJPROP_COLOR, ink);
+      ObjectSetInteger(m_chartID, name, OBJPROP_STYLE, STYLE_DASH);
+      ObjectSetInteger(m_chartID, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_HIDDEN, false);
+      ObjectSetString(m_chartID, name, OBJPROP_TOOLTIP, tooltip);
+   }
+
+   void SyncBrokerLevels()
+   {
+      if(m_chartID <= 0 || ChartSymbol(m_chartID) != m_customSymbol)
+         m_chartID = FindChartBySymbol(m_customSymbol);
+      if(m_chartID <= 0 || GetTickCount64() - m_lastLevels < 1000) return;
+      m_lastLevels = GetTickCount64();
+      if(ChartSymbol(m_chartID) != m_customSymbol) return;
+      string signature = IntegerToString(m_chartID);
+      for(int i = PositionsTotal()-1; i >= 0; --i)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != m_symbol) continue;
+         signature += StringFormat("|%I64u:%.10f:%.10f:%.10f", ticket,
+              PositionGetDouble(POSITION_PRICE_OPEN), PositionGetDouble(POSITION_SL), PositionGetDouble(POSITION_TP));
+      }
+      if(signature == m_levelsSignature) return;
+      m_levelsSignature = signature;
+      ChartSetInteger(m_chartID, CHART_SHOW_BID_LINE, true);
+      ChartSetInteger(m_chartID, CHART_SHOW_ASK_LINE, true);
+      ChartSetInteger(m_chartID, CHART_MODE, CHART_CANDLES);
+      ObjectsDeleteAll(m_chartID, "SP.V3.Live.");
+      for(int i = PositionsTotal()-1; i >= 0; --i)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != m_symbol) continue;
+         string key = IntegerToString((long)ticket);
+         bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+         double volume = PositionGetDouble(POSITION_VOLUME);
+         double open = PositionGetDouble(POSITION_PRICE_OPEN);
+         double sl = PositionGetDouble(POSITION_SL);
+         double tp = PositionGetDouble(POSITION_TP);
+         string direction = buy ? "BUY" : "SELL";
+         string summary = StringFormat("Synaptix Prime | %s | %s | %.2f lots | Open %.8f | SL %.8f | TP %.8f",
+                                       direction, m_symbol, volume, open, sl, tp);
+         Level(key+".entry",open,buy ? clrDeepSkyBlue : clrOrange,direction,summary+" | Entry");
+         Level(key+".sl",sl,clrTomato,"SL",summary+" | Stop loss");
+         Level(key+".tp",tp,clrLimeGreen,"TP",summary+" | Take profit");
+      }
+   }
+
+   bool ResolveRenkoTradeBarTime(const datetime tradeTime,
+                                const double tradePrice,
+                                datetime &barTime)
+   {
+      barTime = 0;
+      if(tradeTime <= 0 || tradePrice <= 0.0 || m_customSymbol == "")
+         return false;
+
+      int seedShift = iBarShift(m_customSymbol, PERIOD_M1, tradeTime, false);
+      int totalBars = Bars(m_customSymbol, PERIOD_M1);
+      if(seedShift < 0 || totalBars <= 0)
+         return false;
+
+      // Renko V3 packs multiple bricks that complete in one broker minute
+      // into neighboring M1 slots. A deal timestamp can fall between those
+      // chart-bar times, so prefer a nearby brick whose price range contains
+      // the actual fill rather than anchoring to the raw deal timestamp.
+      int firstShift = MathMax(0, seedShift - 12);
+      int count = MathMin(25, totalBars - firstShift);
+      if(count <= 0)
+         return false;
+
+      MqlRates bars[];
+      ArraySetAsSeries(bars, true);
+      if(CopyRates(m_customSymbol, PERIOD_M1, firstShift, count, bars) != count)
+         return false;
+
+      double tick = SymbolInfoDouble(m_customSymbol, SYMBOL_TRADE_TICK_SIZE);
+      if(tick <= 0.0)
+         tick = SymbolInfoDouble(m_customSymbol, SYMBOL_POINT);
+      double tolerance = tick > 0.0 ? tick * 0.5 : 0.0;
+      bool haveBest = false;
+      bool bestContainsPrice = false;
+      double bestTimeDistance = 1.0e100;
+      double bestPriceDistance = 1.0e100;
+
+      for(int i=0; i<count; ++i)
+      {
+         if(bars[i].time <= 0 || bars[i].high <= 0.0 || bars[i].low <= 0.0)
+            continue;
+         bool containsPrice = (tradePrice >= bars[i].low - tolerance &&
+                               tradePrice <= bars[i].high + tolerance);
+         double priceDistance = containsPrice ? 0.0
+                              : MathMin(MathAbs(tradePrice - bars[i].low),
+                                        MathAbs(tradePrice - bars[i].high));
+         double timeDistance = MathAbs((double)bars[i].time - (double)tradeTime);
+         bool better = !haveBest ||
+                       (containsPrice && !bestContainsPrice) ||
+                       (containsPrice == bestContainsPrice && timeDistance < bestTimeDistance) ||
+                       (containsPrice == bestContainsPrice && timeDistance == bestTimeDistance &&
+                        priceDistance < bestPriceDistance);
+         if(better)
+         {
+            haveBest = true;
+            bestContainsPrice = containsPrice;
+            bestTimeDistance = timeDistance;
+            bestPriceDistance = priceDistance;
+            barTime = bars[i].time;
+         }
+      }
+      return haveBest && barTime > 0;
+   }
 
 public:
-   CChartFactory() : m_chartType(MBP_CHART_STANDARD), m_renkoFamily(MBP_RENKO_CLASSIC), m_historyDays(5), m_chartID(0), m_isPrepared(false) {}
-   
-   // Initialize the specific engine based on type
-   void Init(string symbol, ENUM_MBP_CHART_MODE type, string suffix,
-            ENUM_BLOCK_MODE renkoMode = BLOCK_MODE_POINTS, double renkoVal = 100, 
-            ENUM_TIMEFRAMES atrTf = PERIOD_D1, int atrPeriod = 14, bool wicks = false,
-            bool adaptAtr = true, int atrRefreshIdx = 250, ENUM_START_MODE startMode = MODE_DAYS_BACK,
-            ENUM_HISTORY_DATA_TYPE histType = DATA_M1, int histDays = 5, datetime fixedDate = 0,
-            bool forceRebuild = false,
-            ENUM_MBP_RENKO_FAMILY renkoFamily = MBP_RENKO_CLASSIC,
-            double renkoOpenOffsetPct = 0.50,
-            double renkoReversalShadowPct = 0.50,
-            double renkoReversalPct = 1.50,
-            bool applyOffsetToFirstBar = false,
-            int offsetDigits = 0,
-            bool resetOpenOnNewDay = false,
-            ENUM_MBP_RENKO_LIVE_STYLE liveStyle = MBP_RENKO_LIVE_SMALL_PHANTOM,
-            int livePoolMs = 250)
+   void DrawClosedTrade(const ulong positionId, const ulong dealTicket,
+                        const datetime entryTime, const double entryPrice,
+                        const datetime exitTime, const double exitPrice,
+                        const double volume, const bool buy,
+                        const double netProfit, const double spreadPoints,
+                        const string comment)
+   {
+      if(m_chartType != MBP_CHART_RENKO_V3 || positionId == 0 || dealTicket == 0 ||
+         entryTime <= 0 || exitTime <= 0 || entryPrice <= 0.0 || exitPrice <= 0.0)
+         return;
+      if(m_chartID <= 0 || ChartSymbol(m_chartID) != m_customSymbol)
+         m_chartID = FindChartBySymbol(m_customSymbol);
+      if(m_chartID <= 0 || ChartSymbol(m_chartID) != m_customSymbol)
+         return;
+
+      datetime entryBarTime = 0;
+      datetime exitBarTime = 0;
+      if(!ResolveRenkoTradeBarTime(entryTime, entryPrice, entryBarTime) ||
+         !ResolveRenkoTradeBarTime(exitTime, exitPrice, exitBarTime))
+         return;
+
+      string name = StringFormat("SP.V3.History.%I64d.%I64u", positionId, dealTicket);
+      if(ObjectFind(m_chartID, name) >= 0)
+         return;
+      datetime drawExit = exitBarTime > entryBarTime ? exitBarTime : entryBarTime + 60;
+      if(!ObjectCreate(m_chartID, name, OBJ_TREND, 0, entryBarTime, entryPrice, drawExit, exitPrice))
+         return;
+
+      string direction = buy ? "BUY" : "SELL";
+      string resultText = netProfit >= 0.0 ? "PROFIT" : "LOSS";
+      int digits = (int)SymbolInfoInteger(m_symbol, SYMBOL_DIGITS);
+      string tooltip = StringFormat("Synaptix Prime | %s %s | Position %I64u | %.2f lots\nEntry %s at %.*f\nExit %s at %.*f\nNet P/L %s%.2f\nEntry spread sampled at fill: %.1f points\n%s",
+                                    resultText, direction, positionId, volume,
+                                    TimeToString(entryTime, TIME_DATE|TIME_SECONDS), digits, entryPrice,
+                                    TimeToString(exitTime, TIME_DATE|TIME_SECONDS), digits, exitPrice,
+                                    netProfit >= 0.0 ? "+" : "", netProfit, spreadPoints,
+                                    comment);
+      ObjectSetInteger(m_chartID, name, OBJPROP_RAY_RIGHT, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_COLOR,
+                       netProfit > 0.0 ? clrLimeGreen : (netProfit < 0.0 ? clrTomato : clrSilver));
+      ObjectSetInteger(m_chartID, name, OBJPROP_STYLE, STYLE_SOLID);
+      ObjectSetInteger(m_chartID, name, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(m_chartID, name, OBJPROP_BACK, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_SELECTED, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_HIDDEN, false);
+      ObjectSetInteger(m_chartID, name, OBJPROP_ZORDER, 4);
+      ObjectSetString(m_chartID, name, OBJPROP_TOOLTIP, tooltip);
+   }
+
+public:
+   CChartFactory() : m_chartType(MBP_CHART_STANDARD), m_historyDays(5),
+                     m_chartID(0), m_isPrepared(false), m_externalRenko(false), m_lastLevels(0) {}
+
+   void Init(const string symbol, const ENUM_MBP_CHART_MODE type,
+             const string suffix, const int value = 0, const int historyDays = 5)
    {
       m_symbol = symbol;
       m_chartType = type;
-      m_renkoFamily = renkoFamily;
-      m_historyDays = histDays;
+      m_historyDays = MathMax(1, historyDays);
       m_chartID = 0;
       m_isPrepared = false;
-      
-      // Standardize Suffix Handling
-      string actualSuffix = suffix;
-      if(actualSuffix != "") {
-         if(StringSubstr(actualSuffix, 0, 1) != "_" && StringSubstr(actualSuffix, 0, 1) != ".")
-            actualSuffix = "_" + actualSuffix;
-      } else {
-         // Fallback default suffixes if none provided
-         switch(m_chartType) {
-            case MBP_CHART_RENKO: actualSuffix = "_R"; break;
-            case MBP_CHART_HEIKEN_RENKO: actualSuffix = "_HR"; break;
-            case MBP_CHART_HEIKEN_ASHI: actualSuffix = "_HA"; break;
-            case MBP_CHART_CUSTOM_TIME: actualSuffix = "_C"; break;
-         }
-      }
-         
-      // Determine Custom Symbol Name
-      m_customSymbol = (m_chartType == MBP_CHART_STANDARD) ? m_symbol : (m_symbol + actualSuffix);
-      if(m_customSymbol == m_symbol && m_chartType != MBP_CHART_STANDARD)
-         m_customSymbol = m_symbol + "_Custom";
+      m_externalRenko = false;
 
-      switch(m_chartType)
+      string actualSuffix = suffix;
+      if(actualSuffix != "" && StringSubstr(actualSuffix, 0, 1) != "_" &&
+         StringSubstr(actualSuffix, 0, 1) != ".")
+         actualSuffix = "_" + actualSuffix;
+      if(actualSuffix == "")
       {
-         case MBP_CHART_RENKO:
-            m_renko.Init(m_symbol, m_customSymbol, renkoMode, renkoVal, wicks,
-                         atrTf, atrPeriod, adaptAtr, atrRefreshIdx,
-                         startMode, histType, histDays, fixedDate, forceRebuild,
-                         renkoFamily, renkoOpenOffsetPct, renkoReversalShadowPct,
-                         renkoReversalPct, applyOffsetToFirstBar, offsetDigits,
-                         resetOpenOnNewDay, liveStyle, livePoolMs);
-            break;
-            
-         case MBP_CHART_HEIKEN_RENKO:
-            m_heikenRenko.Init(m_symbol, m_customSymbol, (int)renkoVal);
-            break;
-            
-         case MBP_CHART_HEIKEN_ASHI:
-            m_heikenAshi.Init(m_symbol, m_customSymbol, _Period);
-            break;
-            
-         case MBP_CHART_CUSTOM_TIME:
-            m_customTime.Init(m_symbol, m_customSymbol, (int)renkoVal);
-            break;
+         if(m_chartType == MBP_CHART_HEIKEN_ASHI) actualSuffix = "_HA";
+         else if(m_chartType == MBP_CHART_CUSTOM_TIME) actualSuffix = "_CT";
       }
+
+      m_customSymbol = (m_chartType == MBP_CHART_STANDARD)
+                       ? m_symbol
+                       : MBP_TerminalScopedCustomSymbolName(m_symbol, actualSuffix);
+      if(m_chartType == MBP_CHART_RENKO_V3)
+         m_customSymbol = MBP_RenkoV3OutputSymbol(m_symbol);
+
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         m_heikenAshi.Init(m_symbol, m_customSymbol, _Period, m_historyDays);
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         m_customTime.Init(m_symbol, m_customSymbol, value, m_historyDays);
    }
 
    bool EnsureStartupShell(const int openAttempts = 5, const bool openChart = true)
    {
       if(m_chartType == MBP_CHART_STANDARD)
          return true;
-
+      if(m_chartType == MBP_CHART_RENKO_V3 && IsParallelWorkerMode())
+      {
+         m_chartID = ChartSymbol(0) == m_customSymbol ? ChartID() : FindChartBySymbol(m_customSymbol);
+         return SymbolInfoInteger(m_customSymbol, SYMBOL_CUSTOM) && SymbolSelect(m_customSymbol, true);
+      }
       if(!EnsureCustomSymbol(m_symbol, m_customSymbol))
          return false;
-
       if(openChart)
          EnsureChartOpen(openAttempts);
       else
@@ -124,100 +256,120 @@ public:
          EnsureStartupShell(openAttempts, openChart);
          return true;
       }
-
       if(!EnsureStartupShell(openAttempts, openChart))
          return false;
 
-      bool success = false;
-      switch(m_chartType)
-      {
-         case MBP_CHART_RENKO:        success = m_renko.PrepareStartup(); break;
-         case MBP_CHART_HEIKEN_RENKO: success = m_heikenRenko.PrepareStartup(m_historyDays); break;
-         case MBP_CHART_HEIKEN_ASHI:  success = m_heikenAshi.PrepareStartup(m_historyDays); break;
-         case MBP_CHART_CUSTOM_TIME:  success = m_customTime.PrepareStartup(m_historyDays); break;
-         default:                     success = true; break;
-      }
+      bool success = true;
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         success = m_heikenAshi.PrepareStartup(m_historyDays);
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         success = m_customTime.PrepareStartup(m_historyDays);
+      else if(m_chartType == MBP_CHART_RENKO_V3)
+         success = BuildHistory(m_historyDays);
 
-      if(!success)
+      if(!success && !IsHistoryPending())
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("[ChartFactory] Startup preparation failed for ", m_customSymbol, " (", EnumToString(m_chartType), ")");
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("[ChartFactory] Startup preparation failed for ", m_customSymbol,
+                  " (", EnumToString(m_chartType), ")");
          m_isPrepared = false;
          return false;
       }
+      if(!HasUsableHistory() && !IsHistoryPending())
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("[ChartFactory] Engine returned without publishing bars: source=",
+                  m_symbol, " custom=", m_customSymbol,
+                  " type=", EnumToString(m_chartType));
+         m_isPrepared = false;
+         return false;
+      }
+      if(IsHistoryPending())
+      {
+         m_isPrepared = false;
+         return true;
+      }
 
       m_isPrepared = true;
-      if(m_chartID > 0)
-         ChartRedraw(m_chartID);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+         Print("[ChartFactory] Custom chart ready: source=", m_symbol,
+               " custom=", m_customSymbol, " type=", EnumToString(m_chartType));
+      if(m_chartID > 0) ChartRedraw(m_chartID);
       return true;
    }
 
-   bool BuildHistory(int daysBack)
+   bool BuildHistory(const int daysBack)
    {
       if(m_chartType == MBP_CHART_STANDARD) return true;
-      int historyDays = (daysBack > 0) ? daysBack : m_historyDays;
-      
-      switch(m_chartType)
+      int historyDays = (daysBack > 0 ? daysBack : m_historyDays);
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         return m_heikenAshi.BuildHistory(historyDays);
+      if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         return m_customTime.BuildHistory(historyDays);
+      if(m_chartType == MBP_CHART_RENKO_V3)
       {
-         case MBP_CHART_RENKO:        return m_renko.BuildHistory();
-         case MBP_CHART_HEIKEN_RENKO: return m_heikenRenko.BuildHistory(historyDays);
-         case MBP_CHART_HEIKEN_ASHI:  return m_heikenAshi.BuildHistory(historyDays);
-         case MBP_CHART_CUSTOM_TIME:  return m_customTime.BuildHistory(historyDays);
+         if(IsParallelWorkerMode() || m_externalRenko)
+            return HasUsableHistory();
+         if(!MBP_OwnsCustomSymbol(m_customSymbol)) return false;
+         const string key = MBP_RenkoV3CheckpointPath(m_customSymbol, historyDays);
+         const datetime now = TimeCurrent();
+         const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
+                                : (datetime)(now - (long)historyDays * 86400);
+         if(start >= now || !m_renko.Start(m_symbol, m_customSymbol, key, start,
+                           InpRenkoV3TickHistory, InpRenkoV3ForceRebuild, InpRenkoV3Wicks,
+                           InpRenkoV3Preview, InpRenkoV3Sizing, InpRenkoV3Size,
+                           InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod))
+            return false;
+         m_renko.Pump();
+         return m_renko.Ready();
       }
       return false;
    }
 
+   bool IsHistoryPending() { return m_chartType == MBP_CHART_RENKO_V3 && !HasUsableHistory(); }
+
    void ProcessTick(const MqlTick &tick)
    {
-      if(m_chartType == MBP_CHART_STANDARD) return;
-      
-      switch(m_chartType)
-      {
-         case MBP_CHART_RENKO:        m_renko.ProcessTick(tick); break;
-         case MBP_CHART_HEIKEN_RENKO: m_heikenRenko.ProcessTick(tick); break;
-         case MBP_CHART_HEIKEN_ASHI:  m_heikenAshi.ProcessTick(tick); break;
-         case MBP_CHART_CUSTOM_TIME:  m_customTime.ProcessTick(tick); break;
-      }
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         m_heikenAshi.ProcessTick(tick);
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         m_customTime.ProcessTick(tick);
    }
 
    int ProcessTickBatch(const MqlTick &ticks[], const int startIndex, const int count)
    {
       if(m_chartType == MBP_CHART_STANDARD || count <= 0 || startIndex < 0)
          return 0;
-
-      switch(m_chartType)
+      int processed = 0;
+      int limit = MathMin(count, ArraySize(ticks) - startIndex);
+      for(int i = 0; i < limit; i++)
       {
-         case MBP_CHART_RENKO:
-            return m_renko.ProcessTickBatch(ticks, startIndex, count);
-
-         case MBP_CHART_HEIKEN_RENKO:
-         case MBP_CHART_HEIKEN_ASHI:
-         case MBP_CHART_CUSTOM_TIME:
-         default:
-         {
-            int processed = 0;
-            int limit = MathMin(count, ArraySize(ticks) - startIndex);
-            for(int i = 0; i < limit; i++)
-            {
-               ProcessTick(ticks[startIndex + i]);
-               processed++;
-            }
-            return processed;
-         }
+         ProcessTick(ticks[startIndex + i]);
+         processed++;
       }
+      return processed;
    }
 
    void ProcessTimer(const MqlTick &tick, const bool hasLiveTick)
    {
-      if(m_chartType == MBP_CHART_STANDARD) return;
-
-      switch(m_chartType)
+      if(m_chartType == MBP_CHART_RENKO_V3)
       {
-         case MBP_CHART_RENKO:        m_renko.ProcessTimer(tick, hasLiveTick); break;
-         case MBP_CHART_HEIKEN_RENKO: m_heikenRenko.ProcessTimer(tick, hasLiveTick); break;
-         case MBP_CHART_HEIKEN_ASHI:  m_heikenAshi.ProcessTimer(tick, hasLiveTick); break;
-         case MBP_CHART_CUSTOM_TIME:  m_customTime.ProcessTimer(tick, hasLiveTick); break;
-         default: break;
+         SyncBrokerLevels();
+         if(!IsParallelWorkerMode() && !m_externalRenko)
+         {
+            if(m_renko.Started())
+               m_renko.Pump();
+            else
+               BuildHistory(m_historyDays);
+         }
+         return;
       }
+      if(hasLiveTick)
+         ProcessTick(tick);
+      else if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         m_heikenAshi.ProcessTimer();
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         m_customTime.ProcessTimer();
    }
 
    void ProcessTimer()
@@ -232,214 +384,194 @@ public:
       m_isPrepared = false;
       if(m_chartType != MBP_CHART_STANDARD && m_chartID > 0)
       {
+         if(m_chartType == MBP_CHART_RENKO_V3) ObjectsDeleteAll(m_chartID, "SP.V3.");
          DestroyIndicatorOverlayForChart(m_chartID);
          DeleteBoxObjectsForChart(m_chartID);
       }
-      if(m_chartType == MBP_CHART_RENKO) m_renko.Deinit();
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI) m_heikenAshi.Deinit();
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME) m_customTime.Deinit();
+      else if(m_chartType == MBP_CHART_RENKO_V3) m_renko.Stop();
    }
 
    void RefreshNativeVisuals(const bool allowFullRedraw = false)
    {
       SyncNativeVisuals(allowFullRedraw);
    }
-   
-   void DrawVisuals(long magic)
+
+   void DrawVisuals(const long magic)
    {
-      if(m_chartType == MBP_CHART_STANDARD) return;
-      SyncNativeVisuals(false);
-      
-      switch(m_chartType)
-      {
-         case MBP_CHART_RENKO:        m_renko.DrawVisuals(magic); break;
-         case MBP_CHART_HEIKEN_RENKO: m_heikenRenko.DrawVisuals(magic); break;
-         case MBP_CHART_CUSTOM_TIME:  m_customTime.DrawVisuals(magic); break;
-      }
+      if(m_chartType != MBP_CHART_STANDARD)
+         SyncNativeVisuals(false);
    }
 
-   bool GetBar(int shift, SMBPCustomBar &outBar)
+   bool GetBar(const int shift, SMBPCustomBar &outBar)
    {
-      switch(m_chartType)
-      {
-         case MBP_CHART_RENKO:        return m_renko.GetBar(shift, outBar);
-         case MBP_CHART_HEIKEN_RENKO: return m_heikenRenko.GetBar(shift, outBar);
-         case MBP_CHART_HEIKEN_ASHI:  return m_heikenAshi.GetBar(shift, outBar);
-         case MBP_CHART_CUSTOM_TIME:  return m_customTime.GetBar(shift, outBar);
-         default:
-            return GetStandardBar(m_symbol, shift, outBar);
-      }
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+         return m_heikenAshi.GetBar(shift, outBar);
+      if(m_chartType == MBP_CHART_CUSTOM_TIME)
+         return m_customTime.GetBar(shift, outBar);
+      if(m_chartType == MBP_CHART_RENKO_V3)
+         return GetStandardBar(m_customSymbol, shift, outBar, PERIOD_M1);
+      return GetStandardBar(m_symbol, shift, outBar);
    }
 
    string GetCustomSymbol() { return m_customSymbol; }
    ENUM_MBP_CHART_MODE GetChartType() { return m_chartType; }
-   ENUM_MBP_RENKO_FAMILY GetRenkoFamily() { return m_renkoFamily; }
    long GetChartID() { return m_chartID; }
 
 private:
-   bool EnsureCustomSymbol(string base, string custom)
+   bool EnsureCustomSymbol(const string base, const string custom)
    {
-      bool isCustom = (bool)SymbolInfoInteger(custom, SYMBOL_CUSTOM);
-      if(!isCustom)
+      if(SymbolInfoInteger(custom, SYMBOL_CUSTOM))
+      {
+         const string group = MBP_TerminalCustomSymbolGroup();
+         const string path = SymbolInfoString(custom, SYMBOL_PATH);
+         if(StringFind("\\" + path + "\\", "\\" + group + "\\") < 0)
+         {
+            m_externalRenko = m_chartType == MBP_CHART_RENKO_V3 && MBP_RenkoV3ExternalSymbol(custom);
+            return m_externalRenko && SymbolSelect(custom, true);
+         }
+      }
+      if(!SymbolInfoInteger(custom, SYMBOL_CUSTOM))
       {
          ResetLastError();
-         if(!CustomSymbolCreate(custom, "MultiBotPro", base))
+         if(!CustomSymbolCreate(custom, MBP_TerminalCustomSymbolGroup(), base))
          {
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("[ChartFactory] CustomSymbolCreate failed for ", custom, " Error: ", _LastError);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+               Print("[ChartFactory] CustomSymbolCreate failed for ", custom,
+                     " Error: ", _LastError);
             return false;
          }
       }
       CustomSymbolSetInteger(custom, SYMBOL_DIGITS, (int)SymbolInfoInteger(base, SYMBOL_DIGITS));
       CustomSymbolSetDouble(custom, SYMBOL_POINT, SymbolInfoDouble(base, SYMBOL_POINT));
       CustomSymbolSetDouble(custom, SYMBOL_TRADE_TICK_SIZE, SymbolInfoDouble(base, SYMBOL_TRADE_TICK_SIZE));
+      if(m_chartType != MBP_CHART_RENKO_V3 && !MBP_ResetCustomSymbolForEngineRevision(custom))
+         return false;
       return SymbolSelect(custom, true);
    }
 
    bool EnsureChartOpen(const int maxAttempts = 5)
    {
       long previousChartID = m_chartID;
-      if(ChartSymbol(0) == m_customSymbol)
-         m_chartID = ChartID();
-      else
-         m_chartID = FindChartBySymbol(m_customSymbol);
-      if(m_chartID == 0)
+      m_chartID = (ChartSymbol(0) == m_customSymbol) ? ChartID() : FindChartBySymbol(m_customSymbol);
+      if(m_chartID <= 0)
       {
          ResetLastError();
          long openedChartID = ChartOpen(m_customSymbol, PERIOD_M1);
-         if(openedChartID > 0)
-            m_chartID = openedChartID;
+         if(openedChartID > 0) m_chartID = openedChartID;
       }
+      if(m_chartID <= 0) return false;
 
-      if(m_chartID > 0)
-      {
-         CloseDuplicateChartsForSymbol(m_customSymbol, m_chartID);
-         if(m_chartID != previousChartID)
-            ApplyChartStyles(m_chartID);
+      if(m_externalRenko)
          return true;
+      CloseDuplicateChartsForSymbol(m_customSymbol, m_chartID);
+      if(ChartPeriod(m_chartID) != PERIOD_M1)
+         ChartSetSymbolPeriod(m_chartID, m_customSymbol, PERIOD_M1);
+      if(m_chartID != previousChartID)
+      {
+         ApplyChartStyles(m_chartID);
+         if(m_chartType == MBP_CHART_RENKO_V3)
+         {
+            ChartSetInteger(m_chartID, CHART_MODE, CHART_CANDLES);
+            ChartSetInteger(m_chartID, CHART_FOREGROUND, false);
+         }
       }
-
-      return false;
+      return true;
    }
 
    void BindChartToEngine()
    {
-      switch(m_chartType)
-      {
-         case MBP_CHART_RENKO:        m_renko.SetChartID(m_chartID); break;
-         case MBP_CHART_HEIKEN_RENKO: m_heikenRenko.SetChartID(m_chartID); break;
-         case MBP_CHART_HEIKEN_ASHI:  m_heikenAshi.SetChartID(m_chartID); break;
-         case MBP_CHART_CUSTOM_TIME:  m_customTime.SetChartID(m_chartID); break;
-      }
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI) m_heikenAshi.SetChartID(m_chartID);
+      else if(m_chartType == MBP_CHART_CUSTOM_TIME) m_customTime.SetChartID(m_chartID);
    }
 
    bool HasUsableHistory()
    {
+      if(m_chartType == MBP_CHART_STANDARD) return true;
+      if(m_chartType == MBP_CHART_RENKO_V3 && !IsParallelWorkerMode() && !m_externalRenko)
+         return m_renko.Ready();
+      if(m_chartType == MBP_CHART_RENKO_V3 && !m_externalRenko && !MBP_RenkoV3FeedReady(m_customSymbol))
+         return false;
+      if(!SymbolInfoInteger(m_customSymbol, SYMBOL_CUSTOM)) return false;
       MqlRates rates[];
-      if(CopyRates(m_customSymbol, PERIOD_M1, 0, 1, rates) > 0)
-         return true;
-      if(m_chartType == MBP_CHART_HEIKEN_ASHI && CopyRates(m_customSymbol, _Period, 0, 1, rates) > 0)
-         return true;
-      return false;
+      ResetLastError();
+      return (CopyRates(m_customSymbol, PERIOD_M1, 0, 1, rates) > 0 &&
+              ArraySize(rates) > 0 && rates[0].time > 0 &&
+              rates[0].open > 0.0 && rates[0].close > 0.0);
    }
 
-   long FindChartBySymbol(string sym)
+   long FindChartBySymbol(const string symbol)
    {
-      long curr = ChartFirst();
-      while(curr >= 0)
-      {
-         if(ChartSymbol(curr) == sym) return curr;
-         curr = ChartNext(curr);
-      }
+      for(long chart = ChartFirst(); chart >= 0; chart = ChartNext(chart))
+         if(StringCompare(ChartSymbol(chart), symbol, false) == 0)
+            return chart;
       return 0;
    }
 
-   int CloseDuplicateChartsForSymbol(const string sym, const long keepChartId)
+   int CloseDuplicateChartsForSymbol(const string symbol, const long keepChartId)
    {
-      if(sym == "" || keepChartId <= 0)
-         return 0;
-
       int closed = 0;
-      long curr = ChartFirst();
-      while(curr >= 0)
+      for(long chart = ChartFirst(); chart >= 0; )
       {
-         long next = ChartNext(curr);
-         if(curr != keepChartId && curr != ChartID() && curr != G_MasterHostChartID && ChartSymbol(curr) == sym)
+         long next = ChartNext(chart);
+         if(chart != keepChartId && chart != ChartID() && chart != G_MasterHostChartID &&
+            StringCompare(ChartSymbol(chart), symbol, false) == 0)
          {
             ResetLastError();
-            if(ChartClose(curr))
-            {
-               closed++;
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("[ChartFactory] Closed duplicate chart ", curr,
-                     " for generated symbol ", sym, "; keeping chart ", keepChartId, ".");
-            }
-            else if(_LastError == 4102)
-            {
-               closed++;
-            }
-            else
-            {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("[ChartFactory] Duplicate chart close failed for ", sym,
-                     " on chart ", curr, " Error=", _LastError);
-            }
+            if(ChartClose(chart) || _LastError == 4102) closed++;
+            else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+               Print("[ChartFactory] Duplicate chart close failed for ", symbol,
+                     " chart=", chart, " error=", _LastError);
          }
-         curr = next;
+         chart = next;
       }
-
       return closed;
    }
 
    int ResolveVisualSymbolIndex()
    {
-      int idx = GetPrimarySymbolIndex(m_customSymbol);
-      if(idx >= 0)
-         return idx;
-
-      idx = GetPrimarySymbolIndex(m_symbol);
-      if(idx >= 0)
-         return idx;
-
+      int index = GetPrimarySymbolIndex(m_customSymbol);
+      if(index >= 0) return index;
+      index = GetPrimarySymbolIndex(m_symbol);
+      if(index >= 0) return index;
       string base = GetBaseSymbol(m_symbol);
-      if(base != "" && base != m_symbol)
-         return GetPrimarySymbolIndex(base);
-
-      return -1;
+      return (base != "" && base != m_symbol) ? GetPrimarySymbolIndex(base) : -1;
    }
 
    void SyncNativeVisuals(const bool allowFullRedraw)
    {
-      if(m_chartType == MBP_CHART_STANDARD)
-         return;
-
-      if(m_chartID <= 0 || ChartSymbol(m_chartID) != m_customSymbol)
+      if(m_chartType == MBP_CHART_STANDARD) return;
+      long previousChartID = m_chartID;
+      if(m_chartID <= 0 || StringCompare(ChartSymbol(m_chartID), m_customSymbol, false) != 0)
          m_chartID = FindChartBySymbol(m_customSymbol);
-      if(m_chartID <= 0)
-         return;
+      if(m_chartID <= 0) return;
+      if(m_chartID != previousChartID) BindChartToEngine();
 
       ApplyChartStyles(m_chartID);
       int symbolIndex = ResolveVisualSymbolIndex();
       if(symbolIndex >= 0 && symbolIndex < ArraySize(SymbolData) && SymbolData[symbolIndex].active)
       {
-         ENUM_TIMEFRAMES visualPeriod = (ENUM_TIMEFRAMES)ChartPeriod(m_chartID);
-         if(visualPeriod == PERIOD_CURRENT)
-            visualPeriod = PERIOD_M1;
-
-         if(ShowBoxLines)
-            UpdateBoxLevelsForChart(symbolIndex, m_chartID, m_customSymbol, visualPeriod);
-         else
-            DeleteBoxObjectsForChart(m_chartID);
-         RefreshIndicatorOverlayForChart(m_chartID, m_customSymbol, visualPeriod, symbolIndex, allowFullRedraw);
+         ENUM_TIMEFRAMES period = (ENUM_TIMEFRAMES)ChartPeriod(m_chartID);
+         if(period == PERIOD_CURRENT) period = PERIOD_M1;
+         if(ShowBoxLines) UpdateBoxLevelsForChart(symbolIndex, m_chartID, m_customSymbol, period);
+         else DeleteBoxObjectsForChart(m_chartID);
+         RefreshIndicatorOverlayForChart(m_chartID, m_customSymbol, period,
+                                         symbolIndex, allowFullRedraw);
       }
       else
       {
          DeleteBoxObjectsForChart(m_chartID);
          DestroyIndicatorOverlayForChart(m_chartID);
       }
-
       RequestChartRedraw(m_chartID);
    }
 
-   bool GetStandardBar(string sym, int shift, SMBPCustomBar &outBar)
+   bool GetStandardBar(const string symbol, const int shift, SMBPCustomBar &outBar,
+                       const ENUM_TIMEFRAMES timeframe = PERIOD_CURRENT)
    {
       MqlRates rates[];
-      if(CopyRates(sym, _Period, shift, 1, rates) <= 0) return false;
+      if(CopyRates(symbol, timeframe, shift, 1, rates) <= 0) return false;
       outBar.open = rates[0].open;
       outBar.high = rates[0].high;
       outBar.low = rates[0].low;
@@ -450,5 +582,4 @@ private:
    }
 };
 
-#endif // __MULTIBOTPRO_CHARTFACTORY_MQH__
-
+#endif

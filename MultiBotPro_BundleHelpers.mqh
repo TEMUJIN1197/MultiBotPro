@@ -19,14 +19,14 @@ bool SaveBinaryAsset(const uchar &data[], string subPath)
    }
 
    string commonPath = TerminalInfoString(TERMINAL_COMMONDATA_PATH);
-   string fullPath = commonPath + "\\MQL5\\Files\\MultiBotPro2\\" + subPath;
+   string fullPath = commonPath + "\\MQL5\\Files\\SynaptixPrime\\" + subPath;
    
    // Ensure directories exist (MQL5 FolderCreate only works in Sandbox, 
    // but for Common folder it often needs standard file ops or ShellExecute if blocked).
    // However, FileOpen with FILE_COMMON handles path creation in MQL5 for standard subfolders.
    
    ResetLastError();
-   int h = FileOpen("MultiBotPro2\\" + subPath, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   int h = FileOpen("SynaptixPrime\\" + subPath, FILE_WRITE|FILE_BIN|FILE_COMMON);
    if(h == INVALID_HANDLE)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Bundle Error: Could not open file for writing: ", subPath, " | Error: ", GetLastError());
@@ -43,7 +43,7 @@ bool SaveBinaryAsset(const uchar &data[], string subPath)
 // Accessors for external pathing
 string GetCommonDataPath()
 {
-   return TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\MQL5\\Files\\MultiBotPro2\\";
+   return TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\MQL5\\Files\\SynaptixPrime\\";
 }
 
 // Orchestration function to extract all bundled assets
@@ -57,7 +57,6 @@ void Bundle_SetupEnvironment()
    // SaveBinaryAsset(G_Res_AccelDLL, "accel.dll");
    // SaveBinaryAsset(G_Res_ShadowMasterEXE, "PythonApp\\ShadowMaster.exe");
    // SaveBinaryAsset(G_Res_InitDbEXE, "PythonApp\\init_database.exe");
-   // SaveBinaryAsset(G_Res_RenkoFallbackEXE, "PythonApp\\renko_fallback.exe");
    
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Bundle: Environment setup complete.");
 }

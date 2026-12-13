@@ -60,7 +60,25 @@ bool MBP_IsShadowMasterProcessRunning()
 
 class CAIBridge
 {
+   long launchThread;
 public:
+   void PollLaunch()
+   {
+#ifdef MBP_COMPILE_ACCEL_DLL
+      if(launchThread==0) return;
+      int status=MBP_ShadowLaunchStatus(launchThread,false);
+      if(status==-1) return;
+      launchThread=0;
+      if(status!=0) PrintFormat("ShadowMaster launch failed: Windows error %d",status);
+      else Print("ShadowMaster process created.");
+#endif
+   }
+   ~CAIBridge()
+   {
+#ifdef MBP_COMPILE_ACCEL_DLL
+      if(launchThread!=0) MBP_ShadowLaunchStatus(launchThread,true);
+#endif
+   }
    CAIBridge()
    {
    }
@@ -89,9 +107,6 @@ public:
       string exePath = MBP_GetShadowMasterExecutablePath();
       string workingDir = MBP_GetShadowMasterWorkingDirectory();
 
-      if(MBP_IsShadowMasterProcessRunning())
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("AI Bridge: ShadowMaster process exists, but runtime heartbeat is stale; launch recovery will proceed.");
-
       bool canLaunchExe = (exePath != "" && MBP_AIFileExists(exePath));
       if(!canLaunchExe)
       {
@@ -99,6 +114,13 @@ public:
          return false;
       }
 
+#ifdef MBP_COMPILE_ACCEL_DLL
+      PollLaunch();
+      if(launchThread!=0) return true;
+      launchThread=MBP_StartShadowMasterW(exePath,runtime_config_path,workingDir);
+      if(launchThread==0) Print("Could not queue ShadowMaster launch.");
+      return launchThread!=0;
+#else
       string target = exePath;
       string args = "\"" + runtime_config_path + "\"";
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("AI Bridge: Starting ShadowMaster executable | config=", runtime_config_path);
@@ -121,6 +143,7 @@ public:
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("AI Bridge: ShadowMaster executable launch accepted by Windows.");
       return true;
+#endif
    }
 
 };

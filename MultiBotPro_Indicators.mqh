@@ -1,4 +1,4 @@
-#ifndef __MULTIBOTPRO_INDICATORS_MQH__
+﻿#ifndef __MULTIBOTPRO_INDICATORS_MQH__
 #define __MULTIBOTPRO_INDICATORS_MQH__
 //+------------------------------------------------------------------+
 //|                                       MultiBotPro_Indicators.mqh |
@@ -6,6 +6,296 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2025, MetaQuotes Ltd."
 #property link      "https://discord.com/channels/929723953415589918/929723953415589920"
+ENUM_TIMEFRAMES GridATRTimeframe(const string baseSymbol)
+{
+   if(ATR_Timeframe==PERIOD_CURRENT && baseSymbol!=_Symbol &&
+      (Period()>PERIOD_MN1 || Period()==PERIOD_M2 || Period()==PERIOD_M3 ||
+       Period()==PERIOD_M4 || Period()==PERIOD_M6)) return PERIOD_M1;
+   return ATR_Timeframe;
+}
+
+bool EnsureStableATRHandle(const int index)
+{
+   if(index < 0 || index >= ArraySize(SymbolData) || !SymbolData[index].active ||
+      IsParallelCoordinatorMode())
+      return false;
+
+   if(SymbolData[index].ATR_Handle != INVALID_HANDLE)
+      return true;
+
+   const ulong now=GetTickCount64();
+   if(SymbolData[index].ATR_LastAttemptMs>0 &&
+      now-SymbolData[index].ATR_LastAttemptMs<5000)
+      return false;
+   SymbolData[index].ATR_LastAttemptMs=now;
+
+   string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ?
+                 SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
+   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol);
+   ResetLastError();
+   if(!SymbolSelect(symbol,true))
+   {
+      if(now-SymbolData[index].ATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].ATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("ATR waiting for symbol %s to become selectable; retry in 5s.",symbol);
+      }
+      return false;
+   }
+   long synchronized=0;
+   const int bars=Bars(symbol,timeframe);
+   if(!SeriesInfoInteger(symbol,timeframe,SERIES_SYNCHRONIZED,synchronized) ||
+      synchronized==0 || bars<ATR_Period+1)
+   {
+      if(now-SymbolData[index].ATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].ATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("ATR waiting for synchronized history: %s %s bars=%d required=%d.",
+               symbol,EnumToString(timeframe),bars,ATR_Period+1);
+      }
+      return false;
+   }
+
+   ResetLastError();
+   int handle=iATR(symbol,timeframe,ATR_Period);
+   if(handle==INVALID_HANDLE)
+   {
+      const int error=GetLastError();
+      if(now-SymbolData[index].ATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].ATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("ATR handle unavailable for %s (%s, period=%d, error=%d); retry in 5s.",
+                        symbol,EnumToString(timeframe),ATR_Period,error);
+      }
+      return false;
+   }
+
+   SymbolData[index].ATR_Handle=handle;
+   SymbolData[index].ATR_ClosedReady=false;
+   SymbolData[index].ATR_ClosedValue=0.0;
+   SymbolData[index].ATR_ClosedBarTime=0;
+   SymbolData[index].ATR_LastAttemptMs=0;
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("ATR handle recovered for %s (%s, period=%d).",
+                  symbol,EnumToString(timeframe),ATR_Period);
+   return true;
+}
+
+// The trading ATR is sampled only from the last completed ATR-timeframe bar.
+// RefreshStableATRCache is called from the timer and once after handle creation;
+// trading/tick paths only read this stable snapshot.
+bool RefreshStableATRCache(const int index, const bool force=false)
+{
+   if(index < 0 || index >= ArraySize(SymbolData) || !SymbolData[index].active)
+      return false;
+   if(IsParallelCoordinatorMode())
+      return false;
+   if(!EnsureStableATRHandle(index))
+      return false;
+   int handle=SymbolData[index].ATR_Handle;
+
+   string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ? SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
+   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol);
+   datetime closedBar=iTime(symbol,timeframe,1);
+   if(closedBar<=0)
+      return false;
+   if(!force && SymbolData[index].ATR_ClosedReady && SymbolData[index].ATR_ClosedBarTime==closedBar)
+      return true;
+
+   ulong now=GetTickCount64();
+   if(!force && SymbolData[index].ATR_LastAttemptMs>0 && now-SymbolData[index].ATR_LastAttemptMs<1000)
+      return false;
+   SymbolData[index].ATR_LastAttemptMs=now;
+
+   double value[1];
+   if(BarsCalculated(handle)<ATR_Period+1 || CopyBuffer(handle,0,1,1,value)!=1 ||
+      !MathIsValidNumber(value[0]) || value[0]<=0.0 || value[0]==EMPTY_VALUE)
+   {
+      if(now-SymbolData[index].ATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].ATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("ATR refresh pending for %s (%s): waiting for closed-bar data; %s.",
+               symbol,EnumToString(timeframe),SymbolData[index].ATR_ClosedReady ?
+               "retaining the last valid ATR snapshot" : "no valid snapshot exists yet");
+      }
+      return SymbolData[index].ATR_ClosedReady;
+   }
+
+   SymbolData[index].ATR_ClosedValue=value[0];
+   SymbolData[index].ATR_ClosedBarTime=closedBar;
+   SymbolData[index].ATR_ClosedReady=true;
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("ATR cache refreshed: symbol=%s timeframe=%s completed_bar=%s value=%.*f",
+         symbol,EnumToString(timeframe),TimeToString(closedBar,TIME_DATE|TIME_MINUTES),
+         (int)SymbolInfoInteger(symbol,SYMBOL_DIGITS),value[0]);
+   return true;
+}
+
+bool GetStableATR(const int index, double &value)
+{
+   value=0.0;
+   if(index < 0 || index >= ArraySize(SymbolData) || !SymbolData[index].ATR_ClosedReady)
+      return false;
+   if(!MathIsValidNumber(SymbolData[index].ATR_ClosedValue) || SymbolData[index].ATR_ClosedValue<=0.0)
+      return false;
+   value=SymbolData[index].ATR_ClosedValue;
+   return true;
+}
+
+bool EnsureDailyATRHandle(const int index)
+{
+   if(index < 0 || index >= ArraySize(SymbolData) || !SymbolData[index].active ||
+      IsParallelCoordinatorMode())
+      return false;
+   if(SymbolData[index].DailyATR_Handle != INVALID_HANDLE)
+      return true;
+
+   string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ?
+                 SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
+   if(SymbolData[index].DataMode == MBP_DATA_RENKO_V3 ||
+      MBP_IsExternalCustomAnalysisSymbol(symbol))
+      symbol = GetManagedBaseSymbol(index);
+   if(MaxGridDistanceATRPeriod<=0)
+   {
+      ulong now=GetTickCount64();
+      if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].DailyATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print("Grid-cap Daily ATR period must be greater than zero.");
+      }
+      return false;
+   }
+   int handle=iATR(symbol,PERIOD_D1,MaxGridDistanceATRPeriod);
+   if(handle==INVALID_HANDLE)
+   {
+      ulong now=GetTickCount64();
+      if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].DailyATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("Grid-cap daily ATR handle unavailable for %s (D1, period=%d); will retry.",
+                        symbol,MaxGridDistanceATRPeriod);
+      }
+      return false;
+   }
+
+   SymbolData[index].DailyATR_Handle=handle;
+   SymbolData[index].DailyATR_LastAttemptMs=0;
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("Grid-cap daily ATR handle ready: symbol=%s timeframe=D1 period=%d.",
+                  symbol,MaxGridDistanceATRPeriod);
+   return true;
+}
+
+bool RefreshDailyATRCache(const int index,const bool force=false)
+{
+   if(MaxGridDistanceDailyATR<=0.0 || index < 0 || index >= ArraySize(SymbolData) || !SymbolData[index].active ||
+      IsParallelCoordinatorMode() || !EnsureDailyATRHandle(index))
+      return false;
+
+   string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ?
+                 SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
+   if(SymbolData[index].DataMode == MBP_DATA_RENKO_V3 ||
+      MBP_IsExternalCustomAnalysisSymbol(symbol))
+      symbol = GetManagedBaseSymbol(index);
+   datetime closedBar=iTime(symbol,PERIOD_D1,1);
+   if(closedBar<=0)
+   {
+      ulong now=GetTickCount64();
+      if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].DailyATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("Grid-cap Daily ATR waiting for D1 history for %s (period=%d); retrying.",
+                        symbol,MaxGridDistanceATRPeriod);
+      }
+      return SymbolData[index].DailyATR_ClosedReady;
+   }
+   if(!force && SymbolData[index].DailyATR_ClosedReady &&
+      SymbolData[index].DailyATR_ClosedBarTime==closedBar)
+      return true;
+
+   ulong now=GetTickCount64();
+   if(!force && SymbolData[index].DailyATR_LastAttemptMs>0 &&
+      now-SymbolData[index].DailyATR_LastAttemptMs<1000)
+      return SymbolData[index].DailyATR_ClosedReady;
+   SymbolData[index].DailyATR_LastAttemptMs=now;
+
+   double value[1];
+   int handle=SymbolData[index].DailyATR_Handle;
+   if(BarsCalculated(handle)<MaxGridDistanceATRPeriod+1 || CopyBuffer(handle,0,1,1,value)!=1 ||
+      !MathIsValidNumber(value[0]) || value[0]<=0.0 || value[0]==EMPTY_VALUE)
+   {
+      if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].DailyATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("Grid-cap daily ATR refresh pending for %s (D1, period=%d): %s.",
+               symbol,MaxGridDistanceATRPeriod,SymbolData[index].DailyATR_ClosedReady ?
+               "retaining last valid daily snapshot" : "waiting for historical data");
+      }
+      return SymbolData[index].DailyATR_ClosedReady;
+   }
+
+   SymbolData[index].DailyATR_ClosedValue=value[0];
+   SymbolData[index].DailyATR_ClosedBarTime=closedBar;
+   SymbolData[index].DailyATR_ClosedReady=true;
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("Grid-cap daily ATR cache refreshed: symbol=%s timeframe=D1 period=%d completed_bar=%s value=%.*f",
+         symbol,MaxGridDistanceATRPeriod,TimeToString(closedBar,TIME_DATE|TIME_MINUTES),
+         (int)SymbolInfoInteger(symbol,SYMBOL_DIGITS),value[0]);
+   return true;
+}
+
+bool GetStableDailyATR(const int index,double &value)
+{
+   value=0.0;
+   if(index < 0 || index >= ArraySize(SymbolData) ||
+      !SymbolData[index].DailyATR_ClosedReady ||
+      !MathIsValidNumber(SymbolData[index].DailyATR_ClosedValue) ||
+      SymbolData[index].DailyATR_ClosedValue<=0.0)
+      return false;
+   value=SymbolData[index].DailyATR_ClosedValue;
+   return true;
+}
+
+void RefreshDailyATRCacheAll()
+{
+   if(MaxGridDistanceDailyATR<=0.0 || IsParallelCoordinatorMode())
+      return;
+   for(int i=0;i<ArraySize(SymbolData);i++)
+      if(SymbolData[i].active)
+         RefreshDailyATRCache(i,false);
+}
+
+bool GetMaxGridDistancePrice(const int index,double &maxPriceDistance,double &dailyATR)
+{
+   maxPriceDistance=0.0;
+   dailyATR=0.0;
+   if(MaxGridDistanceDailyATR<=0.0)
+      return true;
+
+   RefreshDailyATRCache(index,false);
+   if(!GetStableDailyATR(index,dailyATR))
+      return false;
+   maxPriceDistance=dailyATR*MaxGridDistanceDailyATR;
+   return MathIsValidNumber(maxPriceDistance) && maxPriceDistance>0.0;
+}
+
+void RefreshStableATRCacheAll()
+{
+   if(IsParallelCoordinatorMode())
+      return;
+   for(int i=0;i<ArraySize(SymbolData);i++)
+      if(SymbolData[i].active)
+         RefreshStableATRCache(i,false);
+}
+
 int GetDefaultMAPeriod(const int maSlot)
   {
    switch(maSlot)
@@ -279,11 +569,25 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].BasketDirection = POSITION_TYPE_BUY;
    SymbolData[index].BaseSymbol = baseSymbol;
    SymbolData[index].AnalysisSymbol = baseSymbol;
-   SymbolData[index].RenkoFamily = MBP_DataModeToRenkoFamily(globalMode);
    for(int i = 0; i < 5; i++)
       for(int tf = 0; tf < 7; tf++)
          SymbolData[index].MA_Handles[i][tf] = INVALID_HANDLE;
    SymbolData[index].ATR_Handle = INVALID_HANDLE;
+   SymbolData[index].ATR_ClosedValue = 0.0;
+   SymbolData[index].ATR_ClosedBarTime = 0;
+   SymbolData[index].ATR_LastAttemptMs = 0;
+   SymbolData[index].ATR_LastWarnMs = 0;
+   SymbolData[index].ATR_ClosedReady = false;
+   SymbolData[index].DailyATR_Handle = INVALID_HANDLE;
+   SymbolData[index].DailyATR_ClosedValue = 0.0;
+   SymbolData[index].DailyATR_ClosedBarTime = 0;
+   SymbolData[index].DailyATR_LastAttemptMs = 0;
+   SymbolData[index].DailyATR_LastWarnMs = 0;
+   SymbolData[index].DailyATR_ClosedReady = false;
+   SymbolData[index].GridProtectionPending = false;
+   SymbolData[index].GridProtectionBasketId = -1;
+   SymbolData[index].GridStopUpdateAttemptMs = 0;
+   SymbolData[index].GridStopUpdateLogMs = 0;
    SymbolData[index].ADX_Handle = INVALID_HANDLE;
    SymbolData[index].MA_SL_Handle = INVALID_HANDLE;
    
@@ -296,39 +600,33 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    
    // --- LOGIC: SET DATA MODE ---
    SymbolData[index].DataMode = globalMode;
-   if(false)
-   {
-      int phantomCount = 0;
-      for(int i=1; i<=10; i++) {
-         if(iTickVolume(baseSymbol, PERIOD_CURRENT, i) == 0) phantomCount++;
-      }
-      
-      if(phantomCount > 0) {
-         SymbolData[index].DataMode = MBP_DATA_MEDIAN_RENKO;
-         if(!G_FastChartSwitchMode)
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print("🧠 ", symbol, " auto-detected Median/Turbo Renko (phantom bars found). Filter enabled.");
-      } else {
-         SymbolData[index].DataMode = MBP_DATA_LIVE;
-         if(!G_FastChartSwitchMode)
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print("🧠 ", symbol, " auto-detected Standard/Renko_Large (no phantom bars).");
-      }
-   }
-    else
-    {
-    }
-    
+
     string analysisSymbol = baseSymbol;
-    bool usesSyntheticChart = MBP_IsSyntheticDataMode(SymbolData[index].DataMode);
     bool lightweightCoordinator = (IsParallelCoordinatorMode() || IsParallelWorkerMode());
     if(IsParallelWorkerMode())
     {
-       // The coordinator owns synthetic chart creation. A worker attaches to
-       // its assigned chart and must never open/close duplicate generated charts.
+       // The coordinator launches this worker on its assigned custom symbol.
+       // Its chart engine is initialized after SymbolData is ready, inside
+       // Master_OnInit_Runtime, so it reuses this chart instead of opening a copy.
        analysisSymbol = G_RuntimeAssignedChartSymbol;
        if(analysisSymbol == "")
           analysisSymbol = ChartSymbol(0);
-       usesSyntheticChart = false;
     }
+    else if(MBP_IsExternalCustomAnalysisSymbol(symbol))
+       analysisSymbol = symbol;
+
+    // External custom charts are already-built analysis feeds, whatever the
+    // selected native/synthetic mode is. Keep the feed as the indicator source
+    // and disable our synthetic producer for this symbol only.
+    bool externalAnalysis = MBP_IsExternalCustomAnalysisSymbol(analysisSymbol);
+    if(externalAnalysis)
+    {
+       SymbolData[index].DataMode = MBP_DATA_LIVE;
+       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+          Print("[Symbols] External analysis feed active: analysis=", analysisSymbol,
+                " execution=", baseSymbol, "; selected chart mode is bypassed for this symbol.");
+    }
+    bool usesSyntheticChart = MBP_IsSyntheticDataMode(SymbolData[index].DataMode);
     if(usesSyntheticChart && !lightweightCoordinator)
     {
        if(!PrepareSymbolStartupChart(index, SymbolData[index].DataMode, analysisSymbol))
@@ -348,7 +646,11 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
 // 2. Initialize MA handles for each timeframe
     for(int tf = 0; tf < 7; tf++)
       {
-       if(!lightweightCoordinator && TimeframeEnabled[tf])
+       // Coordinators remain indicator-light. Workers must prepare their
+       // enabled signal handles against AnalysisSymbol during startup so the
+       // first Renko brick is evaluated from the selected chart feed instead
+       // of building five handles per timeframe inside the first signal tick.
+       if((!lightweightCoordinator || IsParallelWorkerMode()) && TimeframeEnabled[tf])
          {
          // Safely resolve the active periods (Use AI if valid, else use Inputs, else hard-fallback to 14/21)
          int activeMA1 = GetActiveMAPeriod(index, 0);
@@ -362,7 +664,7 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
          SymbolData[index].MA_Handles[1][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA2, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
          SymbolData[index].MA_Handles[2][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA3, 0, GetMAMethod(MA3_Method), GetMASource(MA3_Source));
          SymbolData[index].MA_Handles[3][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA4, 0, GetMAMethod(MA4_Method), GetMASource(MA4_Source));
-         SymbolData[index].MA_Handles[4][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA5, 0, GetMAMethod(MA4_Method), GetMASource(MA4_Source));
+         SymbolData[index].MA_Handles[4][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA5, 0, GetMAMethod(MA5_Method), GetMASource(MA5_Source));
          
          // Check for INVALID_HANDLE (Critical Fix)
          for(int k=0; k<5; k++)
@@ -380,22 +682,34 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
         }
      }
 
-   // Initialize ATR handle
-    if(!lightweightCoordinator)
+   // ATR is required by worker-side entry, sizing, grid, and trailing logic.
+   // Coordinators only route work and must not duplicate worker indicators.
+    if(!IsParallelCoordinatorMode())
     {
-       ENUM_TIMEFRAMES atrTF = ATR_Timeframe;
-       if(atrTF == PERIOD_CURRENT && baseSymbol != _Symbol)
+       // Use the guarded selection/history retry path while Renko worker
+       // charts are still being created and synchronized.
+       if(EnsureStableATRHandle(index))
+          RefreshStableATRCache(index,true);
+
+       if(MaxGridDistanceDailyATR>0.0 && MaxGridDistanceATRPeriod>0)
        {
-          if(Period() > PERIOD_MN1 || (int)Period() == 2 || (int)Period() == 3 || (int)Period() == 4 || (int)Period() == 6)
+          // This D1 ATR belongs to the maximum grid-spacing cap, not the
+          // analysis/trailing ATR. External custom feeds commonly publish M1
+          // rates only, so obtain this daily value from the broker symbol.
+          const string dailySymbol = (SymbolData[index].DataMode == MBP_DATA_RENKO_V3 || externalAnalysis)
+                                     ? baseSymbol : analysisSymbol;
+          SymbolData[index].DailyATR_Handle=iATR(dailySymbol,PERIOD_D1,MaxGridDistanceATRPeriod);
+          if(SymbolData[index].DailyATR_Handle==INVALID_HANDLE)
           {
-             if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Warning: ATR_Timeframe=CURRENT is invalid for secondary symbol ", baseSymbol, " on this custom chart. Falling back to M1.");
-             atrTF = PERIOD_M1; 
+             if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                PrintFormat("Error: Failed to create grid-cap Daily ATR handle for %s (D1, period=%d).",
+                            dailySymbol,MaxGridDistanceATRPeriod);
+          }
+          else
+          {
+             RefreshDailyATRCache(index,true);
           }
        }
-    
-       SymbolData[index].ATR_Handle = iATR(analysisSymbol, atrTF, ATR_Period);
-       if(SymbolData[index].ATR_Handle == INVALID_HANDLE)
-          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Error: Failed to create ATR Handle for ", analysisSymbol, " on TF: ", EnumToString(atrTF));
 
        // --- NEW ADX INITIALIZATION ---
        if(UseADX)
@@ -461,6 +775,12 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].LastTradeTime = 0;
    SymbolData[index].DailyProfitLoss = 0;
    SymbolData[index].LastDailyReset = TimeCurrent();
+   SymbolData[index].AccountLossBaselineFloating = 0.0;
+   SymbolData[index].AccountLossRealizedSinceBaseline = 0.0;
+   SymbolData[index].AccountLossBaselineReady = false;
+   SymbolData[index].AccountLossBlocked = false;
+   SymbolData[index].AccountLossClosePending = false;
+   SymbolData[index].AccountLossResumeTime = 0;
    SymbolData[index].GridTargetReached = false;
    SymbolData[index].GridInTrailing = false;
    SymbolData[index].GridInStacking = false;
@@ -468,10 +788,15 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].GridBasketTakeProfit = 0;
    SymbolData[index].GridBasketEntry = 0;
    SymbolData[index].GridBasketVolume = 0;
+   SymbolData[index].GridBasketBaseLot = 0.0;
+   SymbolData[index].LastStackEntryPrice = 0.0;
+   SymbolData[index].LastStackSpacingLogMs = 0;
    SymbolData[index].GridTargetProfit = 0;
    SymbolData[index].GridStackLevels = 0;
    SymbolData[index].GridTrailUpdates = 0;
    SymbolData[index].GridStackMultiplier = 1.0;
+   SymbolData[index].LastStackLot = 0.0;
+   SymbolData[index].LastStackMult = 1.0;
    SymbolData[index].StackLastTrailUpdate = false;
    SymbolData[index].LastStackTime = 0;
    SymbolData[index].LastStackSL = 0;
@@ -500,6 +825,7 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].GridPhase2Active = false;
    SymbolData[index].PendingTrailSL = 0;
    SymbolData[index].HasPendingTrail = false;
+   SymbolData[index].PendingTrailMasterMoved = false;
    SymbolData[index].CurrentGridSequence = 0;
    SymbolData[index].LastGridReset = TimeCurrent();
    SymbolData[index].GridStakeMultiplier = 1.0;
@@ -639,6 +965,7 @@ void DeinitializeSymbolData(int index)
       }
    }
    if(SymbolData[index].ATR_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].ATR_Handle);
+   if(SymbolData[index].DailyATR_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].DailyATR_Handle);
    if(SymbolData[index].ADX_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].ADX_Handle);
    if(SymbolData[index].MA_SL_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].MA_SL_Handle);
 
@@ -694,12 +1021,12 @@ void DeinitializeSymbolData(int index)
 void UpdateVWAP(int symbolIndex)
 {
    // Use 'idx' to access the specific symbol's DataMode
-   // Get Bar 0 (Live) - Uses Smart Getters for Renko Compatibility
+   // Get Bar 0 (Live) through the managed-series getters.
    double close0 = GetClose(symbolIndex, 0);
    double high0  = GetHigh(symbolIndex, 0);
    double low0   = GetLow(symbolIndex, 0);
    
-   // Volume is trickier; for Median Renko we rely on the resolved index
+   // Volume is trickier; use the resolved index for custom series.
    long   vol0   = GetManagedVolume(symbolIndex, 0);
    
    string symbol = SymbolData[symbolIndex].symbol;
@@ -881,7 +1208,7 @@ void BackfillVWAPState(int symbolIndex)
 
    int startIdx = MathMin(1000, totalBars - 1);
    
-   // Optional: Align to start of day if preferred, but 1000 bars is safe for Renko
+   // Optional: Align to start of day if preferred; keep a broad history window.
    
    // 3. Forward Loop to build state up to Bar 1
    for(int k = startIdx; k >= 1; k--)
@@ -1073,21 +1400,23 @@ bool IsFractalLow(string symbol, int i)
 
 //+------------------------------------------------------------------+
 //| Helper: Check if a specific bar is a valid Pivot (High/Low)      |
-//| Includes "Right Side Check" to prevent Renko Stair-stepping      |
+//| Includes a right-side check to prevent unstable trend steps      |
 //+------------------------------------------------------------------+
-bool IsPivotBar(string symbol, ENUM_TIMEFRAMES tf, int barIndex, bool isHigh, int lookback)
+bool IsPivotRateBar(const MqlRates &rates[], const int totalBars,
+                    const int barIndex, const bool isHigh, const int lookback)
 {
-   int totalBars = iBars(symbol, tf);
-   if(barIndex >= totalBars - lookback || barIndex < 1) return false;
+   // Only accept a pivot after all of its newer comparison bars are closed.
+   // Shift zero is still forming and must never make a confirmed level move.
+   if(barIndex <= lookback || barIndex + lookback >= totalBars || barIndex < 1)
+      return false;
 
    // 1. Pivot Value Candidate
-   double pivotVal = isHigh ? iHigh(symbol, tf, barIndex) : iLow(symbol, tf, barIndex);
+   double pivotVal = isHigh ? rates[barIndex].high : rates[barIndex].low;
 
    // 2. Left Side Check (Older bars)
    for(int i = 1; i <= lookback; i++)
    {
-      if(barIndex + i >= totalBars) break;
-      double neighbor = isHigh ? iHigh(symbol, tf, barIndex + i) : iLow(symbol, tf, barIndex + i);
+      double neighbor = isHigh ? rates[barIndex + i].high : rates[barIndex + i].low;
       
       if(isHigh && neighbor >= pivotVal) return false; // Not a high
       if(!isHigh && neighbor <= pivotVal) return false; // Not a low
@@ -1097,9 +1426,9 @@ bool IsPivotBar(string symbol, ENUM_TIMEFRAMES tf, int barIndex, bool isHigh, in
    for(int i = 1; i <= lookback; i++)
    {
       int checkIndex = barIndex - i;
-      if(checkIndex < 0) break; 
+      if(checkIndex <= 0) return false;
 
-      double neighbor = isHigh ? iHigh(symbol, tf, checkIndex) : iLow(symbol, tf, checkIndex);
+      double neighbor = isHigh ? rates[checkIndex].high : rates[checkIndex].low;
       
       if(isHigh && neighbor > pivotVal) return false; // Newer bar is higher
       if(!isHigh && neighbor < pivotVal) return false; // Newer bar is lower
@@ -1111,10 +1440,56 @@ bool IsPivotBar(string symbol, ENUM_TIMEFRAMES tf, int barIndex, bool isHigh, in
 //+------------------------------------------------------------------+
 //| Update box levels (Seamless Visuals + User Selectable Breakout)  |
 //+------------------------------------------------------------------+
+bool BoxExpectedTimeContains(const datetime &times[], const int count, const datetime value)
+{
+   int lo = 0, hi = count - 1;
+   while(lo <= hi)
+   {
+      int mid = lo + (hi - lo) / 2;
+      if(times[mid] == value) return true;
+      if(times[mid] < value) lo = mid + 1;
+      else hi = mid - 1;
+   }
+   return false;
+}
+
+void PruneStaleBoxObjects(const long chartID,
+                          const datetime &highTimes[], const int highCount,
+                          const datetime &lowTimes[], const int lowCount,
+                          const datetime &verticalTimes[], const int verticalCount)
+{
+   int total = ObjectsTotal(chartID, 0, -1);
+   for(int i = total - 1; i >= 0; --i)
+   {
+      string name = ObjectName(chartID, i, 0, -1);
+      if(StringFind(name, "BoxSeg_H_") == 0 && name != "BoxSeg_H_Live")
+      {
+         datetime key = (datetime)StringToInteger(StringSubstr(name, StringLen("BoxSeg_H_")));
+         if(!BoxExpectedTimeContains(highTimes, highCount, key)) ObjectDelete(chartID, name);
+      }
+      else if(StringFind(name, "BoxSeg_L_") == 0 && name != "BoxSeg_L_Live")
+      {
+         datetime key = (datetime)StringToInteger(StringSubstr(name, StringLen("BoxSeg_L_")));
+         if(!BoxExpectedTimeContains(lowTimes, lowCount, key)) ObjectDelete(chartID, name);
+      }
+      else if(StringFind(name, "BoxVert_H_") == 0)
+      {
+         datetime key = (datetime)StringToInteger(StringSubstr(name, StringLen("BoxVert_H_")));
+         if(!BoxExpectedTimeContains(verticalTimes, verticalCount, key)) ObjectDelete(chartID, name);
+      }
+      else if(StringFind(name, "BoxVert_L_") == 0)
+      {
+         datetime key = (datetime)StringToInteger(StringSubstr(name, StringLen("BoxVert_L_")));
+         if(!BoxExpectedTimeContains(verticalTimes, verticalCount, key)) ObjectDelete(chartID, name);
+      }
+   }
+}
+
 void UpdateBoxLevelsForChart(int symbolIndex,
                              const long chartID,
                              string sourceSymbol = "",
-                             ENUM_TIMEFRAMES sourcePeriod = PERIOD_CURRENT)
+                             ENUM_TIMEFRAMES sourcePeriod = PERIOD_CURRENT,
+                             const bool forceRefresh = false)
 {
    string symbol = (sourceSymbol == "") ? SymbolData[symbolIndex].symbol : sourceSymbol;
    if(sourcePeriod == PERIOD_CURRENT)
@@ -1122,6 +1497,29 @@ void UpdateBoxLevelsForChart(int symbolIndex,
 
    int historyDepth = BoxLines_History;
    int lookback = (InpEnableShadowMaster && SymbolData[symbolIndex].Dyn_Box_Lookback > 0) ? SymbolData[symbolIndex].Dyn_Box_Lookback : G_Box_Lookback;
+   bool drawOnChart = ShowBoxLines &&
+                      ((chartID > 0) || (chartID == 0 &&
+                       (symbol == _Symbol || GetBaseSymbol(symbol) == _Symbol)));
+   static string lastRenderedSymbol[256];
+   static datetime lastRenderedBar[256];
+   static long lastRenderedChart[256];
+   static int lastRenderedPeriod[256];
+   static int lastRenderedDepth[256];
+   static int lastRenderedLookback[256];
+   static int lastRenderedBreakout[256];
+   datetime currentBarTime = iTime(symbol, sourcePeriod, 0);
+   if(!drawOnChart && symbolIndex < ArraySize(lastRenderedBar))
+      lastRenderedBar[symbolIndex] = 0;
+   if(!forceRefresh && drawOnChart && symbolIndex < ArraySize(lastRenderedBar) &&
+      currentBarTime > 0 && lastRenderedSymbol[symbolIndex] == symbol &&
+      lastRenderedBar[symbolIndex] == currentBarTime &&
+      lastRenderedChart[symbolIndex] == chartID &&
+      lastRenderedPeriod[symbolIndex] == (int)sourcePeriod &&
+      lastRenderedDepth[symbolIndex] == historyDepth &&
+      lastRenderedLookback[symbolIndex] == lookback &&
+      lastRenderedBreakout[symbolIndex] == (int)BoxBreakoutMethod)
+      return;
+
    int totalBars = iBars(symbol, sourcePeriod);
 
    // Safety check for data availability, but clamp to whatever the chart has loaded.
@@ -1135,15 +1533,33 @@ void UpdateBoxLevelsForChart(int symbolIndex,
    if(historyDepth > maxDrawableHistory)
       historyDepth = maxDrawableHistory;
 
+   // Include older bars needed by the pivot search, but fetch the history in
+   // one operation. Repeated iHigh/iLow/iClose calls inside a 2,000-bar loop
+   // caused avoidable series synchronization and made the visual refresh
+   // both expensive and sensitive to a still-forming bar.
+   int ratesRequested = (int)MathMin(totalBars, historyDepth + 200 + lookback + 2);
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   int ratesCopied = CopyRates(symbol, sourcePeriod, 0, ratesRequested, rates);
+   if(ratesCopied < historyDepth + 1)
+      return;
+   totalBars = ratesCopied;
+   if(historyDepth > totalBars - lookback - 2)
+      historyDepth = totalBars - lookback - 2;
+   if(historyDepth < 1)
+      return;
+
    // --- TEMPORARY STORAGE ---
    double tempHighs[];
    double tempLows[];
-   ArrayResize(tempHighs, 0);
-   ArrayResize(tempLows, 0);
+   ArrayResize(tempHighs, historyDepth + 1);
+   ArrayResize(tempLows, historyDepth + 1);
+   int tempHighCount = 0;
+   int tempLowCount = 0;
 
    // --- INITIAL STATE ---
-   double activeHighLine = iHigh(symbol, sourcePeriod, historyDepth);
-   double activeLowLine  = iLow(symbol, sourcePeriod, historyDepth);
+   double activeHighLine = rates[historyDepth].high;
+   double activeLowLine  = rates[historyDepth].low;
    int periodSeconds = PeriodSeconds(sourcePeriod);
    if(periodSeconds <= 0)
       periodSeconds = 60;
@@ -1151,22 +1567,25 @@ void UpdateBoxLevelsForChart(int symbolIndex,
    // Visual Trackers
    double drawHighVal = activeHighLine;
    double drawLowVal  = activeLowLine;
-   datetime drawStartH = iTime(symbol, sourcePeriod, historyDepth);
-   datetime drawStartL = iTime(symbol, sourcePeriod, historyDepth);
+   datetime drawStartH = rates[historyDepth].time;
+   datetime drawStartL = rates[historyDepth].time;
+   datetime expectedHighTimes[], expectedLowTimes[], expectedVerticalTimes[];
+   int expectedHighCount = 0, expectedLowCount = 0, expectedVerticalCount = 0;
+   ArrayResize(expectedHighTimes, historyDepth + 2);
+   ArrayResize(expectedLowTimes, historyDepth + 2);
+   ArrayResize(expectedVerticalTimes, historyDepth * 2 + 4);
    int segCountH = 0;
    int segCountL = 0;
-   bool drawOnChart = (chartID > 0) || (chartID == 0 && (symbol == _Symbol || GetBaseSymbol(symbol) == _Symbol));
-
    // =================================================================
    // 1. MAIN LOGIC LOOP (PAST -> PRESENT -> LIVE)
    // =================================================================
-   for(int i = historyDepth; i >= 0; i--)
+   for(int i = historyDepth; i >= 1; i--)
    {
       // A. GET DATA FOR THIS BAR
-      double currClose = iClose(symbol, sourcePeriod, i);
-      double currHigh  = iHigh(symbol, sourcePeriod, i);
-      double currLow   = iLow(symbol, sourcePeriod, i);
-      datetime currTime = iTime(symbol, sourcePeriod, i);
+      double currClose = rates[i].close;
+      double currHigh  = rates[i].high;
+      double currLow   = rates[i].low;
+      datetime currTime = rates[i].time;
 
       // ----------------------------------------------------------------
       // B. DETERMINE BREAKOUT PRICES (NEW FEATURE)
@@ -1198,8 +1617,8 @@ void UpdateBoxLevelsForChart(int symbolIndex,
          
          // Snap the Low Line to the last valid Pivot Low
          for(int k=1; k<200; k++) {
-            if(IsPivotBar(symbol, sourcePeriod, i+k, false, lookback)) {
-               activeLowLine = iLow(symbol, sourcePeriod, i+k);
+            if(IsPivotRateBar(rates, totalBars, i+k, false, lookback)) {
+               activeLowLine = rates[i+k].low;
                break;
             }
          }
@@ -1212,8 +1631,8 @@ void UpdateBoxLevelsForChart(int symbolIndex,
          
          // Snap the High Line to the last valid Pivot High
          for(int k=1; k<200; k++) {
-             if(IsPivotBar(symbol, sourcePeriod, i+k, true, lookback)) {
-               activeHighLine = iHigh(symbol, sourcePeriod, i+k);
+             if(IsPivotRateBar(rates, totalBars, i+k, true, lookback)) {
+               activeHighLine = rates[i+k].high;
                break;
             }
          }
@@ -1225,32 +1644,33 @@ void UpdateBoxLevelsForChart(int symbolIndex,
       if(drawOnChart)
       {
          // --- DRAW HIGH SEGMENTS ---
-         if(activeHighLine != drawHighVal || i == 0)
+         if(activeHighLine != drawHighVal)
          {
-            datetime endTime = (i == 0) ? (currTime + periodSeconds) : currTime;
-            string segNameH = (i == 0) ? "BoxSeg_H_Live" : ("BoxSeg_H_" + IntegerToString((long)drawStartH));
+            datetime endTime = currTime;
+            string segNameH = "BoxSeg_H_" + IntegerToString((long)drawStartH);
             
             DrawSteplineSegmentOnChart(chartID, segNameH, drawStartH, endTime, drawHighVal, BoxLines_ColorHigh);
+            expectedHighTimes[expectedHighCount++] = drawStartH;
             
-            if(activeHighLine != drawHighVal)
-            {
-               string vertNameH = "BoxVert_H_" + IntegerToString((long)currTime);
-               DrawVerticalSegmentOnChart(chartID, vertNameH, currTime, drawHighVal, activeHighLine, BoxLines_ColorHigh);
-               drawHighVal = activeHighLine;
-               drawStartH  = currTime;
-               segCountH++;
-            }
-            if(i==0) segCountH++;
+            string vertNameH = "BoxVert_H_" + IntegerToString((long)currTime);
+            DrawVerticalSegmentOnChart(chartID, vertNameH, currTime, drawHighVal, activeHighLine, BoxLines_ColorHigh);
+            expectedVerticalTimes[expectedVerticalCount++] = currTime;
+            drawHighVal = activeHighLine;
+            drawStartH  = currTime;
+            segCountH++;
          }
 
          // --- DRAW LOW SEGMENTS ---
-         if(activeLowLine != drawLowVal || i == 0)
+         if(activeLowLine != drawLowVal)
          {
-            datetime endTime = (i == 0) ? (currTime + periodSeconds) : currTime;
-            string segNameL = (i == 0) ? "BoxSeg_L_Live" : ("BoxSeg_L_" + IntegerToString((long)drawStartL));
+            datetime endTime = currTime;
+            string segNameL = "BoxSeg_L_" + IntegerToString((long)drawStartL);
             
             if(drawLowVal < 999999) 
+            {
                DrawSteplineSegmentOnChart(chartID, segNameL, drawStartL, endTime, drawLowVal, BoxLines_ColorLow);
+               expectedLowTimes[expectedLowCount++] = drawStartL;
+            }
             
             if(activeLowLine != drawLowVal)
             {
@@ -1258,13 +1678,13 @@ void UpdateBoxLevelsForChart(int symbolIndex,
                {
                   string vertNameL = "BoxVert_L_" + IntegerToString((long)currTime);
                   DrawVerticalSegmentOnChart(chartID, vertNameL, currTime, drawLowVal, activeLowLine, BoxLines_ColorLow);
+                  expectedVerticalTimes[expectedVerticalCount++] = currTime;
                }
                
                drawLowVal = activeLowLine;
                drawStartL = currTime;
                segCountL++;
             }
-            if(i==0) segCountL++;
          }
       }
 
@@ -1273,47 +1693,76 @@ void UpdateBoxLevelsForChart(int symbolIndex,
       // =================================================================
       
       // Highs
-      int sH = ArraySize(tempHighs);
-      if(sH == 0 || activeHighLine != tempHighs[sH - 1]) 
+      if(tempHighCount == 0 || activeHighLine != tempHighs[tempHighCount - 1])
       {
-         ArrayResize(tempHighs, sH + 1);
-         tempHighs[sH] = activeHighLine;
+         tempHighs[tempHighCount++] = activeHighLine;
       }
 
       // Lows
-      int sL = ArraySize(tempLows);
-      if(sL == 0 || activeLowLine != tempLows[sL - 1]) 
+      if(tempLowCount == 0 || activeLowLine != tempLows[tempLowCount - 1])
       {
-         ArrayResize(tempLows, sL + 1);
-         tempLows[sL] = activeLowLine;
+         tempLows[tempLowCount++] = activeLowLine;
       }
+   }
+
+   if(drawOnChart)
+   {
+      datetime liveStart = rates[1].time;
+      datetime liveEnd = rates[0].time + periodSeconds;
+      if(liveEnd <= liveStart)
+         liveEnd = liveStart + periodSeconds;
+      DrawSteplineSegmentOnChart(chartID, "BoxSeg_H_Live", drawStartH, liveEnd,
+                                 drawHighVal, BoxLines_ColorHigh);
+      if(drawLowVal < 999999)
+         DrawSteplineSegmentOnChart(chartID, "BoxSeg_L_Live", drawStartL, liveEnd,
+                                    drawLowVal, BoxLines_ColorLow);
    }
 
    // =================================================================
    // 2. POPULATE MAIN ARRAYS FOR EA (Newest -> [0])
    // =================================================================
    
-   SymbolData[symbolIndex].BoxHighCount = ArraySize(tempHighs);
-   for(int k = 0; k < ArraySize(tempHighs); k++)
+   SymbolData[symbolIndex].BoxHighCount = MathMin(tempHighCount, 100);
+   for(int k = 0; k < SymbolData[symbolIndex].BoxHighCount; k++)
    {
-      int reverseIdx = ArraySize(tempHighs) - 1 - k;
-      if(k < 100)
-         SymbolData[symbolIndex].BoxHigh[k] = tempHighs[reverseIdx];
+      int reverseIdx = tempHighCount - 1 - k;
+      SymbolData[symbolIndex].BoxHigh[k] = tempHighs[reverseIdx];
    }
 
-   SymbolData[symbolIndex].BoxLowCount = ArraySize(tempLows);
-   for(int k = 0; k < ArraySize(tempLows); k++)
+   SymbolData[symbolIndex].BoxLowCount = MathMin(tempLowCount, 100);
+   for(int k = 0; k < SymbolData[symbolIndex].BoxLowCount; k++)
    {
-      int reverseIdx = ArraySize(tempLows) - 1 - k;
-      if(k < 100)
-         SymbolData[symbolIndex].BoxLow[k] = tempLows[reverseIdx];
+      int reverseIdx = tempLowCount - 1 - k;
+      SymbolData[symbolIndex].BoxLow[k] = tempLows[reverseIdx];
    }
    
    if(drawOnChart)
    {
+      // Recalculation can change historical pivot boundaries. Keep valid
+      // segments and remove orphaned objects so each refresh represents one
+      // current S/R ladder rather than accumulating old boundaries.
+      ArrayResize(expectedHighTimes, expectedHighCount);
+      ArrayResize(expectedLowTimes, expectedLowCount);
+      ArrayResize(expectedVerticalTimes, expectedVerticalCount);
+      ArraySort(expectedHighTimes);
+      ArraySort(expectedLowTimes);
+      ArraySort(expectedVerticalTimes);
+      PruneStaleBoxObjects(chartID, expectedHighTimes, expectedHighCount,
+                           expectedLowTimes, expectedLowCount,
+                           expectedVerticalTimes, expectedVerticalCount);
       ObjectDelete(chartID, "BoxLine_H_Live");
       ObjectDelete(chartID, "BoxLine_L_Live");
       RequestChartRedraw(chartID);
+      if(symbolIndex < ArraySize(lastRenderedBar))
+      {
+         lastRenderedSymbol[symbolIndex] = symbol;
+         lastRenderedBar[symbolIndex] = currentBarTime;
+         lastRenderedChart[symbolIndex] = chartID;
+         lastRenderedPeriod[symbolIndex] = (int)sourcePeriod;
+         lastRenderedDepth[symbolIndex] = historyDepth;
+         lastRenderedLookback[symbolIndex] = lookback;
+         lastRenderedBreakout[symbolIndex] = (int)BoxBreakoutMethod;
+      }
    }
 
    SyncSharedSymbolRuntimeToBasketClones(symbolIndex);
@@ -1337,12 +1786,6 @@ void RefreshCurrentChartBoxLines(const bool force = false)
    if(IsParallelCoordinatorMode())
       return;
 
-   if(G_IS_DEINIT || !ShowBoxLines)
-   {
-      DeleteBoxObjectsForChart(0);
-      return;
-   }
-
    int symbolIndex = ResolveDashboardHostFocusSymbolIndex(_Symbol);
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
       return;
@@ -1363,7 +1806,18 @@ void RefreshCurrentChartBoxLines(const bool force = false)
    lastChartSymbol = _Symbol;
    lastFocusSymbol = focusSymbol;
    lastRefreshMs = now;
-   UpdateBoxLevelsForChart(symbolIndex, 0, focusSymbol, (ENUM_TIMEFRAMES)ChartPeriod(0));
+   static bool guideReady=false;
+   if(RiskMode==RISK_MODE_GRID && (force || symbolChanged || !guideReady || G_GridGuideDirty))
+   {
+      guideReady=RefreshGridGuide(symbolIndex);
+      G_GridGuideDirty=false;
+   }
+   if(G_IS_DEINIT || !ShowBoxLines)
+   {
+      if(force || symbolChanged || G_IS_DEINIT) DeleteBoxObjectsForChart(0);
+      return;
+   }
+   UpdateBoxLevelsForChart(symbolIndex, 0, focusSymbol, (ENUM_TIMEFRAMES)ChartPeriod(0), force || symbolChanged);
 }
    
 //+------------------------------------------------------------------+
@@ -1579,7 +2033,6 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
       return true;
 
    string symbol = SymbolData[symbolIndex].symbol;
-   string execSymbol = GetBaseSymbol(symbol);
    int tfsChecked = 0;
 
    for(int i = 0; i < 7; i++)
@@ -1652,12 +2105,14 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
          return false; // Trend failed on this TF
 
       // 3. --- BREAKOUT CHECK (Lowest TF Only) ---
-      // We compare Current Price against levels[0] (The most recent COMPLETED box level)
+      // Use the current analysis-series bar. In Renko mode the execution
+      // quote can move without completing a Renko brick, so it must not
+      // advance a custom-chart breakout gate by itself.
       if(BoxTrend_ReqBreakout && tfsChecked == 0) // tfsChecked=0 is the lowest selected TF
         {
-         double currentPrice = (type == ORDER_TYPE_BUY) ?
-                               SymbolInfoDouble(execSymbol, SYMBOL_ASK) :
-                               SymbolInfoDouble(execSymbol, SYMBOL_BID);
+         double currentPrice = iClose(symbol, tf, 0);
+         if(currentPrice <= 0.0)
+            return false;
 
          if(type == ORDER_TYPE_BUY)
            {
@@ -1724,7 +2179,7 @@ bool CheckADXFilter(int symbolIndex)
 //+------------------------------------------------------------------+
 bool IsHammer(int symbolIndex, ENUM_TIMEFRAMES tf, int index)
 {
-   // Use Smart Getters if on Current Timeframe (Renko Support)
+   // Use managed-series getters on the current timeframe.
    bool useSmart = (tf == PERIOD_CURRENT);
    string symbol = SymbolData[symbolIndex].symbol;
 
@@ -1843,14 +2298,14 @@ void PrintDebugValues(int symbolIndex)
      }
 
 // 2. Check ATR
-   double atrBuf[];
-   if(CopyBuffer(SymbolData[symbolIndex].ATR_Handle, 0, 0, 1, atrBuf) > 0)
+   double atrValue=0.0;
+   if(GetStableATR(symbolIndex,atrValue))
      {
-      debugOutput += "| ATR: " + DoubleToString(atrBuf[0], _Digits);
+      debugOutput += "| ATR(closed): " + DoubleToString(atrValue, _Digits);
      }
    else
      {
-      debugOutput += "| ATR: FAIL";
+      debugOutput += "| ATR(closed): unavailable";
      }
 
    if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(debugOutput);
@@ -1914,7 +2369,7 @@ double GetCurrencyStrength(string currency)
    if(StringLen(_Symbol) > 6)
    {
        suffix = StringSubstr(_Symbol, 6);
-       // Ignore your custom Renko generator suffixes during extraction
+       // Ignore common external custom-chart suffixes during extraction.
        if(StringFind(suffix, "_ATR") >= 0 || StringFind(suffix, "Renko") >= 0) suffix = "";
    }
 
