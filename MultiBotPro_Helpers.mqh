@@ -2487,21 +2487,106 @@ void AppendDebtLedgerEvent(string symbol, string eventType, double deltaAmount, 
 //+------------------------------------------------------------------+
 //| Helper: Check if Hedge Master has blocked trading                |
 //+------------------------------------------------------------------+
-bool IsHedgeBlocked()
+bool IsHedgeBlocked(string &blockReason)
 {
+   blockReason = "";
    if(!IsBridgeRuntimeEnabled()) return false;
 
    // Stop flag (hard block)
    string stopVar = InpHedgeChannel + "_STOP_FLAG";
    if(GlobalVariableCheck(stopVar) && GlobalVariableGet(stopVar) > 0.1)
+   {
+      blockReason = "master hard-stop flag";
       return true;
+   }
 
-   // Pause flag (cooldown / temporary block)
+   // A pause is temporary and must be tied to its expiry. Older builds only
+   // checked this flag, so a denial/kill feedback could block entries forever.
    string pauseVar = InpHedgeChannel + "_PAUSE_FLAG";
    if(GlobalVariableCheck(pauseVar) && GlobalVariableGet(pauseVar) > 0.1)
-      return true;
+   {
+      string cooldownVar = InpHedgeChannel + "_COOLDOWN_TIMER";
+      double resumeAt = 0.0;
+      bool hasCooldown = GlobalVariableCheck(cooldownVar);
+      if(hasCooldown)
+         resumeAt = GlobalVariableGet(cooldownVar);
+
+      double now = (double)TimeCurrent();
+      if(hasCooldown && resumeAt > now)
+      {
+         blockReason = StringFormat("hedge cooldown (%d sec remaining)", (int)MathCeil(resumeAt - now));
+         return true;
+      }
+
+      // Expired or orphaned pause: clear it once, so every worker on this
+      // shared hedge channel resumes consistently without a master reset.
+      bool cleared = GlobalVariableDel(pauseVar);
+      if(hasCooldown)
+         GlobalVariableDel(cooldownVar);
+      if(cleared && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("Hedge channel pause expired/invalid; trading gate reopened | channel=%s", InpHedgeChannel);
+   }
 
    return false;
+}
+
+bool IsHedgeBlocked()
+{
+   string blockReason;
+   return IsHedgeBlocked(blockReason);
+}
+
+string GetSymbolHedgeCooldownGVName(const string symbol)
+{
+   string base = GetBaseSymbol(symbol);
+   if(base == "")
+      base = symbol;
+   StringToUpper(base);
+   return InpHedgeChannel + "_SYM_CD_" + base;
+}
+
+void SetSymbolHedgeCooldown(const string symbol, const int cooldownMinutes)
+{
+   if(symbol == "")
+      return;
+   int mins = (cooldownMinutes > 0) ? cooldownMinutes : 2;
+   double resumeAt = (double)(TimeCurrent() + (mins * 60));
+   GlobalVariableSet(GetSymbolHedgeCooldownGVName(symbol), resumeAt);
+}
+
+bool IsSymbolHedgeBlocked(const int symbolIndex, string &blockReason)
+{
+   blockReason = "";
+   if(!IsBridgeRuntimeEnabled() || symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
+      return false;
+
+   string sym = GetManagedBaseSymbol(symbolIndex);
+   if(sym == "")
+      sym = SymbolData[symbolIndex].symbol;
+   if(sym == "")
+      return false;
+
+   string cooldownVar = GetSymbolHedgeCooldownGVName(sym);
+   if(!GlobalVariableCheck(cooldownVar))
+      return false;
+
+   double resumeAt = GlobalVariableGet(cooldownVar);
+   double now = (double)TimeCurrent();
+   if(resumeAt > now)
+   {
+      blockReason = StringFormat("symbol hedge cooldown (%d sec remaining)", (int)MathCeil(resumeAt - now));
+      return true;
+   }
+
+   if(GlobalVariableDel(cooldownVar) && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("Symbol hedge cooldown expired; trading gate reopened | channel=%s symbol=%s", InpHedgeChannel, sym);
+   return false;
+}
+
+bool IsSymbolHedgeBlocked(const int symbolIndex)
+{
+   string blockReason;
+   return IsSymbolHedgeBlocked(symbolIndex, blockReason);
 }
 
 //+------------------------------------------------------------------+

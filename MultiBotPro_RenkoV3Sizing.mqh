@@ -43,6 +43,58 @@ string MBP_RenkoV3CompletedTimeKey(const string output)
    return MBP_RenkoV3ReadyKey(output) + ".T";
 }
 
+string MBP_RenkoV3OwnerHighKey(const string output)
+{
+   return MBP_RenkoV3ReadyKey(output) + ".OH";
+}
+
+string MBP_RenkoV3OwnerLowKey(const string output)
+{
+   return MBP_RenkoV3ReadyKey(output) + ".OL";
+}
+
+bool MBP_SetRenkoV3OwnerChartId(const string output, const long chartId)
+{
+   if(output == "" || chartId <= 0)
+      return false;
+   const long high = chartId / 1000000;
+   const long low = chartId % 1000000;
+   return (GlobalVariableSet(MBP_RenkoV3OwnerHighKey(output), (double)high) != 0 &&
+           GlobalVariableSet(MBP_RenkoV3OwnerLowKey(output), (double)low) != 0);
+}
+
+void MBP_ClearRenkoV3OwnerChartId(const string output)
+{
+   if(output == "")
+      return;
+   string hi = MBP_RenkoV3OwnerHighKey(output);
+   string lo = MBP_RenkoV3OwnerLowKey(output);
+   string legacy = MBP_RenkoV3ReadyKey(output) + ".OWN";
+   if(GlobalVariableCheck(hi)) GlobalVariableDel(hi);
+   if(GlobalVariableCheck(lo)) GlobalVariableDel(lo);
+   if(GlobalVariableCheck(legacy)) GlobalVariableDel(legacy);
+}
+
+long MBP_RenkoV3OwnerChartId(const string output)
+{
+   if(output == "")
+      return 0;
+   string hi = MBP_RenkoV3OwnerHighKey(output);
+   string lo = MBP_RenkoV3OwnerLowKey(output);
+   if(!GlobalVariableCheck(hi) || !GlobalVariableCheck(lo))
+      return 0;
+   const long high = (long)GlobalVariableGet(hi);
+   const long low = (long)GlobalVariableGet(lo);
+   if(high <= 0 && low <= 0)
+      return 0;
+   return (high * 1000000) + low;
+}
+
+bool MBP_IsRenkoV3WorkerOwner(const string output, const long chartId)
+{
+   return (chartId > 0 && MBP_RenkoV3OwnerChartId(output) == chartId);
+}
+
 int MBP_RenkoV3CompletedShift(const string output, const ENUM_TIMEFRAMES timeframe)
 {
    if(MBP_RenkoV3ExternalSymbol(output))
@@ -51,12 +103,39 @@ int MBP_RenkoV3CompletedShift(const string output, const ENUM_TIMEFRAMES timefra
    if(!GlobalVariableGet(MBP_RenkoV3CompletedTimeKey(output), completed_time) ||
       completed_time <= 0)
       return -1;
-   const int shift = iBarShift(output, timeframe, (datetime)completed_time, timeframe == PERIOD_M1);
-   if(shift != 0 || timeframe == PERIOD_M1)
+   const datetime completed = (datetime)completed_time;
+   if(timeframe == PERIOD_M1)
+   {
+      int shift = iBarShift(output, PERIOD_M1, completed, true);
+      if(shift >= 0)
+         return shift;
+      // Custom Renko V3 bars carry exact second-level timestamps; scan the
+      // newest bars directly before falling back to iBarShift(completed, false)
+      // (never truncate to completed_minute, which skips bars after a gap).
+      for(int s = 0; s < 16; ++s)
+      {
+         const datetime t = iTime(output, PERIOD_M1, s);
+         if(t <= 0)
+            break;
+         if(t == completed)
+            return s;
+         if(t < completed)
+            break;
+      }
+      shift = iBarShift(output, PERIOD_M1, completed, false);
+      if(shift < 0)
+         return -1;
+      const datetime bar_time = iTime(output, PERIOD_M1, shift);
+      if(bar_time <= 0 || MathAbs((long)bar_time - (long)completed) > 60)
+         return -1;
+      return shift;
+   }
+   const int shift = iBarShift(output, timeframe, completed, false);
+   if(shift != 0)
       return shift;
    // A higher timeframe can aggregate the preview and completed brick
    // into the same bar. Use the preceding aggregate in that case.
-   return iTime(output, PERIOD_M1, 0) > (datetime)completed_time ? 1 : 0;
+   return iTime(output, PERIOD_M1, 0) > completed ? 1 : 0;
 }
 
 bool MBP_RenkoV3FeedReady(const string output)
@@ -67,7 +146,11 @@ bool MBP_RenkoV3FeedReady(const string output)
    if(!GlobalVariableGet(MBP_RenkoV3ReadyKey(output), heartbeat) || heartbeat <= 0)
       return false;
    const double age = (double)GetTickCount64() - heartbeat;
-   return age >= 0 && age <= 5000;
+    // Timer handlers across charts are serialized and can exceed five seconds
+    // while MT5 synchronizes a custom series. A stale *readiness* pulse should
+    // not invalidate a feed that already has synchronized bars; sequence and
+    // live-quote checks still prevent consuming partial data.
+    return age >= 0 && age <= 30000;
 }
 
 class CRenkoV3Sizing

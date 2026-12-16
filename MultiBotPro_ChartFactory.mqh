@@ -19,8 +19,26 @@ private:
    CCustomTimeEngine   m_customTime;
    CRenkoV3Engine      m_renko;
    bool                m_externalRenko;
+   bool                m_handedOffToWorker;
+   bool                m_reclaimingFromWorker;
    ulong               m_lastLevels;
+   ulong               m_lastWorkerStartFailLogMs;
    string              m_levelsSignature;
+
+   bool StartRenkoV3Engine(const int daysBack, const bool rebuild, const bool preserveReady)
+   {
+      if(!MBP_OwnsCustomSymbol(m_customSymbol)) return false;
+      const string key = MBP_RenkoV3CheckpointPath(m_customSymbol, daysBack);
+      const datetime now = TimeCurrent();
+      const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
+                             : (datetime)(now - (long)daysBack * 86400);
+      m_renko.SetPreviewIntervalMs((ulong)MathMax(50, MathMin(1000, InpRenkoV3LivePublishMs)));
+      return (start < now &&
+              m_renko.Start(m_symbol, m_customSymbol, key, start,
+                            InpRenkoV3TickHistory, rebuild, InpRenkoV3Wicks,
+                            InpRenkoV3Preview, InpRenkoV3Sizing, InpRenkoV3Size,
+                            InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod, preserveReady));
+   }
 
    void Level(const string key, const double price, const color ink,
               const string caption, const string tooltip)
@@ -193,7 +211,9 @@ public:
 
 public:
    CChartFactory() : m_chartType(MBP_CHART_STANDARD), m_historyDays(5),
-                     m_chartID(0), m_isPrepared(false), m_externalRenko(false), m_lastLevels(0) {}
+                     m_chartID(0), m_isPrepared(false), m_externalRenko(false),
+                     m_handedOffToWorker(false), m_reclaimingFromWorker(false),
+                     m_lastLevels(0), m_lastWorkerStartFailLogMs(0) {}
 
    void Init(const string symbol, const ENUM_MBP_CHART_MODE type,
              const string suffix, const int value = 0, const int historyDays = 5)
@@ -204,6 +224,9 @@ public:
       m_chartID = 0;
       m_isPrepared = false;
       m_externalRenko = false;
+      m_handedOffToWorker = false;
+      m_reclaimingFromWorker = false;
+      m_lastWorkerStartFailLogMs = 0;
 
       string actualSuffix = suffix;
       if(actualSuffix != "" && StringSubstr(actualSuffix, 0, 1) != "_" &&
@@ -308,18 +331,12 @@ public:
          return m_customTime.BuildHistory(historyDays);
       if(m_chartType == MBP_CHART_RENKO_V3)
       {
-         if(IsParallelWorkerMode() || m_externalRenko)
+         if(IsParallelWorkerMode() || m_externalRenko || m_handedOffToWorker)
             return HasUsableHistory();
-         if(!MBP_OwnsCustomSymbol(m_customSymbol)) return false;
-         const string key = MBP_RenkoV3CheckpointPath(m_customSymbol, historyDays);
-         const datetime now = TimeCurrent();
-         const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
-                                : (datetime)(now - (long)historyDays * 86400);
-         if(start >= now || !m_renko.Start(m_symbol, m_customSymbol, key, start,
-                           InpRenkoV3TickHistory, InpRenkoV3ForceRebuild, InpRenkoV3Wicks,
-                           InpRenkoV3Preview, InpRenkoV3Sizing, InpRenkoV3Size,
-                           InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod))
+         const bool rebuild = m_reclaimingFromWorker ? false : InpRenkoV3ForceRebuild;
+         if(!StartRenkoV3Engine(historyDays, rebuild, m_reclaimingFromWorker))
             return false;
+         m_reclaimingFromWorker = false;
          m_renko.Pump();
          return m_renko.Ready();
       }
@@ -350,12 +367,91 @@ public:
       return processed;
    }
 
+   bool IsHandedOffToWorker() const { return m_handedOffToWorker; }
+   void MarkHandedOffToWorker() { m_handedOffToWorker = true; }
+   bool CanHandoffToWorker() const
+   {
+      return (m_chartType == MBP_CHART_RENKO_V3 && !m_externalRenko &&
+              !IsParallelWorkerMode() && !m_handedOffToWorker &&
+              m_renko.Started() && m_renko.Ready());
+   }
+
+   bool PauseForWorkerHandoff()
+   {
+      if(m_chartType != MBP_CHART_RENKO_V3 || IsParallelWorkerMode() || m_externalRenko)
+         return false;
+      if(!m_renko.HandoffPause())
+         return false;
+      m_handedOffToWorker = true;
+      return true;
+   }
+
+   void ResumeFromWorkerHandoff()
+   {
+      if(m_chartType != MBP_CHART_RENKO_V3 || IsParallelWorkerMode() || m_externalRenko)
+         return;
+      if(m_handedOffToWorker)
+      {
+         m_handedOffToWorker = false;
+         m_reclaimingFromWorker = true;
+      }
+   }
+
+   void ProcessWorkerRenkoTimer()
+   {
+      if(m_chartType != MBP_CHART_RENKO_V3 || !IsParallelWorkerMode() || m_externalRenko)
+         return;
+      SyncBrokerLevels();
+      const bool isOwner = MBP_IsRenkoV3WorkerOwner(m_customSymbol, ChartID());
+      if(isOwner)
+      {
+         if(!m_renko.Started())
+         {
+            if(!StartRenkoV3Engine(m_historyDays, false, true))
+            {
+               const ulong nowMs = GetTickCount64();
+               if(m_lastWorkerStartFailLogMs == 0 || (nowMs >= m_lastWorkerStartFailLogMs && nowMs - m_lastWorkerStartFailLogMs >= 10000))
+               {
+                  m_lastWorkerStartFailLogMs = nowMs;
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                     Print("[Renko V3] Worker chart ", ChartID(), " waiting to start live producer for ",
+                           m_symbol, " -> ", m_customSymbol,
+                           " (owns_symbol=", (MBP_OwnsCustomSymbol(m_customSymbol) ? "true" : "false"),
+                           ", last_error=", GetLastError(), ").");
+               }
+               return;
+            }
+            m_lastWorkerStartFailLogMs = 0;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print("[Renko V3] Worker chart ", ChartID(), " started live producer for ",
+                     m_symbol, " -> ", m_customSymbol, ".");
+         }
+         if(m_renko.Started())
+            m_renko.Pump();
+      }
+      else if(m_renko.Started())
+      {
+         m_renko.HandoffPause();
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print("[Renko V3] Worker chart ", ChartID(), " paused live producer for ",
+                  m_symbol, " -> ", m_customSymbol, " (ownership revoked).");
+      }
+   }
+
    void ProcessTimer(const MqlTick &tick, const bool hasLiveTick)
    {
       if(m_chartType == MBP_CHART_RENKO_V3)
       {
+         if(IsParallelWorkerMode())
+         {
+            if(!m_externalRenko)
+               ProcessWorkerRenkoTimer();
+            return;
+         }
+         if(m_handedOffToWorker)
+            return;
          SyncBrokerLevels();
-         if(!IsParallelWorkerMode() && !m_externalRenko)
+         if(!m_externalRenko)
          {
             if(m_renko.Started())
                m_renko.Pump();
@@ -390,7 +486,22 @@ public:
       }
       if(m_chartType == MBP_CHART_HEIKEN_ASHI) m_heikenAshi.Deinit();
       else if(m_chartType == MBP_CHART_CUSTOM_TIME) m_customTime.Deinit();
-      else if(m_chartType == MBP_CHART_RENKO_V3) m_renko.Stop();
+      else if(m_chartType == MBP_CHART_RENKO_V3)
+      {
+         if(IsParallelWorkerMode())
+         {
+            if(m_renko.Started() && !m_renko.HandoffPause())
+               m_renko.Stop();
+            if(MBP_IsRenkoV3WorkerOwner(m_customSymbol, ChartID()))
+               MBP_ClearRenkoV3OwnerChartId(m_customSymbol);
+         }
+         else
+         {
+            if(!(G_CoordinatorReloading && m_handedOffToWorker))
+               MBP_ClearRenkoV3OwnerChartId(m_customSymbol);
+            m_renko.Stop();
+         }
+      }
    }
 
    void RefreshNativeVisuals(const bool allowFullRedraw = false)
@@ -418,6 +529,7 @@ public:
    string GetCustomSymbol() { return m_customSymbol; }
    ENUM_MBP_CHART_MODE GetChartType() { return m_chartType; }
    long GetChartID() { return m_chartID; }
+   bool IsRenkoV3Ready() const { return (m_chartType != MBP_CHART_RENKO_V3 || m_externalRenko || m_renko.Ready()); }
 
 private:
    bool EnsureCustomSymbol(const string base, const string custom)
@@ -489,7 +601,7 @@ private:
    bool HasUsableHistory()
    {
       if(m_chartType == MBP_CHART_STANDARD) return true;
-      if(m_chartType == MBP_CHART_RENKO_V3 && !IsParallelWorkerMode() && !m_externalRenko)
+      if(m_chartType == MBP_CHART_RENKO_V3 && !IsParallelWorkerMode() && !m_externalRenko && !m_handedOffToWorker)
          return m_renko.Ready();
       if(m_chartType == MBP_CHART_RENKO_V3 && !m_externalRenko && !MBP_RenkoV3FeedReady(m_customSymbol))
          return false;

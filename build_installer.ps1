@@ -81,7 +81,17 @@ foreach ($name in "ShadowMaster","init_database") {
     $source = Join-Path $ProjectRoot "PythonApp\$name.py"
     $extra = @()
     if ($name -eq "ShadowMaster") {
-        $extra = @("--add-data", "${lexicon};nltk_data/sentiment", "--exclude-module", "scipy", "--exclude-module", "matplotlib", "--exclude-module", "sklearn")
+        # ShadowMaster is headless and does not use pandas Styler. Exclude
+        # optional GUI/Styler modules so PyInstaller does not bundle a broken
+        # Tcl/Tk install or warn about the unused optional jinja2 dependency.
+        $extra = @(
+            "--add-data", "${lexicon};nltk_data/sentiment",
+            "--exclude-module", "scipy",
+            "--exclude-module", "matplotlib",
+            "--exclude-module", "sklearn",
+            "--exclude-module", "tkinter",
+            "--exclude-module", "pandas.io.formats.style"
+        )
     }
     & $python -m PyInstaller @extra --clean --noconfirm --onefile --console --name $name --distpath $dist --workpath $work --specpath $spec $source
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $name." }

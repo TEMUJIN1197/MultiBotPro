@@ -21,7 +21,9 @@ bool MBP_SaveRenkoV3Checkpoint(const string path, SRenkoV3Checkpoint &state)
    const int file = FileOpen(temporary, FILE_WRITE | FILE_BIN);
    if(file == INVALID_HANDLE)
       return false;
-   state.version = 2;
+   // Version 3 switches the publisher to source-time Renko bars and removes
+   // tick-derived time bars. Force one clean rebuild of older V3 chart data.
+   state.version = 3;
    const bool written = FileWriteStruct(file, state) == sizeof(SRenkoV3Checkpoint);
    FileFlush(file);
    FileClose(file);
@@ -36,7 +38,7 @@ bool MBP_LoadRenkoV3Checkpoint(const string path, SRenkoV3Checkpoint &state)
    const bool read = FileSize(file) == sizeof(SRenkoV3Checkpoint) &&
                      FileReadStruct(file, state) == sizeof(SRenkoV3Checkpoint);
    FileClose(file);
-   return read && state.version == 2 && state.display_origin > 0 &&
+   return read && state.version == 3 && state.display_origin > 0 &&
           state.last_minute >= 0 && state.last_tick_msc >= 0 &&
           state.ticks_at_last_msc >= 0 &&
           (state.last_tick_msc == 0 ? state.ticks_at_last_msc == 0

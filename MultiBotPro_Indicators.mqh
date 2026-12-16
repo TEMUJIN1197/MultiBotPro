@@ -154,11 +154,13 @@ bool EnsureDailyATRHandle(const int index)
    if(SymbolData[index].DailyATR_Handle != INVALID_HANDLE)
       return true;
 
-   string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ?
-                 SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
-   if(SymbolData[index].DataMode == MBP_DATA_RENKO_V3 ||
-      MBP_IsExternalCustomAnalysisSymbol(symbol))
-      symbol = GetManagedBaseSymbol(index);
+   // Grid-cap ATR is defined on the executable broker symbol (daily bars),
+   // never on a synthetic/custom analysis feed. Custom feeds may not publish
+   // D1 history and their names can appear before their producer is ready.
+   string symbol=GetManagedBaseSymbol(index);
+   if(symbol=="")
+      symbol=(StringLen(SymbolData[index].BaseSymbol)>0) ?
+             SymbolData[index].BaseSymbol : SymbolData[index].symbol;
    if(MaxGridDistanceATRPeriod<=0)
    {
       ulong now=GetTickCount64();
@@ -170,10 +172,32 @@ bool EnsureDailyATRHandle(const int index)
       }
       return false;
    }
+   // A failed iATR handle was previously retried on every timer pass
+   // (125 ms), flooding the terminal journal while a custom chart/source was
+   // starting. Rate-limit handle creation; cache reads can still proceed from
+   // the last valid daily snapshot during this retry window.
+   const ulong now=GetTickCount64();
+   if(SymbolData[index].DailyATR_LastAttemptMs>0 &&
+      now>=SymbolData[index].DailyATR_LastAttemptMs &&
+      now-SymbolData[index].DailyATR_LastAttemptMs<5000)
+      return false;
+   SymbolData[index].DailyATR_LastAttemptMs=now;
+
+   ResetLastError();
+   if(!SymbolSelect(symbol,true))
+   {
+      if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
+      {
+         SymbolData[index].DailyATR_LastWarnMs=now;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("Grid-cap daily ATR waiting for executable symbol %s to become selectable; retry in 5s.",symbol);
+      }
+      return false;
+   }
+
    int handle=iATR(symbol,PERIOD_D1,MaxGridDistanceATRPeriod);
    if(handle==INVALID_HANDLE)
    {
-      ulong now=GetTickCount64();
       if(now-SymbolData[index].DailyATR_LastWarnMs>=30000)
       {
          SymbolData[index].DailyATR_LastWarnMs=now;
@@ -696,19 +720,8 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
           // This D1 ATR belongs to the maximum grid-spacing cap, not the
           // analysis/trailing ATR. External custom feeds commonly publish M1
           // rates only, so obtain this daily value from the broker symbol.
-          const string dailySymbol = (SymbolData[index].DataMode == MBP_DATA_RENKO_V3 || externalAnalysis)
-                                     ? baseSymbol : analysisSymbol;
-          SymbolData[index].DailyATR_Handle=iATR(dailySymbol,PERIOD_D1,MaxGridDistanceATRPeriod);
-          if(SymbolData[index].DailyATR_Handle==INVALID_HANDLE)
-          {
-             if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
-                PrintFormat("Error: Failed to create grid-cap Daily ATR handle for %s (D1, period=%d).",
-                            dailySymbol,MaxGridDistanceATRPeriod);
-          }
-          else
-          {
+          if(EnsureDailyATRHandle(index))
              RefreshDailyATRCache(index,true);
-          }
        }
 
        // --- NEW ADX INITIALIZATION ---
@@ -1507,10 +1520,22 @@ void UpdateBoxLevelsForChart(int symbolIndex,
    static int lastRenderedDepth[256];
    static int lastRenderedLookback[256];
    static int lastRenderedBreakout[256];
+   static int lastRenderedFirstVisible[256];
+   static int lastRenderedVisibleBars[256];
+   int curFirstVisible = 0;
+   int curVisibleBars = 0;
+   if(drawOnChart)
+   {
+      curFirstVisible = (int)ChartGetInteger(chartID, CHART_FIRST_VISIBLE_BAR);
+      curVisibleBars = (int)ChartGetInteger(chartID, CHART_VISIBLE_BARS);
+   }
+   bool viewportChanged = (drawOnChart && symbolIndex < ArraySize(lastRenderedFirstVisible) &&
+                           (MathAbs(curFirstVisible - lastRenderedFirstVisible[symbolIndex]) > 15 ||
+                            MathAbs(curVisibleBars - lastRenderedVisibleBars[symbolIndex]) > 15));
    datetime currentBarTime = iTime(symbol, sourcePeriod, 0);
    if(!drawOnChart && symbolIndex < ArraySize(lastRenderedBar))
       lastRenderedBar[symbolIndex] = 0;
-   if(!forceRefresh && drawOnChart && symbolIndex < ArraySize(lastRenderedBar) &&
+   if(!forceRefresh && !viewportChanged && drawOnChart && symbolIndex < ArraySize(lastRenderedBar) &&
       currentBarTime > 0 && lastRenderedSymbol[symbolIndex] == symbol &&
       lastRenderedBar[symbolIndex] == currentBarTime &&
       lastRenderedChart[symbolIndex] == chartID &&
@@ -1549,6 +1574,21 @@ void UpdateBoxLevelsForChart(int symbolIndex,
    if(historyDepth < 1)
       return;
 
+   int drawOldestBar = historyDepth;
+   int drawNewestBar = 1;
+   if(drawOnChart)
+   {
+      int visBars = (curVisibleBars > 0) ? curVisibleBars : 200;
+      int firstVis = (curFirstVisible > 0) ? curFirstVisible : visBars;
+      const int visMargin = 40;
+      drawOldestBar = (int)MathMin(historyDepth, firstVis + visMargin);
+      drawNewestBar = (int)MathMax(1, firstVis - visBars - visMargin);
+      if(drawOldestBar - drawNewestBar > 400)
+         drawOldestBar = MathMin(historyDepth, drawNewestBar + 400);
+      if(drawOldestBar < drawNewestBar)
+         drawOldestBar = drawNewestBar;
+   }
+
    // --- TEMPORARY STORAGE ---
    double tempHighs[];
    double tempLows[];
@@ -1569,6 +1609,8 @@ void UpdateBoxLevelsForChart(int symbolIndex,
    double drawLowVal  = activeLowLine;
    datetime drawStartH = rates[historyDepth].time;
    datetime drawStartL = rates[historyDepth].time;
+   int drawStartHBar = historyDepth;
+   int drawStartLBar = historyDepth;
    datetime expectedHighTimes[], expectedLowTimes[], expectedVerticalTimes[];
    int expectedHighCount = 0, expectedLowCount = 0, expectedVerticalCount = 0;
    ArrayResize(expectedHighTimes, historyDepth + 2);
@@ -1646,45 +1688,48 @@ void UpdateBoxLevelsForChart(int symbolIndex,
          // --- DRAW HIGH SEGMENTS ---
          if(activeHighLine != drawHighVal)
          {
-            datetime endTime = currTime;
-            string segNameH = "BoxSeg_H_" + IntegerToString((long)drawStartH);
-            
-            DrawSteplineSegmentOnChart(chartID, segNameH, drawStartH, endTime, drawHighVal, BoxLines_ColorHigh);
-            expectedHighTimes[expectedHighCount++] = drawStartH;
-            
-            string vertNameH = "BoxVert_H_" + IntegerToString((long)currTime);
-            DrawVerticalSegmentOnChart(chartID, vertNameH, currTime, drawHighVal, activeHighLine, BoxLines_ColorHigh);
-            expectedVerticalTimes[expectedVerticalCount++] = currTime;
+            if(drawStartHBar >= drawNewestBar && i <= drawOldestBar)
+            {
+               datetime endTime = currTime;
+               string segNameH = "BoxSeg_H_" + IntegerToString((long)drawStartH);
+               DrawSteplineSegmentOnChart(chartID, segNameH, drawStartH, endTime, drawHighVal, BoxLines_ColorHigh);
+               expectedHighTimes[expectedHighCount++] = drawStartH;
+            }
+
+            if(i <= drawOldestBar && i >= drawNewestBar)
+            {
+               string vertNameH = "BoxVert_H_" + IntegerToString((long)currTime);
+               DrawVerticalSegmentOnChart(chartID, vertNameH, currTime, drawHighVal, activeHighLine, BoxLines_ColorHigh);
+               expectedVerticalTimes[expectedVerticalCount++] = currTime;
+            }
             drawHighVal = activeHighLine;
             drawStartH  = currTime;
+            drawStartHBar = i;
             segCountH++;
          }
 
          // --- DRAW LOW SEGMENTS ---
          if(activeLowLine != drawLowVal)
          {
-            datetime endTime = currTime;
-            string segNameL = "BoxSeg_L_" + IntegerToString((long)drawStartL);
-            
-            if(drawLowVal < 999999) 
+            if(drawLowVal < 999999 && drawStartLBar >= drawNewestBar && i <= drawOldestBar)
             {
+               datetime endTime = currTime;
+               string segNameL = "BoxSeg_L_" + IntegerToString((long)drawStartL);
                DrawSteplineSegmentOnChart(chartID, segNameL, drawStartL, endTime, drawLowVal, BoxLines_ColorLow);
                expectedLowTimes[expectedLowCount++] = drawStartL;
             }
-            
-            if(activeLowLine != drawLowVal)
+
+            if(drawLowVal < 999999 && activeLowLine < 999999 && i <= drawOldestBar && i >= drawNewestBar)
             {
-               if(drawLowVal < 999999 && activeLowLine < 999999)
-               {
-                  string vertNameL = "BoxVert_L_" + IntegerToString((long)currTime);
-                  DrawVerticalSegmentOnChart(chartID, vertNameL, currTime, drawLowVal, activeLowLine, BoxLines_ColorLow);
-                  expectedVerticalTimes[expectedVerticalCount++] = currTime;
-               }
-               
-               drawLowVal = activeLowLine;
-               drawStartL = currTime;
-               segCountL++;
+               string vertNameL = "BoxVert_L_" + IntegerToString((long)currTime);
+               DrawVerticalSegmentOnChart(chartID, vertNameL, currTime, drawLowVal, activeLowLine, BoxLines_ColorLow);
+               expectedVerticalTimes[expectedVerticalCount++] = currTime;
             }
+
+            drawLowVal = activeLowLine;
+            drawStartL = currTime;
+            drawStartLBar = i;
+            segCountL++;
          }
       }
 
@@ -1762,6 +1807,8 @@ void UpdateBoxLevelsForChart(int symbolIndex,
          lastRenderedDepth[symbolIndex] = historyDepth;
          lastRenderedLookback[symbolIndex] = lookback;
          lastRenderedBreakout[symbolIndex] = (int)BoxBreakoutMethod;
+         lastRenderedFirstVisible[symbolIndex] = curFirstVisible;
+         lastRenderedVisibleBars[symbolIndex] = curVisibleBars;
       }
    }
 

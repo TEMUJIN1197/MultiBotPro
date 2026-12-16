@@ -1707,7 +1707,7 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
          string payloadJson = "";
          if(V3_SelectReplyRow(InpV3_SQLitePath, InpHedgeChannel, reqIdStr, replyRowId, replyAction, payloadJson))
          {
-            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId);
+            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, InpHedgeChannel);
             return (replyAction == 1);
          }
       }

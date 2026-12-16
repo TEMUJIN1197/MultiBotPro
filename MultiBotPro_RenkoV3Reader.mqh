@@ -10,6 +10,8 @@ private:
    MqlRates m_minutes[];
    long m_minute_sizes[];
    MqlTick m_ticks[];
+   long m_tick_sizes[1024];
+   int m_tick_ordinals[1024];
    datetime m_next_minute;
    long m_next_tick;
    datetime m_end_minute;
@@ -29,6 +31,11 @@ public:
    {
       m_next_minute = history_start;
       m_next_tick = tick_start;
+      m_index = 0;
+      m_count = 0;
+      m_ordinal_time = 0;
+      m_ordinal = 0;
+      m_pending_minute = false;
    }
 
    // Advance at most one history window per call. Keep the current item
@@ -62,7 +69,7 @@ public:
             return false;
          m_pending_minute = true;
       }
-      const ulong deadline = GetMicrosecondCount() + 12000;
+      const ulong deadline = GetMicrosecondCount() + 40000;
       for(int steps = 0; m_index < m_count && steps < 1440; ++steps)
       {
          if(steps > 0 && steps % 32 == 0 && GetMicrosecondCount() >= deadline)
@@ -104,21 +111,34 @@ public:
          m_ordinal_time = 0;
          m_ordinal = 0;
       }
-      for(int steps = 0; m_index < m_count && steps < 1024; ++steps)
+      const int batch_count = MathMin(1024, m_count - m_index);
+      long ordinal_time = m_ordinal_time;
+      int ordinal = m_ordinal;
+      for(int i = 0; i < batch_count; ++i)
       {
-         const long stamp = m_ticks[m_index].time_msc;
-         const int ordinal = stamp == m_ordinal_time ? m_ordinal + 1 : 1;
-         const long size_ticks = sizing.SizeAt(m_ticks[m_index].time);
-         if(!feed.PushRecordedTick(m_ticks[m_index], ordinal, size_ticks))
+         const MqlTick tick = m_ticks[m_index+i];
+         const long stamp = tick.time_msc;
+         ordinal = stamp == ordinal_time ? ordinal + 1 : 1;
+         ordinal_time = stamp;
+         m_tick_ordinals[i] = ordinal;
+         m_tick_sizes[i] = sizing.SizeAt(tick.time);
+         if(m_tick_sizes[i] <= 0)
             return false;
-         m_ordinal_time = stamp;
-         m_ordinal = ordinal;
-         ++m_index;
       }
+      if(!feed.PushRecordedTickBatch(m_ticks, m_tick_ordinals, m_tick_sizes,
+                                     m_index, batch_count))
+         return false;
+      m_ordinal_time = ordinal_time;
+      m_ordinal = ordinal;
+      m_index += batch_count;
       if(m_index < m_count)
          return false;
-      m_next_tick = m_end_tick + 1;
-      return m_next_tick > through_msc;
+      // Keep the last millisecond as the next range's inclusive cursor. Some
+      // feeds deliver another quote with the same millisecond after the
+      // previous timer pass. PushRecordedTick filters the already-consumed
+      // ordinals while allowing that newly arrived quote through.
+      m_next_tick = m_end_tick;
+      return m_end_tick >= through_msc;
    }
 };
 

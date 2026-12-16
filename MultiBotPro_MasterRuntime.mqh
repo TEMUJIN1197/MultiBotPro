@@ -618,6 +618,8 @@ void MasterServiceSyntheticSymbol(const int symbolIndex, const bool withHeartbea
    // ordinals. Avoid copying the same broker ticks through the legacy pump.
    if(SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3)
    {
+      if(IsParallelWorkerMode())
+         return;
       CChartFactory *renko = GetStartupFactoryForMode(symbolIndex, MBP_DATA_RENKO_V3);
       if(withHeartbeat && CheckPointer(renko) != POINTER_INVALID)
          renko.ProcessTimer();
@@ -770,6 +772,264 @@ void MasterPumpTimerServices()
    MaintainMasterHostChartVisibility();
 }
 
+// Renko live publishing has its own fixed-cadence lane. Unlike the general
+// maintenance pump, it visits every active producer on every due pass and is
+// not reduced to one symbol while dashboard/UI work is active.
+void MasterPumpRenkoV3LiveFeeds()
+{
+   if(IsParallelWorkerMode() || MBP_EffectiveDataMode() != MBP_DATA_RENKO_V3)
+      return;
+
+   if(IsDragging || G_DashboardDragArmed || MasterHasPendingTradeControlJob())
+      return;
+
+   const int total = ArraySize(SymbolData);
+   bool anyWarmingUp = false;
+   for(int i = 0; i < total; ++i)
+   {
+      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+         continue;
+      CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+      if(CheckPointer(renko) != POINTER_INVALID && !renko.IsRenkoV3Ready())
+      {
+         anyWarmingUp = true;
+         break;
+      }
+   }
+
+   static ulong lastPumpMs = 0;
+   const ulong nowMs = GetTickCount64();
+
+   if(anyWarmingUp)
+   {
+      lastPumpMs = nowMs;
+      bool becameReady = false;
+      const ulong burstStartMs = nowMs;
+      for(int pass = 0; pass < 8; ++pass)
+      {
+         if(pass > 0 &&
+            (IsStopped() || IsDragging || G_DashboardDragArmed ||
+             MasterHasPendingTradeControlJob() || MasterIsUiPriorityWindowActive() ||
+             (GetTickCount64() - burstStartMs) >= 25))
+            break;
+
+         bool stillWarming = false;
+         for(int i = 0; i < total; ++i)
+         {
+            if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+               continue;
+            CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+            if(CheckPointer(renko) == POINTER_INVALID)
+               continue;
+            const bool wasReady = renko.IsRenkoV3Ready();
+            if(pass > 0 && wasReady)
+               continue;
+            renko.ProcessTimer();
+            const bool nowReady = renko.IsRenkoV3Ready();
+            if(!wasReady && nowReady)
+               becameReady = true;
+            if(!nowReady)
+               stillWarming = true;
+         }
+         if(!stillWarming)
+            break;
+      }
+      if(becameReady && IsParallelCoordinatorMode())
+         MasterEnsureRuntimeWorkers();
+      return;
+   }
+
+   // OnTimer and OnTick may both offer a pump opportunity. Share one cadence
+   // gate so a busy source chart improves freshness without double-processing
+   // all symbols in the same interval.
+   const ulong cadenceMs = (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
+   if(lastPumpMs > 0 && nowMs >= lastPumpMs && nowMs - lastPumpMs < cadenceMs)
+      return;
+   lastPumpMs = nowMs;
+
+   for(int i = 0; i < total; ++i)
+   {
+      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+         continue;
+      CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+      if(CheckPointer(renko) != POINTER_INVALID)
+         renko.ProcessTimer();
+   }
+}
+
+void Worker_InitRenkoV3StandbyFactories()
+{
+   if(!IsParallelWorkerMode() || MBP_EffectiveDataMode() != MBP_DATA_RENKO_V3)
+      return;
+
+   const int total = ArraySize(SymbolData);
+   for(int i = 0; i < total; ++i)
+   {
+      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+         continue;
+
+      string baseSym = SymbolData[i].BaseSymbol;
+      if(baseSym == "")
+         baseSym = GetManagedBaseSymbol(i);
+      if(baseSym == "")
+         baseSym = GetBaseSymbol(SymbolData[i].symbol);
+      if(baseSym == "")
+         baseSym = SymbolData[i].symbol;
+      if(baseSym == "")
+         continue;
+
+      string analysisSym = SymbolData[i].AnalysisSymbol;
+      if(analysisSym == "")
+         analysisSym = SymbolData[i].symbol;
+      if(analysisSym != "" &&
+         StringCompare(analysisSym, baseSym, false) != 0 &&
+         MBP_IsExternalCustomAnalysisSymbol(analysisSym))
+         continue;
+
+      if(CheckPointer(GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3)) != POINTER_INVALID)
+         continue;
+
+      if(CheckPointer(SymbolData[i].ChartFactories) == POINTER_INVALID)
+      {
+         SymbolData[i].ChartFactories = new CArrayObj();
+         SymbolData[i].ChartFactories.FreeMode(true);
+      }
+
+      CChartFactory *f = new CChartFactory();
+      if(MBP_InitFactoryForDataMode(f, baseSym, MBP_DATA_RENKO_V3))
+      {
+         if(MBP_RenkoV3ExternalSymbol(f.GetCustomSymbol()))
+         {
+            delete f;
+            continue;
+         }
+         SymbolData[i].ChartFactories.Add(f);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print("[WorkerRuntime] Standby Renko V3 producer factory ready for ", baseSym,
+                  " -> ", f.GetCustomSymbol(), ".");
+      }
+      else
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("[WorkerRuntime] WARNING: Failed to create standby Renko V3 factory for ", baseSym, ".");
+         delete f;
+      }
+   }
+}
+
+void MasterPumpWorkerRenkoV3Feeds()
+{
+   // Coordinator owns all internal Renko V3 live producers from its host
+   // chart so Worker EAs attached directly to custom Renko charts never call
+   // CustomRatesUpdate/CustomTicksAdd on their own _Symbol (which deadlocks MT5).
+   return;
+}
+
+int MBP_FindCoordinatorRenkoSymbolIndex(const string baseSym)
+{
+   for(int i = 0; i < ArraySize(SymbolData); ++i)
+   {
+      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+         continue;
+      string managedBase = GetManagedBaseSymbol(i);
+      if(managedBase == "")
+         managedBase = GetBaseSymbol(SymbolData[i].symbol);
+      if(managedBase == "")
+         managedBase = SymbolData[i].symbol;
+      if(StringCompare(managedBase, baseSym, false) == 0)
+         return i;
+   }
+   return -1;
+}
+
+void MasterHandoffRenkoV3ProducerToWorker(const string baseSym,
+                                          const string customSym,
+                                          const long workerChartId)
+{
+   if(IsParallelWorkerMode() || baseSym == "" || customSym == "" || workerChartId <= 0)
+      return;
+
+   int idx = MBP_FindCoordinatorRenkoSymbolIndex(baseSym);
+   if(idx < 0)
+      return;
+
+   CChartFactory *factory = GetStartupFactoryForMode(idx, MBP_DATA_RENKO_V3);
+   if(CheckPointer(factory) == POINTER_INVALID)
+      return;
+
+   if(factory.IsHandedOffToWorker())
+   {
+      if(MBP_RenkoV3OwnerChartId(customSym) != workerChartId &&
+         MBP_SetRenkoV3OwnerChartId(customSym, workerChartId) &&
+         MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      {
+         Print("[Renko V3] Producer ownership transferred for ", baseSym,
+               " (", customSym, ") -> worker chart ", workerChartId, ".");
+      }
+      return;
+   }
+
+   if(factory.CanHandoffToWorker() && factory.PauseForWorkerHandoff())
+   {
+      MBP_SetRenkoV3OwnerChartId(customSym, workerChartId);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[Renko V3] Producer handed off for ", baseSym,
+               " (", customSym, ") -> worker chart ", workerChartId, ".");
+   }
+}
+
+void MasterReclaimRenkoV3ProducerFromWorker(const string baseSym,
+                                            const string customSym)
+{
+   if(IsParallelWorkerMode() || baseSym == "" || customSym == "")
+      return;
+
+   MBP_ClearRenkoV3OwnerChartId(customSym);
+   int idx = MBP_FindCoordinatorRenkoSymbolIndex(baseSym);
+   if(idx < 0)
+      return;
+
+   CChartFactory *factory = GetStartupFactoryForMode(idx, MBP_DATA_RENKO_V3);
+   if(CheckPointer(factory) != POINTER_INVALID && factory.IsHandedOffToWorker())
+   {
+      factory.ResumeFromWorkerHandoff();
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[Renko V3] Producer reclaimed by coordinator for ", baseSym,
+               " (", customSym, ").");
+   }
+}
+
+void MasterReclaimDeadWorkerRenkoV3Feeds()
+{
+   if(IsParallelWorkerMode() || MBP_EffectiveDataMode() != MBP_DATA_RENKO_V3)
+      return;
+
+   for(int i = 0; i < ArraySize(SymbolData); ++i)
+   {
+      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+         continue;
+      CChartFactory *factory = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+      if(CheckPointer(factory) == POINTER_INVALID || !factory.IsHandedOffToWorker())
+         continue;
+      const string customSym = factory.GetCustomSymbol();
+      const long ownerChartId = MBP_RenkoV3OwnerChartId(customSym);
+      const bool ownerDead = (ownerChartId <= 0 || !MBP_IsChartAlive(ownerChartId));
+      const bool feedStale = (!ownerDead && !MBP_RenkoV3FeedReady(customSym));
+      if(ownerDead || feedStale)
+      {
+         string baseSym = GetManagedBaseSymbol(i);
+         if(baseSym == "")
+            baseSym = GetBaseSymbol(SymbolData[i].symbol);
+         if(baseSym == "")
+            baseSym = SymbolData[i].symbol;
+         if(feedStale && MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("[Renko V3] Worker chart ", ownerChartId, " stopped updating ", customSym,
+                  " (ready heartbeat expired); reclaiming producer to coordinator.");
+         MasterReclaimRenkoV3ProducerFromWorker(baseSym, customSym);
+      }
+   }
+}
+
 //+------------------------------------------------------------------+
 //| Orchestrate Visual Drawing across all active factories           |
 //+------------------------------------------------------------------+
@@ -896,20 +1156,44 @@ int Master_OnInit_Runtime()
          baseSym = GetBaseSymbol(SymbolData[i].symbol);
       if(baseSym == "")
          baseSym = SymbolData[i].symbol;
+
+      // When the runtime symbol list names an external custom chart (for
+      // example BTCUSD_V3), it is the analysis feed. Do not also instantiate
+      // this bot's Renko producer for the underlying BTCUSD. That duplicate
+      // producer wastes the longest startup work and may compete for the same
+      // visible custom-symbol series.
+      string analysisSym = SymbolData[i].AnalysisSymbol;
+      if(analysisSym == "")
+         analysisSym = SymbolData[i].symbol;
+      bool externalAnalysisFeed = (analysisSym != "" &&
+                                   StringCompare(analysisSym, baseSym, false) != 0 &&
+                                   MBP_IsExternalCustomAnalysisSymbol(analysisSym));
+      if(externalAnalysisFeed)
+      {
+         SymbolData[i].DataMode = MBP_DATA_LIVE;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+            Print("[MasterRuntime] Using external analysis feed ", analysisSym,
+                  " for ", baseSym, "; skipping internal synthetic producer.");
+         continue;
+      }
+
       ENUM_MBP_DATA_MODE activeDataMode = SymbolData[i].DataMode;
       bool prepareOnlyActiveMode = MBP_IsSyntheticDataMode(activeDataMode);
 
-      // V3 has one producer per symbol in the coordinator or standalone EA.
-      // Worker factories consume the published series without rebuilding it.
+      // Coordinator owns Renko V3 startup/warm-up and then hands off live
+      // pumping to the symbol's running worker chart via MBP_SetRenkoV3OwnerChartId.
+      // Workers register a standby factory that stays idle until ownership
+      // is granted, avoiding duplicate producers during warm-up.
       bool workerOwnsSymbol = (!IsParallelWorkerMode() || MBP_RuntimeWorkerOwnsSymbol(baseSym));
       bool coordinatorProduces = activeDataMode == MBP_DATA_RENKO_V3;
-      if(prepareOnlyActiveMode && (!IsParallelCoordinatorMode() || coordinatorProduces) && workerOwnsSymbol)
+      if(prepareOnlyActiveMode &&
+         (!IsParallelCoordinatorMode() || coordinatorProduces) && workerOwnsSymbol)
       {
          CChartFactory *f = new CChartFactory();
          if(MBP_InitFactoryForDataMode(f, baseSym, activeDataMode))
          {
-            if(IsParallelWorkerMode() && activeDataMode == MBP_DATA_RENKO_V3)
-               f.EnsureStartupShell(1, false);
+            if(!IsParallelWorkerMode() && activeDataMode == MBP_DATA_RENKO_V3)
+               MBP_ClearRenkoV3OwnerChartId(f.GetCustomSymbol());
             SymbolData[i].ChartFactories.Add(f);
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("[MasterRuntime] Startup factory created for ", baseSym, " in mode ", MBP_DataModeToText(activeDataMode), ".");
          }
@@ -926,7 +1210,8 @@ int Master_OnInit_Runtime()
    }
 
    ENUM_MBP_DATA_MODE effectiveMode = MBP_EffectiveDataMode();
-   if(MBP_IsSyntheticDataMode(effectiveMode) &&
+   if((!IsParallelWorkerMode() || effectiveMode != MBP_DATA_RENKO_V3) &&
+      MBP_IsSyntheticDataMode(effectiveMode) &&
       (!IsParallelCoordinatorMode() || effectiveMode == MBP_DATA_RENKO_V3))
    {
       BatchOpenSyntheticChartWindows(effectiveMode);

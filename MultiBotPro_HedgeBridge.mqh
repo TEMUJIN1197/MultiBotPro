@@ -1,5 +1,9 @@
-#ifndef __MULTIBOTPRO_HEDGEBRIDGE_MQH__
-#define __MULTIBOTPRO_HEDGEBRIDGE_MQH__
+//+------------------------------------------------------------------+
+//| Canonical hedge bridge include                                   |
+//+------------------------------------------------------------------+
+#ifndef __MBP_CANONICAL_HEDGEBRIDGE_MQH__
+#define __MBP_CANONICAL_HEDGEBRIDGE_MQH__
+
 //+------------------------------------------------------------------+
 //|                                                  HedgeBridge.mqh |
 //|           Robust Dragging (Anywhere) + Z-Order Fix               |
@@ -85,17 +89,6 @@ struct HedgeState
    ulong  reset_id;
 };
 
-void BridgeCopyStringToCharArray(const string value, char &target[])
-{
-   int size = ArraySize(target);
-   if(size <= 0)
-      return;
-
-   ArrayInitialize(target, 0);
-   StringToCharArray(value, target, 0, size - 1);
-   target[size - 1] = 0;
-}
-
 bool V3_RuntimeEnabled(const bool enabled, const string sqlitePath)
 {
    return (enabled && StringLen(sqlitePath) > 0);
@@ -104,7 +97,7 @@ bool V3_RuntimeEnabled(const bool enabled, const string sqlitePath)
 string V3_GetDbFileName(string sqlitePath)
 {
    if(StringLen(sqlitePath) == 0)
-      return "MultiBotPro_v3.db";
+      sqlitePath = "MultiBotPro_v3.db";
 
    int lastSep = -1;
    for(int i = 0; i < StringLen(sqlitePath); i++)
@@ -114,10 +107,53 @@ string V3_GetDbFileName(string sqlitePath)
          lastSep = i;
    }
 
-   if(lastSep >= 0 && (lastSep + 1) < StringLen(sqlitePath))
-      return StringSubstr(sqlitePath, lastSep + 1);
+   string fileName = (lastSep >= 0 && (lastSep + 1) < StringLen(sqlitePath)) ?
+                     StringSubstr(sqlitePath, lastSep + 1) : sqlitePath;
+   if(fileName == "")
+      fileName = "MultiBotPro_v3.db";
 
-   return sqlitePath;
+   int lastDot = -1;
+   for(int i = StringLen(fileName) - 1; i >= 0; i--)
+   {
+      if(StringSubstr(fileName, i, 1) == ".")
+      {
+         lastDot = i;
+         break;
+      }
+   }
+   string suffix = "_T" + MBP_TerminalInstanceToken();
+   if(lastDot > 0)
+      return StringSubstr(fileName, 0, lastDot) + suffix + StringSubstr(fileName, lastDot);
+   return fileName + suffix + ".db";
+}
+
+string V3_MakeBridgeDatabasePath(const string sqlitePath, const string channel)
+{
+   string safeChannel = channel;
+   StringReplace(safeChannel, "|", "_");
+   return "__MBP_BRIDGE_IPC__" + safeChannel + "|" + sqlitePath;
+}
+
+string V3_GetBridgeDatabaseFileName(string sqlitePath, const string channel)
+{
+   int lastSep = -1;
+   for(int i = 0; i < StringLen(sqlitePath); ++i)
+   {
+      string ch = StringSubstr(sqlitePath, i, 1);
+      if(ch == "\\" || ch == "/") lastSep = i;
+   }
+   string fileName = (lastSep >= 0) ? StringSubstr(sqlitePath, lastSep + 1) : sqlitePath;
+   if(fileName == "") fileName = "MultiBotPro_v3.db";
+   int dot = StringFind(fileName, ".", 0);
+   if(dot < 0) dot = StringLen(fileName);
+   string safeChannel = channel;
+   StringReplace(safeChannel, "\\", "_");
+   StringReplace(safeChannel, "/", "_");
+   StringReplace(safeChannel, ":", "_");
+   StringReplace(safeChannel, "|", "_");
+   string extension = StringSubstr(fileName, dot);
+   if(extension == "") extension = ".db";
+   return StringSubstr(fileName, 0, dot) + "_IPC_" + safeChannel + extension;
 }
 
 string V3_SqlEscape(string value)
@@ -157,7 +193,7 @@ bool V3_SqliteBackoffActive()
    if(g_V3_SqliteBackoffUntilMs == 0)
       return false;
 
-   ulong nowMs = GetTickCount64();
+   ulong nowMs = GetTickCount();
    if(nowMs >= g_V3_SqliteBackoffUntilMs)
    {
       g_V3_SqliteBackoffUntilMs = 0;
@@ -167,14 +203,44 @@ bool V3_SqliteBackoffActive()
    return true;
 }
 
+static int g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+static string g_V3_CachedRuntimeDbPath = "";
+static int g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+static string g_V3_CachedBridgeDbPath = "";
+
+void V3_CloseCachedDatabase()
+{
+   if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE)
+   {
+      DatabaseClose(g_V3_CachedRuntimeDbHandle);
+      g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+      g_V3_CachedRuntimeDbPath = "";
+   }
+   if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+   {
+      DatabaseClose(g_V3_CachedBridgeDbHandle);
+      g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+      g_V3_CachedBridgeDbPath = "";
+   }
+}
+
+void V3_ReleaseDatabase(const int db)
+{
+   if(db != INVALID_HANDLE &&
+      db != g_V3_CachedRuntimeDbHandle &&
+      db != g_V3_CachedBridgeDbHandle)
+      DatabaseClose(db);
+}
+
 void V3_RegisterSqliteFailure(const string stage)
 {
-   g_V3_SqliteBackoffUntilMs = GetTickCount64() + (ulong)V3_SQLITE_BACKOFF_MS;
+   V3_CloseCachedDatabase();
+   g_V3_SqliteBackoffUntilMs = GetTickCount() + (ulong)V3_SQLITE_BACKOFF_MS;
 
    datetime now = TimeCurrent();
    if((g_V3_LastSqliteLogTime == 0) || ((now - g_V3_LastSqliteLogTime) >= V3_SQLITE_LOCK_LOG_INTERVAL_SEC))
    {
-      Print("⚠️ SQLite bridge backoff: ", stage, " is busy or locked. Retrying with fallback protection.");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("⚠️ SQLite bridge backoff: ", stage, " is busy or locked. Retrying with fallback protection.");
       g_V3_LastSqliteLogTime = now;
    }
 }
@@ -195,7 +261,12 @@ int V3_DatabaseOpenWithRetry(const string dbName, const int flags)
       }
 
       if(attempt + 1 < V3_SQLITE_RETRY_ATTEMPTS)
-         Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+      {
+         if(MBP_ShouldAllowBlockingTradeWait("bridge_sqlite"))
+            Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+         else
+            break;
+      }
    }
 
    V3_RegisterSqliteFailure("DatabaseOpen");
@@ -217,7 +288,12 @@ bool V3_DatabaseExecuteWithRetry(const int db, const string query)
       }
 
       if(attempt + 1 < V3_SQLITE_RETRY_ATTEMPTS)
-         Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+      {
+         if(MBP_ShouldAllowBlockingTradeWait("bridge_sqlite"))
+            Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+         else
+            break;
+      }
    }
 
    V3_RegisterSqliteFailure("DatabaseExecute");
@@ -240,7 +316,12 @@ int V3_DatabasePrepareWithRetry(const int db, const string query)
       }
 
       if(attempt + 1 < V3_SQLITE_RETRY_ATTEMPTS)
-         Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+      {
+         if(MBP_ShouldAllowBlockingTradeWait("bridge_sqlite"))
+            Sleep(V3_SQLITE_RETRY_SLEEP_MS);
+         else
+            break;
+      }
    }
 
    V3_RegisterSqliteFailure("DatabasePrepare");
@@ -284,7 +365,43 @@ string V3_ExtractJSONValue(string json, string key)
 
 int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing = true)
 {
+   const bool isBridgeDb = (StringFind(sqlitePath, "__MBP_BRIDGE_IPC__") == 0);
    string dbName = V3_GetDbFileName(sqlitePath);
+   if(isBridgeDb)
+   {
+      int separator = StringFind(sqlitePath, "|");
+      if(separator > 0)
+      {
+         string channel = StringSubstr(sqlitePath, StringLen("__MBP_BRIDGE_IPC__"),
+                                       separator - StringLen("__MBP_BRIDGE_IPC__"));
+         string basePath = StringSubstr(sqlitePath, separator + 1);
+         dbName = V3_GetBridgeDatabaseFileName(basePath, channel);
+      }
+   }
+
+   if(isBridgeDb)
+   {
+      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE && g_V3_CachedBridgeDbPath == dbName)
+         return g_V3_CachedBridgeDbHandle;
+      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+      {
+         DatabaseClose(g_V3_CachedBridgeDbHandle);
+         g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+         g_V3_CachedBridgeDbPath = "";
+      }
+   }
+   else
+   {
+      if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE && g_V3_CachedRuntimeDbPath == dbName)
+         return g_V3_CachedRuntimeDbHandle;
+      if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE)
+      {
+         DatabaseClose(g_V3_CachedRuntimeDbHandle);
+         g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+         g_V3_CachedRuntimeDbPath = "";
+      }
+   }
+
    int flags = DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON;
    if(createIfMissing)
       flags |= DATABASE_OPEN_CREATE;
@@ -293,20 +410,34 @@ int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing =
    if(db == INVALID_HANDLE)
       return INVALID_HANDLE;
 
-   if(!V3_DatabaseExecuteWithRetry(db, "PRAGMA busy_timeout = 5000"))
-   {
-      DatabaseClose(db);
-      return INVALID_HANDLE;
-   }
+   // Apply connection-local pragmas on open; WAL mode is persistent and set once during schema init.
+   V3_DatabaseExecuteWithRetry(db, "PRAGMA busy_timeout = 250");
+   V3_DatabaseExecuteWithRetry(db, "PRAGMA synchronous = NORMAL");
 
+   if(isBridgeDb)
+   {
+      g_V3_CachedBridgeDbHandle = db;
+      g_V3_CachedBridgeDbPath = dbName;
+   }
+   else
+   {
+      g_V3_CachedRuntimeDbHandle = db;
+      g_V3_CachedRuntimeDbPath = dbName;
+   }
    return db;
+}
+
+int V3_OpenBridgeDatabase(const string sqlitePath, const string channel, const bool createIfMissing = true)
+{
+   return V3_OpenRuntimeDatabase(V3_MakeBridgeDatabasePath(sqlitePath, channel), createIfMissing);
 }
 
 bool V3_TableExists(const int db, const string tableName)
 {
    string query = StringFormat("SELECT name FROM sqlite_master WHERE type='table' AND lower(name)=lower('%s') LIMIT 1",
                                V3_SqlEscape(tableName));
-   int stmt = V3_DatabasePrepareWithRetry(db, query);
+   ResetLastError();
+   int stmt = DatabasePrepare(db, query);
    bool exists = false;
    if(stmt != INVALID_HANDLE)
    {
@@ -318,7 +449,8 @@ bool V3_TableExists(const int db, const string tableName)
 
 bool V3_TableHasColumn(const int db, const string tableName, const string columnName)
 {
-   int stmt = V3_DatabasePrepareWithRetry(db, StringFormat("PRAGMA table_info(%s)", tableName));
+   ResetLastError();
+   int stmt = DatabasePrepare(db, StringFormat("PRAGMA table_info(%s)", tableName));
    bool found = false;
    if(stmt != INVALID_HANDLE)
    {
@@ -354,71 +486,288 @@ bool V3_MigrateLegacySignalsTable(const int db, bool &migratedLegacySignals)
    return ok;
 }
 
+void V3_EnsureWalMode(const int db)
+{
+   if(db == INVALID_HANDLE)
+      return;
+   string mode = "";
+   int stmt = DatabasePrepare(db, "PRAGMA journal_mode");
+   if(stmt != INVALID_HANDLE)
+   {
+      if(DatabaseRead(stmt))
+         DatabaseColumnText(stmt, 0, mode);
+      DatabaseFinalize(stmt);
+   }
+   if(StringCompare(mode, "wal", false) != 0)
+      V3_DatabaseExecuteWithRetry(db, "PRAGMA journal_mode = WAL");
+}
+
 bool V3_EnsureRuntimeSchema(const string sqlitePath)
 {
    int db = V3_OpenRuntimeDatabase(sqlitePath, true);
    if(db == INVALID_HANDLE)
       return false;
 
-   bool ok = true;
-   bool stepOk = false;
-   bool migratedLegacySignals = false;
+   V3_EnsureWalMode(db);
 
-   // Run each migration independently. A transient PRAGMA/lock failure must
-   // not short-circuit the later ALTER TABLE repair.
-   stepOk = V3_DatabaseExecuteWithRetry(db, "PRAGMA journal_mode = WAL");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "PRAGMA synchronous = NORMAL");
-   if(!stepOk) ok = false;
-   stepOk = V3_MigrateLegacySignalsTable(db, migratedLegacySignals);
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ticket INTEGER, symbol TEXT, action INTEGER, type INTEGER NOT NULL DEFAULT 0, lots REAL, sl_dist_points REAL, tp_dist_points REAL, risk_money REAL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), processed INTEGER NOT NULL DEFAULT 0)");
-   if(!stepOk) ok = false;
-   if(!V3_TableHasColumn(db, "signals", "type"))
+   // Execute table creations directly and independently so any failure does not cascade
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ticket INTEGER, symbol TEXT, action INTEGER, type INTEGER NOT NULL DEFAULT 0, lots REAL, sl_dist_points REAL, tp_dist_points REAL, risk_money REAL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), processed INTEGER NOT NULL DEFAULT 0);");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_signals_channel_processed ON signals(channel, processed, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS proposals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT);");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_proposals_channel_state ON proposals(channel, state, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS replies (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, action INTEGER NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_replies_channel_request ON replies(channel, request_id, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, master_ticket INTEGER, action INTEGER NOT NULL, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), consumed INTEGER NOT NULL DEFAULT 0);");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_feedback_channel_consumed ON feedback(channel, consumed, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS state_master (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_state_master_channel ON state_master(channel, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS state_slave (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS debt_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, symbol TEXT NOT NULL, event_type TEXT NOT NULL, delta_amount REAL NOT NULL, pruning_balance REAL NOT NULL, critical_balance REAL NOT NULL, metadata_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_debt_ledger_channel ON debt_ledger(channel, id);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS shadow_params (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, payload_json TEXT NOT NULL, score REAL, updated_at TEXT NOT NULL);");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_shadow_params_symbol ON shadow_params(symbol, updated_at);");
+
+   DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS worker_status (channel TEXT NOT NULL, symbol TEXT NOT NULL, chart_id TEXT NOT NULL, chart_id_hi INTEGER NOT NULL DEFAULT 0, chart_id_lo INTEGER NOT NULL DEFAULT 0, chart_symbol TEXT, symbols_csv TEXT, assignment_signature TEXT, state TEXT NOT NULL, linked_positions INTEGER NOT NULL DEFAULT 0, heartbeat INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(channel, symbol));");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_symbol ON worker_status(channel, symbol);");
+   DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_updated ON worker_status(channel, updated_at);");
+
+   bool ok = V3_TableExists(db, "worker_status");
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_EnsureBridgeSchema(const string sqlitePath, const string channel)
+{
+   if(channel == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
+   if(db == INVALID_HANDLE) return false;
+   V3_EnsureWalMode(db);
+   bool ok = true;
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ticket INTEGER, symbol TEXT, action INTEGER, type INTEGER NOT NULL DEFAULT 0, lots REAL, sl_dist_points REAL, tp_dist_points REAL, risk_money REAL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), processed INTEGER NOT NULL DEFAULT 0)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_signals_channel_processed ON signals(channel, processed, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS proposals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_proposals_channel_state ON proposals(channel, state, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS replies (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, action INTEGER NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_replies_channel_request ON replies(channel, request_id, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, master_ticket INTEGER, action INTEGER NOT NULL, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), consumed INTEGER NOT NULL DEFAULT 0)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_feedback_channel_consumed ON feedback(channel, consumed, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_master (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_master_channel ON state_master(channel, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_slave (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS reset_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(channel, request_id))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_reset_requests_channel_processed ON reset_requests(channel, processed, id)");
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+// Slave -> Master counter reset IPC. Reset requests are idempotent per channel.
+bool V3_InsertCounterResetRequest(const string sqlitePath, const string channel, const string requestId)
+{
+   if(channel == "" || requestId == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
+   if(db == INVALID_HANDLE) return false;
+   string query = StringFormat("INSERT OR IGNORE INTO reset_requests(channel, request_id, processed) VALUES('%s','%s',0)",
+                               V3_SqlEscape(channel), V3_SqlEscape(requestId));
+   bool ok = V3_DatabaseExecuteWithRetry(db, query);
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_SelectPendingCounterResetRequest(const string sqlitePath, const string channel, long &rowId, string &requestId)
+{
+   rowId = -1;
+   requestId = "";
+   if(channel == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, false);
+   if(db == INVALID_HANDLE) return false;
+   int stmt = V3_DatabasePrepareWithRetry(db,
+      StringFormat("SELECT id, request_id FROM reset_requests WHERE channel='%s' AND processed=0 ORDER BY id LIMIT 1", V3_SqlEscape(channel)));
+   bool found = false;
+   if(stmt != INVALID_HANDLE)
    {
-      stepOk = V3_DatabaseExecuteWithRetry(db, "ALTER TABLE signals ADD COLUMN type INTEGER NOT NULL DEFAULT 0");
-      if(!stepOk) ok = false;
+      if(DatabaseRead(stmt))
+      {
+         int row = 0;
+         if(DatabaseColumnInteger(stmt, 0, row) && DatabaseColumnText(stmt, 1, requestId))
+         {
+            rowId = row;
+            found = (rowId > 0 && requestId != "");
+         }
+      }
+      DatabaseFinalize(stmt);
    }
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_signals_channel_processed ON signals(channel, processed, id)");
-   if(!stepOk) ok = false;
-   if(migratedLegacySignals && V3_TableExists(db, "signals_legacy"))
+   V3_ReleaseDatabase(db);
+   return found;
+}
+
+bool V3_MarkCounterResetRequestProcessed(const string sqlitePath, const string channel, const long rowId)
+{
+   if(channel == "" || rowId <= 0) return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, false);
+   if(db == INVALID_HANDLE) return false;
+   bool ok = V3_DatabaseExecuteWithRetry(db,
+      StringFormat("UPDATE reset_requests SET processed=1 WHERE id=%I64d AND channel='%s'", rowId, V3_SqlEscape(channel)));
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_UpsertWorkerStatus(const string sqlitePath,
+                           const string channel,
+                           const string symbol,
+                           const long chartId,
+                           const string chartSymbol,
+                           const string symbolsCsv,
+                           const string assignmentSignature,
+                           const string state,
+                           const int linkedPositions,
+                           const datetime heartbeat)
+{
+   if(channel == "" || symbol == "" || chartId <= 0 || heartbeat <= 0)
+      return false;
+
+   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   if(db == INVALID_HANDLE)
+      return false;
+
+   if(!V3_TableExists(db, "worker_status"))
    {
-      stepOk = V3_DatabaseExecuteWithRetry(db, "INSERT INTO signals(channel, ticket, symbol, action, type, lots, sl_dist_points, tp_dist_points, risk_money, payload_json, created_at, processed) SELECT 'legacy', ticket, symbol, action, 0, lots, sl_dist_points, tp_dist_points, risk_money, '', datetime('now'), 1 FROM signals_legacy");
-      if(!stepOk) ok = false;
+      DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS worker_status (channel TEXT NOT NULL, symbol TEXT NOT NULL, chart_id TEXT NOT NULL, chart_id_hi INTEGER NOT NULL DEFAULT 0, chart_id_lo INTEGER NOT NULL DEFAULT 0, chart_symbol TEXT, symbols_csv TEXT, assignment_signature TEXT, state TEXT NOT NULL, linked_positions INTEGER NOT NULL DEFAULT 0, heartbeat INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(channel, symbol));");
+      DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_symbol ON worker_status(channel, symbol);");
+      DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_updated ON worker_status(channel, updated_at);");
    }
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS proposals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_proposals_channel_state ON proposals(channel, state, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS replies (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, action INTEGER NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_replies_channel_request ON replies(channel, request_id, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, master_ticket INTEGER, action INTEGER NOT NULL, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), consumed INTEGER NOT NULL DEFAULT 0)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_feedback_channel_consumed ON feedback(channel, consumed, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_master (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_master_channel ON state_master(channel, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_slave (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS debt_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, symbol TEXT NOT NULL, event_type TEXT NOT NULL, delta_amount REAL NOT NULL, pruning_balance REAL NOT NULL, critical_balance REAL NOT NULL, metadata_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_debt_ledger_channel ON debt_ledger(channel, id)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS shadow_params (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, payload_json TEXT NOT NULL, score REAL, updated_at TEXT NOT NULL)");
-   if(!stepOk) ok = false;
-   stepOk = V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_shadow_params_symbol ON shadow_params(symbol, updated_at)");
-   if(!stepOk) ok = false;
-   DatabaseClose(db);
+
+   if(!V3_TableExists(db, "worker_status"))
+   {
+      V3_ReleaseDatabase(db);
+      return false;
+   }
+
+   long chartHigh = chartId / 1000000;
+   long chartLow = chartId - (chartHigh * 1000000);
+   string query = StringFormat("INSERT OR REPLACE INTO worker_status(channel, symbol, chart_id, chart_id_hi, chart_id_lo, chart_symbol, symbols_csv, assignment_signature, state, linked_positions, heartbeat, updated_at) VALUES('%s','%s','%I64d',%I64d,%I64d,'%s','%s','%s','%s',%d,%d,'%s')",
+                               V3_SqlEscape(channel),
+                               V3_SqlEscape(symbol),
+                               chartId,
+                               chartHigh,
+                               chartLow,
+                               V3_SqlEscape(chartSymbol),
+                               V3_SqlEscape(symbolsCsv),
+                               V3_SqlEscape(assignmentSignature),
+                               V3_SqlEscape(state),
+                               MathMax(0, linkedPositions),
+                               (int)heartbeat,
+                               V3_NowIso());
+   bool ok = V3_DatabaseExecuteWithRetry(db, query);
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_ReadWorkerStatus(const string sqlitePath,
+                         const string channel,
+                         const string symbol,
+                         datetime &outHeartbeat,
+                         long &outChartId,
+                         string &outSymbolsCsv,
+                         string &outAssignmentSignature,
+                         string &outState)
+{
+   outHeartbeat = 0;
+   outChartId = 0;
+   outSymbolsCsv = "";
+   outAssignmentSignature = "";
+   outState = "";
+
+   if(channel == "" || symbol == "")
+      return false;
+
+   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   if(db == INVALID_HANDLE)
+      return false;
+
+   if(!V3_TableExists(db, "worker_status"))
+   {
+      DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS worker_status (channel TEXT NOT NULL, symbol TEXT NOT NULL, chart_id TEXT NOT NULL, chart_id_hi INTEGER NOT NULL DEFAULT 0, chart_id_lo INTEGER NOT NULL DEFAULT 0, chart_symbol TEXT, symbols_csv TEXT, assignment_signature TEXT, state TEXT NOT NULL, linked_positions INTEGER NOT NULL DEFAULT 0, heartbeat INTEGER NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(channel, symbol));");
+      DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_symbol ON worker_status(channel, symbol);");
+      DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_updated ON worker_status(channel, updated_at);");
+   }
+
+   if(!V3_TableExists(db, "worker_status"))
+   {
+      V3_ReleaseDatabase(db);
+      return false;
+   }
+
+   string query = StringFormat("SELECT heartbeat, chart_id, chart_id_hi, chart_id_lo, symbols_csv, assignment_signature, state FROM worker_status WHERE channel='%s' AND symbol='%s' LIMIT 1",
+                               V3_SqlEscape(channel),
+                               V3_SqlEscape(symbol));
+   int stmt = V3_DatabasePrepareWithRetry(db, query);
+   if(stmt == INVALID_HANDLE)
+   {
+      V3_ReleaseDatabase(db);
+      return false;
+   }
+
+   bool ok = false;
+   if(DatabaseRead(stmt))
+   {
+      int heartbeatInt = 0;
+      string chartIdText = "";
+      DatabaseColumnInteger(stmt, 0, heartbeatInt);
+      DatabaseColumnText(stmt, 1, chartIdText);
+      DatabaseColumnText(stmt, 4, outSymbolsCsv);
+      DatabaseColumnText(stmt, 5, outAssignmentSignature);
+      DatabaseColumnText(stmt, 6, outState);
+
+      outHeartbeat = (datetime)heartbeatInt;
+      if(chartIdText != "")
+         outChartId = (long)StringToInteger(chartIdText);
+
+      ok = (outHeartbeat > 0 && outChartId > 0);
+   }
+
+   DatabaseFinalize(stmt);
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_DeleteWorkerStatus(const string sqlitePath,
+                           const string channel,
+                           const string symbol,
+                           const long chartId = 0)
+{
+   if(channel == "" || symbol == "")
+      return false;
+
+   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   if(db == INVALID_HANDLE)
+      return false;
+
+   if(!V3_TableExists(db, "worker_status"))
+   {
+      V3_ReleaseDatabase(db);
+      return true;
+   }
+
+   string filter = StringFormat("channel='%s' AND symbol='%s'",
+                                V3_SqlEscape(channel),
+                                V3_SqlEscape(symbol));
+   if(chartId > 0)
+      filter += StringFormat(" AND chart_id='%I64d'", chartId);
+
+   bool ok = V3_DatabaseExecuteWithRetry(db, "DELETE FROM worker_status WHERE " + filter);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -471,7 +820,10 @@ bool V3_ParseSignalPayload(string payload, HedgeSignal &sig)
 
    raw = V3_ExtractJSONValue(payload, "symbol");
    if(raw != "")
-      BridgeCopyStringToCharArray(raw, sig.symbol);
+   {
+      ArrayInitialize(sig.symbol, 0);
+      StringToCharArray(raw, sig.symbol, 0, ArraySize(sig.symbol));
+   }
 
    string rawTime = V3_ExtractJSONValue(payload, "time_msc");
    if(rawTime != "")
@@ -479,7 +831,10 @@ bool V3_ParseSignalPayload(string payload, HedgeSignal &sig)
 
    string rawComment = V3_ExtractJSONValue(payload, "comment");
    if(rawComment != "")
-      BridgeCopyStringToCharArray(rawComment, sig.comment);
+   {
+      ArrayInitialize(sig.comment, 0);
+      StringToCharArray(rawComment, sig.comment, 0, ArraySize(sig.comment));
+   }
 
    return true;
 }
@@ -521,9 +876,9 @@ bool V3_ParseProposalPayload(string payload, BridgeProposal &prop)
    raw = V3_ExtractJSONValue(payload, "time_msc");
    if(raw != "") prop.time_msc = (long)StringToInteger(raw);
    raw = V3_ExtractJSONValue(payload, "symbol");
-   if(raw != "") BridgeCopyStringToCharArray(raw, prop.symbol);
+   if(raw != "") StringToCharArray(raw, prop.symbol, 0, ArraySize(prop.symbol));
    raw = V3_ExtractJSONValue(payload, "comment");
-   if(raw != "") BridgeCopyStringToCharArray(raw, prop.comment);
+   if(raw != "") StringToCharArray(raw, prop.comment, 0, ArraySize(prop.comment));
    return true;
 }
 
@@ -603,13 +958,13 @@ bool V3_InsertEventRow(const string sqlitePath, const string channel, const stri
                                V3_SqlEscape(payloadJson),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
 bool V3_WriteStateRow(const string sqlitePath, const string tableName, const string channel, string payloadJson)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -620,7 +975,7 @@ bool V3_WriteStateRow(const string sqlitePath, const string tableName, const str
                                           V3_SqlEscape(payloadJson),
                                           V3_NowIso()));
 
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -639,7 +994,7 @@ bool V3_WriteSlaveStateRow(const string sqlitePath, const string channel, HedgeS
 bool V3_ReadLatestStatePayload(const string sqlitePath, const string tableName, const string channel, string &payloadJson)
 {
    payloadJson = "";
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -660,7 +1015,7 @@ bool V3_ReadLatestStatePayload(const string sqlitePath, const string tableName, 
       DatabaseFinalize(stmt);
    }
 
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return found;
 }
 
@@ -674,7 +1029,7 @@ bool V3_ReadLatestMasterState(const string sqlitePath, const string channel, Hed
 
 bool V3_InsertSignalRow(const string sqlitePath, const string channel, HedgeSignal &sig)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -693,7 +1048,7 @@ bool V3_InsertSignalRow(const string sqlitePath, const string channel, HedgeSign
                                V3_SqlEscape(payload),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -702,7 +1057,7 @@ bool V3_SelectPendingSignalRow(const string sqlitePath, const string channel, lo
    rowId = -1;
    ZeroMemory(sig);
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -744,30 +1099,30 @@ bool V3_SelectPendingSignalRow(const string sqlitePath, const string channel, lo
          sig.sl_dist_points = slDist;
          sig.tp_dist_points = tpDist;
          sig.risk_money = riskMoney;
-         BridgeCopyStringToCharArray(symbol, sig.symbol);
+         StringToCharArray(symbol, sig.symbol, 0, ArraySize(sig.symbol));
          V3_ParseSignalPayload(payload, sig);
          found = true;
       }
       DatabaseFinalize(stmt);
    }
 
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return found;
 }
 
-bool V3_MarkSignalProcessed(const string sqlitePath, const long rowId)
+bool V3_MarkSignalProcessed(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE signals SET processed=1 WHERE id=%I64d", rowId));
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
 bool V3_InsertProposalRow(const string sqlitePath, const string channel, const string requestId, BridgeProposal &prop)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -779,7 +1134,7 @@ bool V3_InsertProposalRow(const string sqlitePath, const string channel, const s
                                V3_NowIso(),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -789,7 +1144,7 @@ bool V3_SelectPendingProposalRow(const string sqlitePath, const string channel, 
    requestId = "";
    ZeroMemory(prop);
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -813,23 +1168,23 @@ bool V3_SelectPendingProposalRow(const string sqlitePath, const string channel, 
       DatabaseFinalize(stmt);
    }
 
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return found;
 }
 
-bool V3_UpdateProposalState(const string sqlitePath, const long rowId, const string state)
+bool V3_UpdateProposalState(const string sqlitePath, const long rowId, const string state, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE proposals SET state='%s', updated_at='%s' WHERE id=%I64d", V3_SqlEscape(state), V3_NowIso(), rowId));
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
 bool V3_InsertReplyRow(const string sqlitePath, const string channel, const string requestId, const int action, string payloadJson)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    string query = StringFormat("INSERT INTO replies(channel, request_id, action, payload_json, created_at) VALUES('%s','%s',%d,'%s','%s')",
@@ -839,7 +1194,7 @@ bool V3_InsertReplyRow(const string sqlitePath, const string channel, const stri
                                V3_SqlEscape(payloadJson),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -849,7 +1204,7 @@ bool V3_SelectReplyRow(const string sqlitePath, const string channel, const stri
    action = -1;
    payloadJson = "";
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -871,23 +1226,23 @@ bool V3_SelectReplyRow(const string sqlitePath, const string channel, const stri
       }
       DatabaseFinalize(stmt);
    }
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return found;
 }
 
-bool V3_DeleteReplyRow(const string sqlitePath, const long rowId)
+bool V3_DeleteReplyRow(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("DELETE FROM replies WHERE id=%I64d", rowId));
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
 bool V3_InsertFeedbackRow(const string sqlitePath, const string channel, const ulong masterTicket, const int action, const string note)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    string query = StringFormat("INSERT INTO feedback(channel, master_ticket, action, note, created_at, consumed) VALUES('%s', %I64u, %d, '%s', '%s', 0)",
@@ -897,7 +1252,7 @@ bool V3_InsertFeedbackRow(const string sqlitePath, const string channel, const u
                                V3_SqlEscape(note),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -907,7 +1262,7 @@ bool V3_SelectPendingFeedbackRow(const string sqlitePath, const string channel, 
    ZeroMemory(feedback);
    note = "";
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -932,17 +1287,17 @@ bool V3_SelectPendingFeedbackRow(const string sqlitePath, const string channel, 
       }
       DatabaseFinalize(stmt);
    }
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return found;
 }
 
-bool V3_MarkFeedbackConsumed(const string sqlitePath, const long rowId)
+bool V3_MarkFeedbackConsumed(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE feedback SET consumed=1 WHERE id=%I64d", rowId));
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -969,7 +1324,7 @@ bool V3_InsertDebtLedgerRow(const string sqlitePath,
                                V3_SqlEscape(metadataJson),
                                V3_NowIso());
    bool ok = V3_DatabaseExecuteWithRetry(db, query);
-   DatabaseClose(db);
+   V3_ReleaseDatabase(db);
    return ok;
 }
 
@@ -988,6 +1343,7 @@ private:
    int      m_x, m_y;
    bool     m_minimized;
    int      m_height;
+   int      m_width;
    
    // Dynamic Scaling
    double   m_scale;
@@ -1010,6 +1366,7 @@ public:
       m_minimized = false;
       m_scale = 1.0; // Default Scale
       m_x = 20; m_y = 20;
+      m_width = 300;
       m_status_text = "";
    }
    
@@ -1018,11 +1375,54 @@ public:
    //+------------------------------------------------------------------+
    //| 1. INITIALIZATION                                                |
    //+------------------------------------------------------------------+
-   bool CreatePanel(string name, bool isMaster)
+   
+   int HeaderHeight() { return S(30); }
+   int HeaderBitmapX() { return S(5); }
+   int HeaderBitmapY() { return S(4); }
+   int PanelMinWidth() { return S(300); }
+   int PanelInnerPadding() { return S(10); }
+   int PanelInnerWidth() { return MathMax(S(160), m_width - (PanelInnerPadding() * 2)); }
+   int HeaderBitmapSize()
+   {
+      int fit = HeaderHeight() - (HeaderBitmapY() * 2);
+      int minSize = S(14);
+      if(fit < minSize)
+         fit = minSize;
+      return fit;
+   }
+   string HeaderBitmapResource() { return "::Experts\\MultiBotPro\\romeo.bmp"; }
+   int HeaderTitleX()  { return HeaderBitmapX() + HeaderBitmapSize() + S(10); }
+   int HeaderTitleY()  { return S(8); }
+   int HeaderMinBtnX() { return m_width - S(30); }
+   int HeaderScaleIncX() { return HeaderMinBtnX() - S(25); }
+   int HeaderScaleDecX() { return HeaderScaleIncX() - S(25); }
+
+   int EstimateTextWidth(const string text, const int fontSize, const bool mono = false)
+   {
+      double factor = mono ? 0.64 : 0.58;
+      return (int)MathCeil(StringLen(text) * fontSize * factor);
+   }
+
+   void CreateBitmap(string n, int dx, int dy, string resName, int w = 0, int h = 0) {
+      string obj = m_prefix+n;
+      if(ObjectFind(0,obj)<0) ObjectCreate(0,obj,OBJ_BITMAP_LABEL,0,0,0);
+      ObjectSetString(0,obj,OBJPROP_BMPFILE,0,resName);
+      ObjectSetString(0,obj,OBJPROP_BMPFILE,1,resName);
+      ObjectSetInteger(0,obj,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,obj,OBJPROP_ZORDER,25);
+      ObjectSetInteger(0,obj,OBJPROP_HIDDEN,false);
+      ObjectSetInteger(0,obj,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,obj,OBJPROP_BACK,false);
+      if(w > 0) ObjectSetInteger(0,obj,OBJPROP_XSIZE,w);
+      if(h > 0) ObjectSetInteger(0,obj,OBJPROP_YSIZE,h);
+      SetGeom(n, m_x+dx, m_y+dy);
+   }
+bool CreatePanel(string name, bool isMaster)
    {
       m_prefix    = name + "_";
       m_is_master = isMaster;
       m_height    = isMaster ? 340 : 320;
+      m_width     = PanelMinWidth();
       
       // Define Theme (Darker, Professional Look)
       if(isMaster) {
@@ -1058,10 +1458,12 @@ public:
    void CreateObjects()
    {
       // A. Backgrounds
-      CreateRect("BG",     S(300), S(m_height), c_bg_main, c_bg_main);
-      CreateRect("Header", S(300), S(30),       c_accent,  c_accent);
+      CreateRect("BG",     m_width, S(m_height), c_bg_main, c_bg_main);
+      CreateRect("Header", m_width, HeaderHeight(), c_accent, c_accent);
 
       // B. Static Text & Buttons
+      int headerBitmapSize = HeaderBitmapSize();
+      CreateBitmap("Logo", HeaderBitmapX(), HeaderBitmapY(), HeaderBitmapResource(), headerBitmapSize, headerBitmapSize);
       CreateLabel("Title",  m_is_master?"MASTER NODE":"SLAVE NODE", S(10), c_text_main, "Trebuchet MS", true);
       
       // Dynamic Scaling Buttons
@@ -1072,11 +1474,11 @@ public:
       CreateLabel("Status", "Initializing...", S(8), c_text_dim, "Calibri");
 
       // C. Cards
-      CreateRect("CardM", S(280), S(60), c_bg_card, c_bg_card);
-      CreateLabel("TitM", "MASTER RISK (PnL)", S(8), c_text_dim, "Calibri");
+      CreateRect("CardM", PanelInnerWidth(), S(60), c_bg_card, c_bg_card);
+      CreateLabel("TitM", "     MASTER RISK (PnL)", S(8), c_text_dim, "Calibri");
       CreateLabel("ValM", "--", S(12), c_text_main, "Consolas");
       
-      CreateRect("CardS", S(280), S(60), c_bg_card, c_bg_card);
+      CreateRect("CardS", PanelInnerWidth(), S(60), c_bg_card, c_bg_card);
       CreateLabel("TitS", "SLAVE GAIN (PnL)", S(8), c_text_dim, "Calibri");
       CreateLabel("ValS", "--", S(12), c_text_main, "Consolas");
       
@@ -1084,25 +1486,26 @@ public:
       int barH = S(14);
       
       // 1. Master DD
-      CreateRect("P1_Bg",  S(280), barH, c_bar_bg, (color)-1);
+      CreateRect("P1_Bg",  PanelInnerWidth(), barH, c_bar_bg, (color)-1);
       CreateRect("P1_Fil", S(1),   barH, c_bar_master, (color)-1); 
       CreateLabel("P1_Txt", "Master DD: 0%", S(8), clrWhite, "Calibri Bold");
 
       // 2. Slave Target
-      CreateRect("P2_Bg",  S(280), barH, c_bar_bg, (color)-1);
+      CreateRect("P2_Bg",  PanelInnerWidth(), barH, c_bar_bg, (color)-1);
       CreateRect("P2_Fil", S(1),   barH, c_bar_slave, (color)-1); 
       CreateLabel("P2_Txt", "Slave Tgt: 0%", S(8), clrWhite, "Calibri Bold");
 
       // 3. Agreement
-      CreateRect("P3_Bg",  S(280), barH, c_bar_bg, (color)-1);
+      CreateRect("P3_Bg",  PanelInnerWidth(), barH, c_bar_bg, (color)-1);
       CreateRect("P3_Fil", S(1),   barH, c_bar_sync_good, (color)-1); 
       CreateLabel("P3_Txt", "Sync Health: 0%", S(8), clrWhite, "Calibri Bold");
 
       // E. Reset Button
       if(!m_is_master) {
-         CreateBtn("RstBtn", "RESET COUNTERS", S(280), S(30), C'180,50,50');
+         CreateBtn("RstBtn", "RESET COUNTERS", PanelInnerWidth(), S(30), C'180,50,50');
       }
       
+      RefreshAdaptiveWidth();
       ChartRedraw();
    }
 
@@ -1115,42 +1518,48 @@ public:
       m_y = y;
 
       if(m_minimized) {
-         UpdateObj("BG", x, y, S(300), S(30));
-         UpdateObj("Header", x, y, S(300), S(30));
-         UpdateObj("Title", x+S(10), y+S(5));
-         UpdateObj("ScaleDec", x+S(215), y+S(5));
-         UpdateObj("ScaleInc", x+S(240), y+S(5));
-         UpdateObj("MinBtn", x+S(270), y+S(2));
+         UpdateObj("BG", x, y, m_width, HeaderHeight());
+         UpdateObj("Header", x, y, m_width, HeaderHeight());
+         int headerBitmapSize = HeaderBitmapSize();
+         UpdateObj("Logo", x+HeaderBitmapX(), y+HeaderBitmapY(), headerBitmapSize, headerBitmapSize);
+         UpdateObj("Title", x+HeaderTitleX(), y+HeaderTitleY());
+         UpdateObj("ScaleDec", x+HeaderScaleDecX(), y+S(5));
+         UpdateObj("ScaleInc", x+HeaderScaleIncX(), y+S(5));
+         UpdateObj("MinBtn", x+HeaderMinBtnX(), y+S(2));
          SetHidden(true);
       } 
       else {
-         UpdateObj("BG", x, y, S(300), S(m_height));
-         UpdateObj("Header", x, y, S(300), S(30));
-         UpdateObj("Title", x+S(10), y+S(5));
-         UpdateObj("ScaleDec", x+S(215), y+S(5));
-         UpdateObj("ScaleInc", x+S(240), y+S(5));
-         UpdateObj("MinBtn", x+S(270), y+S(2));
+         UpdateObj("BG", x, y, m_width, S(m_height));
+         UpdateObj("Header", x, y, m_width, HeaderHeight());
+         int headerBitmapSize = HeaderBitmapSize();
+         UpdateObj("Logo", x+HeaderBitmapX(), y+HeaderBitmapY(), headerBitmapSize, headerBitmapSize);
+         UpdateObj("Title", x+HeaderTitleX(), y+HeaderTitleY());
+         UpdateObj("ScaleDec", x+HeaderScaleDecX(), y+S(5));
+         UpdateObj("ScaleInc", x+HeaderScaleIncX(), y+S(5));
+         UpdateObj("MinBtn", x+HeaderMinBtnX(), y+S(2));
          SetHidden(false);
 
-         UpdateObj("Status", x+S(10), y+S(40));
+         int innerPadding = PanelInnerPadding();
+         int innerWidth = PanelInnerWidth();
+         UpdateObj("Status", x+innerPadding, y+S(40));
          
-         UpdateObj("CardM", x+S(10), y+S(60));
-         UpdateObj("TitM",  x+S(20), y+S(65));
-         UpdateObj("ValM",  x+S(20), y+S(80));
+         UpdateObj("CardM", x+innerPadding, y+S(60), innerWidth, S(60));
+         UpdateObj("TitM",  x+innerPadding+S(10), y+S(65));
+         UpdateObj("ValM",  x+innerPadding+S(10), y+S(80));
          
-         UpdateObj("CardS", x+S(10), y+S(130));
-         UpdateObj("TitS",  x+S(20), y+S(135));
-         UpdateObj("ValS",  x+S(20), y+S(150));
+         UpdateObj("CardS", x+innerPadding, y+S(130), innerWidth, S(60));
+         UpdateObj("TitS",  x+innerPadding+S(10), y+S(135));
+         UpdateObj("ValS",  x+innerPadding+S(10), y+S(150));
 
          // Progress Bars Layout
          int yBar = y + S(205);
          int gap  = S(24);
 
-         UpdateBar("P1", x+S(10), yBar);
-         UpdateBar("P2", x+S(10), yBar + gap);
-         UpdateBar("P3", x+S(10), yBar + gap*2);
+         UpdateBar("P1", x+innerPadding, yBar);
+         UpdateBar("P2", x+innerPadding, yBar + gap);
+         UpdateBar("P3", x+innerPadding, yBar + gap*2);
          
-         if(!m_is_master) UpdateObj("RstBtn", x+S(10), yBar + gap*3);
+         if(!m_is_master) UpdateObj("RstBtn", x+innerPadding, yBar + gap*3, innerWidth, S(30));
       }
       ChartRedraw();
    }
@@ -1217,6 +1626,7 @@ public:
       }
 
       ObjectSetString(0, m_prefix+"Status", OBJPROP_TEXT, (StringLen(m_status_text) > 0 ? m_status_text : "Active | " + TimeToString(TimeCurrent(), TIME_SECONDS)));
+      RefreshAdaptiveWidth();
       ChartRedraw(0); 
    }
    
@@ -1224,6 +1634,7 @@ public:
    {
       m_status_text = statusText;
       ObjectSetString(0, m_prefix+"Status", OBJPROP_TEXT, statusText);
+      RefreshAdaptiveWidth();
    }
    
    void SetBarState(string id, string label, double pct, color filCol, bool isSync=false)
@@ -1233,7 +1644,7 @@ public:
       if(widthPct < 0) widthPct = 0;
       if(widthPct > 1) widthPct = 1;
       
-      int w = (int)(S(280) * widthPct); 
+      int w = (int)(PanelInnerWidth() * widthPct); 
       if(w < S(1)) w = S(1);
       ObjectSetInteger(0, m_prefix+id+"_Fil", OBJPROP_XSIZE, w);
       
@@ -1285,7 +1696,7 @@ public:
          int y = (int)dparam; int buttons = (int)sparam;
          
          if (buttons == 1 && !m_dragging) {
-            if (x >= m_x && x <= m_x + S(300) && y >= m_y && y <= m_y + S(40)) {
+            if (x >= m_x && x <= m_x + m_width && y >= m_y && y <= m_y + S(40)) {
                m_dragging = true;
                m_drag_off_x = x - m_x; m_drag_off_y = y - m_y;
                ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
@@ -1302,6 +1713,40 @@ public:
             ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
          }
       }
+   }
+
+   void PollButtonStates()
+   {
+      if(ConsumeButtonState("MinBtn"))
+      {
+         m_minimized = !m_minimized;
+         MovePanel(m_x, m_y);
+      }
+
+      if(ConsumeButtonState("ScaleInc"))
+      {
+         if(m_scale < 2.5)
+         {
+            m_scale += 0.1;
+            Destroy();
+            CreateObjects();
+            MovePanel(m_x, m_y);
+         }
+      }
+
+      if(ConsumeButtonState("ScaleDec"))
+      {
+         if(m_scale > 0.5)
+         {
+            m_scale -= 0.1;
+            Destroy();
+            CreateObjects();
+            MovePanel(m_x, m_y);
+         }
+      }
+
+      if(ConsumeButtonState("RstBtn"))
+         m_reset_req = true;
    }
    
    bool CheckResetRequest() { 
@@ -1322,8 +1767,64 @@ private:
       if(h > 0) ObjectSetInteger(0, n, OBJPROP_YSIZE, h);
    }
 
+   void SetGeom(string suffix, int x, int y) {
+      string n = m_prefix+suffix;
+      ObjectSetInteger(0, n, OBJPROP_XDISTANCE, x);
+      ObjectSetInteger(0, n, OBJPROP_YDISTANCE, y);
+   }
+
+   string GetObjText(string suffix)
+   {
+      string n = m_prefix + suffix;
+      if(ObjectFind(0, n) < 0)
+         return "";
+      return ObjectGetString(0, n, OBJPROP_TEXT);
+   }
+
+   void RefreshAdaptiveWidth()
+   {
+      int desired = PanelMinWidth();
+      int titleFont = S(10);
+      int smallFont = S(8);
+      int valueFont = S(12);
+      int rightButtonsWidth = S(95);
+      int rightPad = S(12);
+
+      desired = MathMax(desired, HeaderTitleX() + EstimateTextWidth(GetObjText("Title"), titleFont) + rightButtonsWidth);
+      desired = MathMax(desired, PanelInnerPadding() + EstimateTextWidth(GetObjText("Status"), smallFont) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(10) + EstimateTextWidth(GetObjText("TitM"), smallFont) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(10) + EstimateTextWidth(GetObjText("ValM"), valueFont, true) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(10) + EstimateTextWidth(GetObjText("TitS"), smallFont) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(10) + EstimateTextWidth(GetObjText("ValS"), valueFont, true) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(5) + EstimateTextWidth(GetObjText("P1_Txt"), smallFont) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(5) + EstimateTextWidth(GetObjText("P2_Txt"), smallFont) + rightPad);
+      desired = MathMax(desired, PanelInnerPadding() + S(5) + EstimateTextWidth(GetObjText("P3_Txt"), smallFont) + rightPad);
+
+      if(!m_is_master)
+         desired = MathMax(desired, PanelInnerPadding() + EstimateTextWidth("RESET COUNTERS", S(10)) + S(30));
+
+      if(desired != m_width)
+      {
+         m_width = desired;
+         MovePanel(m_x, m_y);
+      }
+   }
+
+   bool ConsumeButtonState(string suffix)
+   {
+      string n = m_prefix + suffix;
+      if(ObjectFind(0, n) < 0)
+         return false;
+      if(!ObjectGetInteger(0, n, OBJPROP_STATE))
+         return false;
+
+      ObjectSetInteger(0, n, OBJPROP_STATE, false);
+      return true;
+   }
+
    void SetHidden(bool hidden) {
       bool vis = !hidden;
+      SetVis("Logo", true);
       SetVis("Status", vis); SetVis("CardM", vis); SetVis("TitM", vis); SetVis("ValM", vis);
       SetVis("CardS", vis); SetVis("TitS", vis); SetVis("ValS", vis);
       
@@ -1378,12 +1879,15 @@ int FileOpenRobust(string filename, int flags)
       handle = FileOpen(filename, flags);
       if(handle != INVALID_HANDLE) return handle;
       if(GetLastError() != 5004 && GetLastError() != 5002) break;
-      Sleep(10);
+      if(MBP_ShouldAllowBlockingTradeWait("bridge_file"))
+         Sleep(10);
+      else
+         break;
       attempts++;
    }
    return INVALID_HANDLE;
 }
 //+------------------------------------------------------------------+
 
+#endif // __MBP_CANONICAL_HEDGEBRIDGE_MQH__
 
-#endif // __MULTIBOTPRO_HEDGEBRIDGE_MQH__

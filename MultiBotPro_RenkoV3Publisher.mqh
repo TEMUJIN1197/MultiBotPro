@@ -3,8 +3,9 @@
 
 #include "MultiBotPro_RenkoV3Core.mqh"
 
-// Prefer the broker start minute. Pack collisions backwards within a batch.
-// Exact source times always remain in the sequence journal.
+// Keep each completed Renko brick on its source-time timeline. The V3
+// reference advances duplicate timestamps by one second so several bricks
+// completed by the same quote remain ordered without inventing M1 intervals.
 class CRenkoV3Publisher
 {
 private:
@@ -13,77 +14,56 @@ private:
    datetime m_origin;
    long     m_committed;
    MqlRates m_rates[];
-
-   MqlRates m_tail[];
-   MqlRates m_retry[];
-   datetime m_replace_from;
-   datetime m_replace_to;
    long     m_last_quote_msc;
    string   m_last_failure;
+   bool     m_has_preview_rate;
+   datetime m_last_preview_time;
+   double   m_last_preview_open;
+   double   m_last_preview_high;
+   double   m_last_preview_low;
+   double   m_last_preview_close;
+   double   m_last_custom_bid;
+   double   m_last_custom_ask;
 
-   // Reserve the current broker minute for the preview. Only when a burst
-   // exhausts the free M1 slots do we shift the colliding tail backwards.
-   // Keep a failed replacement intact so a partial write cannot be reread.
-   bool PackTail(const int count, const datetime ceiling)
+   datetime BrickTime(const SRenkoV3Brick &brick, const datetime previous) const
    {
-      if(ArraySize(m_retry) == 0)
-      {
-         int used = 0;
-         datetime limit = ceiling - 60;
-         int request = 32;
-         while(used < m_committed && CommittedTime() > limit)
-         {
-            int n = (int)MathMin(m_committed, request);
-            if(CopyRates(m_symbol, PERIOD_M1, CommittedTime(), n, m_tail) != n ||
-               m_tail[n-1].time != CommittedTime())
-               return false;
-            used = 0;
-            limit = ceiling - 60;
-            while(used < n && m_tail[n-1-used].time > limit)
-            {
-               ++used;
-               limit -= 60;
-            }
-            if(used < n || n == m_committed) break;
-            request *= 2;
-         }
-         if(ArrayResize(m_retry, used + count) != used + count) return false;
-         for(int i = 0; i < used; ++i)
-            m_retry[i] = m_tail[ArraySize(m_tail)-used+i];
-         for(int i = 0; i < count; ++i)
-            m_retry[used+i] = m_rates[i];
-         for(int i = 0; i < used; ++i)
-            m_retry[i].time = ceiling - (used-i)*60;
-         m_replace_from = m_retry[0].time;
-         m_replace_to = (datetime)MathMax(m_rates[count-1].time, CommittedTime());
-      }
-      int total = ArraySize(m_retry);
-      if(CustomRatesReplace(m_symbol, m_replace_from, m_replace_to, m_retry, total) != total)
-         return false;
-      m_origin = m_retry[total-1].time;
-      m_committed += count;
-      ArrayResize(m_retry, 0);
-      return true;
+      datetime started = brick.started_msc > 0 ? (datetime)(brick.started_msc / 1000) : 0;
+      datetime next = previous > 0 ? previous + 1 : 1;
+      return started > next ? started : next;
    }
 
-   datetime StartMinute(const SRenkoV3Brick &brick) const
+   datetime PreviewTime(const SRenkoV3Brick &brick) const
    {
-      return (datetime)(brick.started_msc / 60000 * 60);
+      // The forming bar keeps the real time at which its Renko interval
+      // started. Never place it before the last completed brick.
+      return BrickTime(brick, m_committed > 0 ? m_origin : m_origin - 1);
    }
 
 public:
    CRenkoV3Publisher() : m_tick_size(0), m_origin(0), m_committed(0),
-                         m_last_quote_msc(0), m_last_failure("") {}
+                         m_last_quote_msc(0), m_last_failure(""),
+                         m_has_preview_rate(false), m_last_preview_time(0),
+                         m_last_preview_open(0.0), m_last_preview_high(0.0),
+                         m_last_preview_low(0.0), m_last_preview_close(0.0),
+                         m_last_custom_bid(0.0), m_last_custom_ask(0.0) {}
 
    void Bind(const string owned_symbol, const double tick_size,
              const datetime display_origin, const long committed)
    {
       m_symbol = owned_symbol;
       m_tick_size = tick_size;
-      m_origin = display_origin - display_origin % 60;
+      m_origin = committed > 0 ? display_origin : display_origin - 1;
       m_committed = committed;
       m_last_quote_msc = 0;
       m_last_failure = "";
+      m_has_preview_rate = false;
+      m_last_preview_time = 0;
+      m_last_preview_open = 0.0;
+      m_last_preview_high = 0.0;
+      m_last_preview_low = 0.0;
+      m_last_preview_close = 0.0;
+      m_last_custom_bid = 0.0;
+      m_last_custom_ask = 0.0;
    }
 
    string LastFailure() const { return m_last_failure; }
@@ -102,7 +82,7 @@ public:
       }
       MqlRates rate[1];
       ZeroMemory(rate[0]);
-      rate[0].time = (datetime)MathMax(m_origin + 60, StartMinute(brick));
+      rate[0].time = PreviewTime(brick);
       if(quote.bid <= 0 || quote.ask <= 0 || quote.time_msc <= 0)
       {
          m_last_failure = StringFormat("invalid source quote bid=%.10f ask=%.10f time_msc=%I64d",
@@ -115,29 +95,90 @@ public:
                                        quote.time_msc, m_last_quote_msc);
          return false;
       }
-      // Keep the M1 rate inside its Renko display slot, but use the real
-      // source quote time for Market Watch and the custom symbol tick stream.
-      MqlTick live[1];
-      ZeroMemory(live[0]);
-      live[0].time = quote.time;
-      live[0].time_msc = quote.time_msc;
-      live[0].bid = quote.bid;
-      live[0].ask = quote.ask;
-      live[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
-      ResetLastError();
-      int ticks_added = CustomTicksAdd(m_symbol, live, 1);
-      int ticks_error = GetLastError();
-      if(ticks_added != 1)
+      rate[0].open = brick.open * m_tick_size;
+      rate[0].close = brick.close * m_tick_size;
+      rate[0].high = brick.high * m_tick_size;
+      rate[0].low = brick.low * m_tick_size;
+      rate[0].tick_volume = 1;
+
+      const double live_bid = brick.close * m_tick_size;
+      const double source_spread = MathMax(0.0, quote.ask - quote.bid);
+      const double live_ask = live_bid + source_spread;
+      const bool rateChanged = (!m_has_preview_rate ||
+                                rate[0].time != m_last_preview_time ||
+                                rate[0].open != m_last_preview_open ||
+                                rate[0].high != m_last_preview_high ||
+                                rate[0].low != m_last_preview_low ||
+                                rate[0].close != m_last_preview_close);
+      const bool tickChanged = (!m_has_preview_rate ||
+                                rate[0].time != m_last_preview_time ||
+                                live_bid != m_last_custom_bid ||
+                                live_ask != m_last_custom_ask);
+      if(preview && !rateChanged && !tickChanged)
       {
-         m_last_failure = StringFormat("CustomTicksAdd returned %d error=%d time_msc=%I64d last=%I64d",
-                                       ticks_added, ticks_error, quote.time_msc, m_last_quote_msc);
-         return false;
+         m_last_quote_msc = quote.time_msc;
+         return true;
       }
+
+      // Match the V3 reference update order: publish the current OHLC first,
+      // then publish the quote at the same fixed brick-start timestamp. Adding
+      // ticks first can make MT5 briefly synthesize a neighboring live bar
+      // before the Renko rate replaces it, leaving a thin visual seam beside
+      // the completed brick.
+      if(preview)
+      {
+         ResetLastError();
+         int updated = CustomRatesUpdate(m_symbol, rate, 1);
+         int update_error = GetLastError();
+         if(updated != 1)
+         {
+            m_last_failure = StringFormat("CustomRatesUpdate returned %d error=%d bar=%s",
+                                          updated, update_error,
+                                          TimeToString(rate[0].time, TIME_DATE|TIME_MINUTES));
+            return false;
+         }
+         m_last_preview_open = rate[0].open;
+         m_last_preview_high = rate[0].high;
+         m_last_preview_low = rate[0].low;
+         m_last_preview_close = rate[0].close;
+      }
+
+      // Follow the Renko V3 reference: keep custom ticks on the forming brick's
+      // fixed start timestamp and publish its current Renko preview price. If
+      // raw broker timestamps/prices are inserted here, MT5 synthesizes normal
+      // time-based M1 rates alongside our Renko rates, breaking continuity at
+      // the live edge. CustomTicksAdd updates Market Watch from these ticks;
+      // the custom quote properties themselves are read-only.
+      if(!preview || tickChanged || rateChanged)
+      {
+         MqlTick custom_tick[1];
+         ZeroMemory(custom_tick[0]);
+         custom_tick[0].time = rate[0].time;
+         custom_tick[0].time_msc = (long)rate[0].time * 1000;
+         custom_tick[0].bid = live_bid;
+         custom_tick[0].ask = live_ask;
+         custom_tick[0].last = live_bid;
+         custom_tick[0].volume = quote.volume;
+         custom_tick[0].volume_real = quote.volume_real;
+         custom_tick[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
+         ResetLastError();
+         int ticks_added = CustomTicksAdd(m_symbol, custom_tick, 1);
+         int quote_error = GetLastError();
+         if(ticks_added != 1)
+         {
+            m_last_failure = StringFormat("CustomTicksAdd returned %d error=%d time=%s",
+                                          ticks_added, quote_error,
+                                          TimeToString(rate[0].time, TIME_DATE|TIME_SECONDS));
+            return false;
+         }
+         m_last_custom_bid = live_bid;
+         m_last_custom_ask = live_ask;
+      }
+      m_last_preview_time = rate[0].time;
       m_last_quote_msc = quote.time_msc;
-      // CustomTicksAdd can generate a native rate. Restore the engine OHLC
-      // or remove the forming slot if the user selected completed bars only.
       if(!preview)
       {
+         m_has_preview_rate = false;
          ResetLastError();
          int deleted = CustomRatesDelete(m_symbol, rate[0].time, rate[0].time);
          int delete_error = GetLastError();
@@ -150,21 +191,7 @@ public:
          }
          return true;
       }
-      rate[0].open = brick.open * m_tick_size;
-      rate[0].close = brick.close * m_tick_size;
-      rate[0].high = brick.high * m_tick_size;
-      rate[0].low = brick.low * m_tick_size;
-      rate[0].tick_volume = 1;
-      ResetLastError();
-      int updated = CustomRatesUpdate(m_symbol, rate, 1);
-      int update_error = GetLastError();
-      if(updated != 1)
-      {
-         m_last_failure = StringFormat("CustomRatesUpdate returned %d error=%d bar=%s",
-                                       updated, update_error,
-                                       TimeToString(rate[0].time, TIME_DATE|TIME_MINUTES));
-         return false;
-      }
+      m_has_preview_rate = true;
       return true;
    }
 
@@ -191,22 +218,14 @@ public:
             return false;
          }
          ZeroMemory(m_rates[i]);
-         m_rates[i].time = StartMinute(bricks[i]);
+         m_rates[i].time = BrickTime(bricks[i], i == 0 ? m_origin : m_rates[i-1].time);
          m_rates[i].open = bricks[i].open * m_tick_size;
          m_rates[i].close = bricks[i].close * m_tick_size;
          m_rates[i].high = bricks[i].high * m_tick_size;
          m_rates[i].low = bricks[i].low * m_tick_size;
          m_rates[i].tick_volume = 1;
       }
-      const datetime ceiling = (datetime)(bricks[count-1].completed_msc / 60000 * 60 - 60);
-      if(m_rates[count-1].time > ceiling) m_rates[count-1].time = ceiling;
-      for(int i = count - 2; i >= 0; --i)
-         if(m_rates[i].time >= m_rates[i+1].time)
-            m_rates[i].time = m_rates[i+1].time - 60;
-      if(m_rates[0].time <= CommittedTime() || ArraySize(m_retry) > 0)
-         return PackTail(count, m_rates[0].time);
       datetime prior = m_rates[count-1].time;
-      // A retry uses the same slot times, replacing any partial write.
       ResetLastError();
       int updated = CustomRatesUpdate(m_symbol, m_rates, count);
       int update_error = GetLastError();
@@ -220,6 +239,7 @@ public:
       }
       m_origin = prior;
       m_committed += count;
+      m_has_preview_rate = false;
       return true;
    }
 };

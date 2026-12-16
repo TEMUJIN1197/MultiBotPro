@@ -127,6 +127,35 @@ string V3_GetDbFileName(string sqlitePath)
    return fileName + suffix + ".db";
 }
 
+string V3_MakeBridgeDatabasePath(const string sqlitePath, const string channel)
+{
+   string safeChannel = channel;
+   StringReplace(safeChannel, "|", "_");
+   return "__MBP_BRIDGE_IPC__" + safeChannel + "|" + sqlitePath;
+}
+
+string V3_GetBridgeDatabaseFileName(string sqlitePath, const string channel)
+{
+   int lastSep = -1;
+   for(int i = 0; i < StringLen(sqlitePath); ++i)
+   {
+      string ch = StringSubstr(sqlitePath, i, 1);
+      if(ch == "\\" || ch == "/") lastSep = i;
+   }
+   string fileName = (lastSep >= 0) ? StringSubstr(sqlitePath, lastSep + 1) : sqlitePath;
+   if(fileName == "") fileName = "MultiBotPro_v3.db";
+   int dot = StringFind(fileName, ".", 0);
+   if(dot < 0) dot = StringLen(fileName);
+   string safeChannel = channel;
+   StringReplace(safeChannel, "\\", "_");
+   StringReplace(safeChannel, "/", "_");
+   StringReplace(safeChannel, ":", "_");
+   StringReplace(safeChannel, "|", "_");
+   string extension = StringSubstr(fileName, dot);
+   if(extension == "") extension = ".db";
+   return StringSubstr(fileName, 0, dot) + "_IPC_" + safeChannel + extension;
+}
+
 string V3_SqlEscape(string value)
 {
    string out = value;
@@ -174,22 +203,32 @@ bool V3_SqliteBackoffActive()
    return true;
 }
 
-static int g_V3_CachedDbHandle = INVALID_HANDLE;
-static string g_V3_CachedDbPath = "";
+static int g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+static string g_V3_CachedRuntimeDbPath = "";
+static int g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+static string g_V3_CachedBridgeDbPath = "";
 
 void V3_CloseCachedDatabase()
 {
-   if(g_V3_CachedDbHandle != INVALID_HANDLE)
+   if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE)
    {
-      DatabaseClose(g_V3_CachedDbHandle);
-      g_V3_CachedDbHandle = INVALID_HANDLE;
-      g_V3_CachedDbPath = "";
+      DatabaseClose(g_V3_CachedRuntimeDbHandle);
+      g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+      g_V3_CachedRuntimeDbPath = "";
+   }
+   if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+   {
+      DatabaseClose(g_V3_CachedBridgeDbHandle);
+      g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+      g_V3_CachedBridgeDbPath = "";
    }
 }
 
 void V3_ReleaseDatabase(const int db)
 {
-   if(db != INVALID_HANDLE && db != g_V3_CachedDbHandle)
+   if(db != INVALID_HANDLE &&
+      db != g_V3_CachedRuntimeDbHandle &&
+      db != g_V3_CachedBridgeDbHandle)
       DatabaseClose(db);
 }
 
@@ -326,9 +365,42 @@ string V3_ExtractJSONValue(string json, string key)
 
 int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing = true)
 {
+   const bool isBridgeDb = (StringFind(sqlitePath, "__MBP_BRIDGE_IPC__") == 0);
    string dbName = V3_GetDbFileName(sqlitePath);
-   if(g_V3_CachedDbHandle != INVALID_HANDLE && g_V3_CachedDbPath == dbName)
-      return g_V3_CachedDbHandle;
+   if(isBridgeDb)
+   {
+      int separator = StringFind(sqlitePath, "|");
+      if(separator > 0)
+      {
+         string channel = StringSubstr(sqlitePath, StringLen("__MBP_BRIDGE_IPC__"),
+                                       separator - StringLen("__MBP_BRIDGE_IPC__"));
+         string basePath = StringSubstr(sqlitePath, separator + 1);
+         dbName = V3_GetBridgeDatabaseFileName(basePath, channel);
+      }
+   }
+
+   if(isBridgeDb)
+   {
+      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE && g_V3_CachedBridgeDbPath == dbName)
+         return g_V3_CachedBridgeDbHandle;
+      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+      {
+         DatabaseClose(g_V3_CachedBridgeDbHandle);
+         g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
+         g_V3_CachedBridgeDbPath = "";
+      }
+   }
+   else
+   {
+      if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE && g_V3_CachedRuntimeDbPath == dbName)
+         return g_V3_CachedRuntimeDbHandle;
+      if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE)
+      {
+         DatabaseClose(g_V3_CachedRuntimeDbHandle);
+         g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+         g_V3_CachedRuntimeDbPath = "";
+      }
+   }
 
    int flags = DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON;
    if(createIfMissing)
@@ -338,13 +410,26 @@ int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing =
    if(db == INVALID_HANDLE)
       return INVALID_HANDLE;
 
-   V3_DatabaseExecuteWithRetry(db, "PRAGMA journal_mode = WAL");
+   // Apply connection-local pragmas on open; WAL mode is persistent and set once during schema init.
+   V3_DatabaseExecuteWithRetry(db, "PRAGMA busy_timeout = 250");
    V3_DatabaseExecuteWithRetry(db, "PRAGMA synchronous = NORMAL");
-   V3_DatabaseExecuteWithRetry(db, "PRAGMA busy_timeout = 3000");
 
-   g_V3_CachedDbHandle = db;
-   g_V3_CachedDbPath = dbName;
+   if(isBridgeDb)
+   {
+      g_V3_CachedBridgeDbHandle = db;
+      g_V3_CachedBridgeDbPath = dbName;
+   }
+   else
+   {
+      g_V3_CachedRuntimeDbHandle = db;
+      g_V3_CachedRuntimeDbPath = dbName;
+   }
    return db;
+}
+
+int V3_OpenBridgeDatabase(const string sqlitePath, const string channel, const bool createIfMissing = true)
+{
+   return V3_OpenRuntimeDatabase(V3_MakeBridgeDatabasePath(sqlitePath, channel), createIfMissing);
 }
 
 bool V3_TableExists(const int db, const string tableName)
@@ -401,11 +486,29 @@ bool V3_MigrateLegacySignalsTable(const int db, bool &migratedLegacySignals)
    return ok;
 }
 
+void V3_EnsureWalMode(const int db)
+{
+   if(db == INVALID_HANDLE)
+      return;
+   string mode = "";
+   int stmt = DatabasePrepare(db, "PRAGMA journal_mode");
+   if(stmt != INVALID_HANDLE)
+   {
+      if(DatabaseRead(stmt))
+         DatabaseColumnText(stmt, 0, mode);
+      DatabaseFinalize(stmt);
+   }
+   if(StringCompare(mode, "wal", false) != 0)
+      V3_DatabaseExecuteWithRetry(db, "PRAGMA journal_mode = WAL");
+}
+
 bool V3_EnsureRuntimeSchema(const string sqlitePath)
 {
    int db = V3_OpenRuntimeDatabase(sqlitePath, true);
    if(db == INVALID_HANDLE)
       return false;
+
+   V3_EnsureWalMode(db);
 
    // Execute table creations directly and independently so any failure does not cascade
    DatabaseExecute(db, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ticket INTEGER, symbol TEXT, action INTEGER, type INTEGER NOT NULL DEFAULT 0, lots REAL, sl_dist_points REAL, tp_dist_points REAL, risk_money REAL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), processed INTEGER NOT NULL DEFAULT 0);");
@@ -440,6 +543,82 @@ bool V3_EnsureRuntimeSchema(const string sqlitePath)
    DatabaseExecute(db, "CREATE INDEX IF NOT EXISTS idx_worker_status_channel_updated ON worker_status(channel, updated_at);");
 
    bool ok = V3_TableExists(db, "worker_status");
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_EnsureBridgeSchema(const string sqlitePath, const string channel)
+{
+   if(channel == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
+   if(db == INVALID_HANDLE) return false;
+   V3_EnsureWalMode(db);
+   bool ok = true;
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ticket INTEGER, symbol TEXT, action INTEGER, type INTEGER NOT NULL DEFAULT 0, lots REAL, sl_dist_points REAL, tp_dist_points REAL, risk_money REAL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), processed INTEGER NOT NULL DEFAULT 0)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_signals_channel_processed ON signals(channel, processed, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS proposals (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'PENDING', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_proposals_channel_state ON proposals(channel, state, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS replies (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, action INTEGER NOT NULL, payload_json TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_replies_channel_request ON replies(channel, request_id, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, master_ticket INTEGER, action INTEGER NOT NULL, note TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), consumed INTEGER NOT NULL DEFAULT 0)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_feedback_channel_consumed ON feedback(channel, consumed, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_master (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_master_channel ON state_master(channel, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS state_slave (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id)");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS reset_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(channel, request_id))");
+   ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_reset_requests_channel_processed ON reset_requests(channel, processed, id)");
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+// Slave -> Master counter reset IPC. Reset requests are idempotent per channel.
+bool V3_InsertCounterResetRequest(const string sqlitePath, const string channel, const string requestId)
+{
+   if(channel == "" || requestId == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
+   if(db == INVALID_HANDLE) return false;
+   string query = StringFormat("INSERT OR IGNORE INTO reset_requests(channel, request_id, processed) VALUES('%s','%s',0)",
+                               V3_SqlEscape(channel), V3_SqlEscape(requestId));
+   bool ok = V3_DatabaseExecuteWithRetry(db, query);
+   V3_ReleaseDatabase(db);
+   return ok;
+}
+
+bool V3_SelectPendingCounterResetRequest(const string sqlitePath, const string channel, long &rowId, string &requestId)
+{
+   rowId = -1;
+   requestId = "";
+   if(channel == "") return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, false);
+   if(db == INVALID_HANDLE) return false;
+   int stmt = V3_DatabasePrepareWithRetry(db,
+      StringFormat("SELECT id, request_id FROM reset_requests WHERE channel='%s' AND processed=0 ORDER BY id LIMIT 1", V3_SqlEscape(channel)));
+   bool found = false;
+   if(stmt != INVALID_HANDLE)
+   {
+      if(DatabaseRead(stmt))
+      {
+         int row = 0;
+         if(DatabaseColumnInteger(stmt, 0, row) && DatabaseColumnText(stmt, 1, requestId))
+         {
+            rowId = row;
+            found = (rowId > 0 && requestId != "");
+         }
+      }
+      DatabaseFinalize(stmt);
+   }
+   V3_ReleaseDatabase(db);
+   return found;
+}
+
+bool V3_MarkCounterResetRequestProcessed(const string sqlitePath, const string channel, const long rowId)
+{
+   if(channel == "" || rowId <= 0) return false;
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, false);
+   if(db == INVALID_HANDLE) return false;
+   bool ok = V3_DatabaseExecuteWithRetry(db,
+      StringFormat("UPDATE reset_requests SET processed=1 WHERE id=%I64d AND channel='%s'", rowId, V3_SqlEscape(channel)));
    V3_ReleaseDatabase(db);
    return ok;
 }
@@ -785,7 +964,7 @@ bool V3_InsertEventRow(const string sqlitePath, const string channel, const stri
 
 bool V3_WriteStateRow(const string sqlitePath, const string tableName, const string channel, string payloadJson)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -815,7 +994,7 @@ bool V3_WriteSlaveStateRow(const string sqlitePath, const string channel, HedgeS
 bool V3_ReadLatestStatePayload(const string sqlitePath, const string tableName, const string channel, string &payloadJson)
 {
    payloadJson = "";
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -850,7 +1029,7 @@ bool V3_ReadLatestMasterState(const string sqlitePath, const string channel, Hed
 
 bool V3_InsertSignalRow(const string sqlitePath, const string channel, HedgeSignal &sig)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -878,7 +1057,7 @@ bool V3_SelectPendingSignalRow(const string sqlitePath, const string channel, lo
    rowId = -1;
    ZeroMemory(sig);
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -931,9 +1110,9 @@ bool V3_SelectPendingSignalRow(const string sqlitePath, const string channel, lo
    return found;
 }
 
-bool V3_MarkSignalProcessed(const string sqlitePath, const long rowId)
+bool V3_MarkSignalProcessed(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE signals SET processed=1 WHERE id=%I64d", rowId));
@@ -943,7 +1122,7 @@ bool V3_MarkSignalProcessed(const string sqlitePath, const long rowId)
 
 bool V3_InsertProposalRow(const string sqlitePath, const string channel, const string requestId, BridgeProposal &prop)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -965,7 +1144,7 @@ bool V3_SelectPendingProposalRow(const string sqlitePath, const string channel, 
    requestId = "";
    ZeroMemory(prop);
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -993,9 +1172,9 @@ bool V3_SelectPendingProposalRow(const string sqlitePath, const string channel, 
    return found;
 }
 
-bool V3_UpdateProposalState(const string sqlitePath, const long rowId, const string state)
+bool V3_UpdateProposalState(const string sqlitePath, const long rowId, const string state, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE proposals SET state='%s', updated_at='%s' WHERE id=%I64d", V3_SqlEscape(state), V3_NowIso(), rowId));
@@ -1005,7 +1184,7 @@ bool V3_UpdateProposalState(const string sqlitePath, const long rowId, const str
 
 bool V3_InsertReplyRow(const string sqlitePath, const string channel, const string requestId, const int action, string payloadJson)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    string query = StringFormat("INSERT INTO replies(channel, request_id, action, payload_json, created_at) VALUES('%s','%s',%d,'%s','%s')",
@@ -1025,7 +1204,7 @@ bool V3_SelectReplyRow(const string sqlitePath, const string channel, const stri
    action = -1;
    payloadJson = "";
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -1051,9 +1230,9 @@ bool V3_SelectReplyRow(const string sqlitePath, const string channel, const stri
    return found;
 }
 
-bool V3_DeleteReplyRow(const string sqlitePath, const long rowId)
+bool V3_DeleteReplyRow(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("DELETE FROM replies WHERE id=%I64d", rowId));
@@ -1063,7 +1242,7 @@ bool V3_DeleteReplyRow(const string sqlitePath, const long rowId)
 
 bool V3_InsertFeedbackRow(const string sqlitePath, const string channel, const ulong masterTicket, const int action, const string note)
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    string query = StringFormat("INSERT INTO feedback(channel, master_ticket, action, note, created_at, consumed) VALUES('%s', %I64u, %d, '%s', '%s', 0)",
@@ -1083,7 +1262,7 @@ bool V3_SelectPendingFeedbackRow(const string sqlitePath, const string channel, 
    ZeroMemory(feedback);
    note = "";
 
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
 
@@ -1112,9 +1291,9 @@ bool V3_SelectPendingFeedbackRow(const string sqlitePath, const string channel, 
    return found;
 }
 
-bool V3_MarkFeedbackConsumed(const string sqlitePath, const long rowId)
+bool V3_MarkFeedbackConsumed(const string sqlitePath, const long rowId, const string channel = "")
 {
-   int db = V3_OpenRuntimeDatabase(sqlitePath, true);
+   int db = (channel == "") ? V3_OpenRuntimeDatabase(sqlitePath, true) : V3_OpenBridgeDatabase(sqlitePath, channel, true);
    if(db == INVALID_HANDLE)
       return false;
    bool ok = V3_DatabaseExecuteWithRetry(db, StringFormat("UPDATE feedback SET consumed=1 WHERE id=%I64d", rowId));

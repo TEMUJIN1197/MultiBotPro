@@ -1068,7 +1068,7 @@ void ProcessBridgePendingRequest()
             BridgeProposal pendingProp;
             ZeroMemory(pendingProp);
             if(V3_SelectPendingProposalRow(InpV3_SQLitePath, InpHedgeChannel, proposalRowId, pendingRequestId, pendingProp) && pendingRequestId == requestId)
-               V3_UpdateProposalState(InpV3_SQLitePath, proposalRowId, "TIMEOUT");
+               V3_UpdateProposalState(InpV3_SQLitePath, proposalRowId, "TIMEOUT", InpHedgeChannel);
             V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_timeout", V3_BuildReplyPayload("timeout"));
          }
          else
@@ -1087,7 +1087,7 @@ void ProcessBridgePendingRequest()
          string payloadJson = "";
          if(V3_SelectReplyRow(InpV3_SQLitePath, InpHedgeChannel, requestId, replyRowId, replyAction, payloadJson))
          {
-            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId);
+            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, InpHedgeChannel);
 
            if(replyAction == 1)
            {
@@ -1104,11 +1104,28 @@ void ProcessBridgePendingRequest()
                string denialNote = V3_ExtractJSONValue(payloadJson, "note");
                if(denialNote == "")
                   denialNote = "denied";
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async handshake denied: req=%I64d reason=%s", G_BridgePending.requestId, denialNote);
                int cooldownMinutes = (InpV3_PauseCooldownMinutes > 0) ? InpV3_PauseCooldownMinutes : 2;
-               double resumeAt = (double)(TimeCurrent() + (cooldownMinutes * 60));
-               GlobalVariableSet(InpHedgeChannel + "_COOLDOWN_TIMER", resumeAt);
-               GlobalVariableSet(InpHedgeChannel + "_PAUSE_FLAG", 1.0);
+               string deniedSymbol = "";
+               if(G_BridgePending.symbolIndex >= 0 && G_BridgePending.symbolIndex < ArraySize(SymbolData))
+               {
+                  deniedSymbol = GetManagedBaseSymbol(G_BridgePending.symbolIndex);
+                  if(deniedSymbol == "")
+                     deniedSymbol = GetBaseSymbol(SymbolData[G_BridgePending.symbolIndex].symbol);
+               }
+               if((denialNote == "lot_calc_failed" || denialNote == "symbol_limit") && deniedSymbol != "")
+               {
+                  SetSymbolHedgeCooldown(deniedSymbol, cooldownMinutes);
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                     PrintFormat("⚠️ Async handshake denied: req=%I64d symbol=%s reason=%s (cooldown scoped to %s for %dm)",
+                                 G_BridgePending.requestId, deniedSymbol, denialNote, deniedSymbol, cooldownMinutes);
+               }
+               else
+               {
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async handshake denied: req=%I64d reason=%s", G_BridgePending.requestId, denialNote);
+                  double resumeAt = (double)(TimeCurrent() + (cooldownMinutes * 60));
+                  GlobalVariableSet(InpHedgeChannel + "_COOLDOWN_TIMER", resumeAt);
+                  GlobalVariableSet(InpHedgeChannel + "_PAUSE_FLAG", 1.0);
+               }
                V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_denied", payloadJson);
                ResetBridgePendingRequest();
             }
@@ -1271,7 +1288,7 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
    }
 
    // LAST RESORT CHECK (FIX: Added Hard Block Check)
-   if(IsHedgeBlocked() || G_Cache_IsHardBlock) {
+   if(IsHedgeBlocked() || IsSymbolHedgeBlocked(symbolIndex) || G_Cache_IsHardBlock) {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Trade entry blocked: hedge master block or hard close block is active.");
       return;
    }

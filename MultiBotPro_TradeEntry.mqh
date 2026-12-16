@@ -35,12 +35,16 @@ void WorkerEntryDiagnostic(int index,string detail)
    if(!InpLogEntrySignalDiagnostics || index<0 || index>=ArraySize(SymbolData) || index>=100)
       return;
    static datetime lastGateBar[100];
-   datetime barTime = iTime(SymbolData[index].symbol, PERIOD_CURRENT, 0);
+   string analysisSymbol = SymbolData[index].AnalysisSymbol;
+   if(analysisSymbol == "") analysisSymbol = SymbolData[index].symbol;
+   string executionSymbol = GetManagedBaseSymbol(index);
+   if(executionSymbol == "") executionSymbol = GetBaseSymbol(analysisSymbol);
+   datetime barTime = iTime(analysisSymbol, PERIOD_CURRENT, 0);
    if(barTime <= 0) barTime = TimeCurrent();
    if(lastGateBar[index] == barTime) return;
    lastGateBar[index] = barTime;
-   PrintFormat("[EntryCheck] %s bar=%s blocked_before_signal=%s | last_shadow_update=%s",
-               SymbolData[index].symbol,
+   PrintFormat("[EntryCheck] analysis=%s execution=%s bar=%s blocked_before_signal=%s | last_shadow_update=%s",
+               analysisSymbol,executionSymbol,
                TimeToString(barTime,TIME_DATE|TIME_MINUTES),detail,
                SymbolData[index].LastShadowUpdate > 0 ?
                   TimeToString(SymbolData[index].LastShadowUpdate,TIME_DATE|TIME_SECONDS) : "none");
@@ -81,7 +85,10 @@ void LogEntrySignalSnapshot(const int symbolIndex,
       double values[5];
       double previous[5];
       bool ready = true;
-      for(int ma=0; ma<5; ma++)
+      bool maReady[5];
+      ArrayInitialize(maReady, false);
+      int requiredMAs = aiMaMode ? 2 : 5;
+      for(int ma=0; ma<requiredMAs; ma++)
       {
          int handle = SymbolData[symbolIndex].MA_Handles[ma][tf];
          double copied[2];
@@ -90,11 +97,13 @@ void LogEntrySignalSnapshot(const int symbolIndex,
          if(handle == INVALID_HANDLE || shift < 0 || CopyBuffer(handle,0,shift,2,copied) < 2)
          {
             ready = false;
+            maReady[ma] = false;
             values[ma] = 0.0;
             previous[ma] = 0.0;
             continue;
          }
          // CopyBuffer places the older (shift 1) sample first in physical memory.
+         maReady[ma] = true;
          previous[ma] = copied[0];
          values[ma] = copied[1];
       }
@@ -120,12 +129,12 @@ void LogEntrySignalSnapshot(const int symbolIndex,
       string tfName = EnumToString(Timeframes[tf]);
       StringReplace(tfName,"PERIOD_","");
       string tfValues = "";
-      for(int ma=0; ma<5; ma++)
+      for(int ma=0; ma<requiredMAs; ma++)
       {
          if(ma > 0) tfValues += ",";
          tfValues += StringFormat("MA%d(%d)=%s->%s",ma+1,GetActiveMAPeriod(symbolIndex,ma),
-                                  ready ? DoubleToString(previous[ma],digits) : "n/a",
-                                  ready ? DoubleToString(values[ma],digits) : "n/a");
+                                  maReady[ma] ? DoubleToString(previous[ma],digits) : "n/a",
+                                  maReady[ma] ? DoubleToString(values[ma],digits) : "n/a");
       }
       if(maTrace != "") maTrace += " | ";
       maTrace += StringFormat("%s{%s; B=%s S=%s}",tfName,tfValues,
@@ -256,9 +265,10 @@ void CheckEntrySignals(int symbolIndex)
    if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
       return;
    // --- FIX: CHECK HEDGE BLOCK FIRST ---
-   if(IsHedgeBlocked())
+   string hedgeBlockReason;
+   if(IsHedgeBlocked(hedgeBlockReason) || IsSymbolHedgeBlocked(symbolIndex, hedgeBlockReason))
      {
-      WorkerEntryDiagnostic(symbolIndex,"hedge block");
+      WorkerEntryDiagnostic(symbolIndex,"hedge block: " + hedgeBlockReason);
       return;
      }
    
@@ -298,7 +308,10 @@ void CheckEntrySignals(int symbolIndex)
   
    if(!CheckFilters(symbolIndex))
      {
-      WorkerEntryDiagnostic(symbolIndex,"configured filters");
+      string filterReason = "configured filters";
+      if(symbolIndex < ArraySize(FilterTracker) && FilterTracker[symbolIndex].StopReason != "")
+         filterReason = FilterTracker[symbolIndex].StopReason;
+      WorkerEntryDiagnostic(symbolIndex,filterReason);
       return;
      }
    
@@ -334,6 +347,7 @@ void CheckEntrySignals(int symbolIndex)
    if(aiActive && nlpBlocked)
    {
        Comment("🧠 NLP killswitch: adverse news sentiment detected. Trading halted.");
+       WorkerEntryDiagnostic(symbolIndex,"ShadowMaster NLP kill switch");
        return; 
    }
 
@@ -532,13 +546,15 @@ if(PositionGetString(POSITION_SYMBOL) == execSym)
 bool CheckMABuySignal(int symbolIndex)
   {
    string symbol = SymbolData[symbolIndex].symbol;
+   bool aiActive = (InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0);
+   int requiredMAs = aiActive ? 2 : 5;
    for(int tf = 0; tf < 7; tf++)
      {
       if(!TimeframeEnabled[tf])
          continue;
 
       double maValues[5];
-      for(int i = 0; i < 5; i++)
+      for(int i = 0; i < requiredMAs; i++)
         {
          // --- SELF-REPAIR LOGIC ---
          if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
@@ -568,10 +584,6 @@ bool CheckMABuySignal(int symbolIndex)
       // ==========================================================
       // --- AI VS MANUAL CASCADE LOGIC ---
       // ==========================================================
-      bool aiActive = false;
-      if(InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0)
-          aiActive = true;
-
       if(aiActive)
       {
          // PYTHON STRATEGY: Only check if Fast > Slow (Matches AI Backtest exactly)
@@ -599,13 +611,15 @@ bool CheckMABuySignal(int symbolIndex)
 bool CheckMASellSignal(int symbolIndex)
   {
    string symbol = SymbolData[symbolIndex].symbol;
+   bool aiActive = (InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0);
+   int requiredMAs = aiActive ? 2 : 5;
    for(int tf = 0; tf < 7; tf++)
      {
       if(!TimeframeEnabled[tf])
          continue;
 
       double maValues[5];
-      for(int i = 0; i < 5; i++)
+      for(int i = 0; i < requiredMAs; i++)
         {
          // --- SELF-REPAIR LOGIC ---
          if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
@@ -635,10 +649,6 @@ bool CheckMASellSignal(int symbolIndex)
       // ==========================================================
       // --- AI VS MANUAL CASCADE LOGIC ---
       // ==========================================================
-      bool aiActive = false;
-      if(InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0)
-          aiActive = true;
-
       if(aiActive)
       {
          // PYTHON STRATEGY: Only check if Fast < Slow (Matches AI Backtest exactly)

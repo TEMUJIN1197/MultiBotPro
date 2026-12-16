@@ -4,7 +4,8 @@ PRAGMA busy_timeout=5000;
 
 -- Documentation copy of the runtime v3 schema used by hedgeBridge.mqh and
 -- PythonApp/init_database.py. Keep table names aligned with the active bridge:
--- signals, proposals, replies, feedback, state_master, state_slave, events,
+-- signals, proposals, replies, feedback, state_master, state_slave,
+-- reset_requests, events,
 -- debt_ledger, and shadow_params.
 
 CREATE TABLE IF NOT EXISTS signals (
@@ -66,6 +67,15 @@ CREATE TABLE IF NOT EXISTS state_slave (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS reset_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  processed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(channel, request_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   channel TEXT NOT NULL,
@@ -100,6 +110,7 @@ CREATE INDEX IF NOT EXISTS idx_replies_channel_request ON replies(channel, reque
 CREATE INDEX IF NOT EXISTS idx_feedback_channel_consumed ON feedback(channel, consumed, id);
 CREATE INDEX IF NOT EXISTS idx_state_master_channel ON state_master(channel, id);
 CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id);
+CREATE INDEX IF NOT EXISTS idx_reset_requests_channel_processed ON reset_requests(channel, processed, id);
 CREATE INDEX IF NOT EXISTS idx_events_channel ON events(channel, id);
 CREATE INDEX IF NOT EXISTS idx_debt_ledger_channel ON debt_ledger(channel, id);
 CREATE INDEX IF NOT EXISTS idx_shadow_params_symbol ON shadow_params(symbol, updated_at);

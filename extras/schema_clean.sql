@@ -59,6 +59,17 @@ CREATE TABLE IF NOT EXISTS state_slave (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS reset_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  processed INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(channel, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reset_requests_channel_processed
+  ON reset_requests(channel, processed, id);
+
 CREATE TABLE IF NOT EXISTS debt_ledger (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   channel TEXT NOT NULL,

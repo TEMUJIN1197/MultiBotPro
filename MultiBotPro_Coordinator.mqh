@@ -90,6 +90,17 @@ public:
       // the earliest timer slice after command intake.
       ProcessTradeControl();
 
+      if(IsDragging || G_DashboardDragArmed || MasterHasPendingTradeControlJob())
+      {
+         if(!IsDragging && !G_DashboardDragArmed && ShouldRun(m_lastDashboardUiMs, timerNowMs, 125))
+            ManageDashboardUi(workerMode);
+         return;
+      }
+
+      // Service Renko after urgent controls but before account, dashboard,
+      // bridge, and housekeeping work can lengthen the live quote interval.
+      ProcessSyntheticPump(timerNowMs, coordinatorMode);
+
       // Sync system state with current account after urgent UI control work.
       if(ShouldRun(m_lastAccountSyncMs, timerNowMs, 500))
          SyncAccountState();
@@ -113,9 +124,6 @@ public:
       // Periodic maintenance
       PerformMaintenance(timerNowMs);
 
-      // Synthetic pump (if applicable)
-      ProcessSyntheticPump(timerNowMs, coordinatorMode);
-
       // Worker charts need a timer-side overlay pulse because live/custom bars do
       // not always arrive through the normal tick path while panel UI is active.
       RefreshWorkerChartOverlay(workerMode, coordinatorMode);
@@ -131,22 +139,24 @@ public:
    // Handle chart event from OnChartEvent
    void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
    {
-      G_MasterUiPriorityUntilMs = GetTickCount() + 250;
-
       if(id == CHARTEVENT_OBJECT_DRAG)
       {
+         G_MasterUiPriorityUntilMs = GetTickCount() + 500;
          OnPanelDrag(sparam);
          return;
       }
 
       if(id == CHARTEVENT_MOUSE_MOVE)
       {
+         if(IsDragging || G_DashboardDragArmed)
+            G_MasterUiPriorityUntilMs = GetTickCount() + 500;
          HandleDashboardMouseMove((int)lparam, (int)dparam, (int)StringToInteger(sparam));
          return;
       }
 
       if(id == CHARTEVENT_OBJECT_CLICK)
       {
+         G_MasterUiPriorityUntilMs = GetTickCount() + 500;
          if(MQLInfoInteger(MQL_TESTER) && StringFind(sparam, "Btn_") == 0)
             return;
 
@@ -297,7 +307,9 @@ private:
          m_lastBankSaveMs = timerNowMs;
       }
 
-      if(!uiPriorityActive || (timerNowMs - m_lastDeferredHousekeepingMs) >= 5000)
+      uint housekeepingIntervalMs = uiPriorityActive ? 5000 : 1000;
+      if(m_lastDeferredHousekeepingMs == 0 || timerNowMs < m_lastDeferredHousekeepingMs ||
+         (timerNowMs - m_lastDeferredHousekeepingMs) >= housekeepingIntervalMs)
       {
          if(ShadowMaster_ShouldOwnRuntime())
             ShadowMaster_Supervise(false);
@@ -308,6 +320,19 @@ private:
 
    void ProcessSyntheticPump(ulong timerNowMs, bool coordinatorMode)
    {
+      // Renko V3 owns a dedicated quote-to-custom-symbol lane. The timer is
+      // configured to wake at this cadence, and every owned Renko producer is
+      // pumped in the same pass. Keep this cadence stable during panel use;
+      // the worker DLLs process independently and this publisher call is the
+      // short operation that hands each worker its latest forming brick.
+      if(MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+      {
+         // OnTimer() pumps MasterPumpRenkoV3LiveFeeds() / MasterPumpWorkerRenkoV3Feeds()
+         // ahead of ProcessCycle(), so avoid double-pumping inside the same timer pass.
+         m_lastSyntheticPumpMs = timerNowMs;
+         return;
+      }
+
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
       int configuredPumpMs = InpSyntheticPumpIntervalMs;
       uint syntheticPumpIntervalMs = (configuredPumpMs <= 0) ? 0 : (uint)configuredPumpMs;

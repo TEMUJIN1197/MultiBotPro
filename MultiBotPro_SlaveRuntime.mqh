@@ -12,6 +12,7 @@
 bool     g_SlaveInitialized     = false;
 long     g_SlaveLastProcessedTime = 0;
 ulong    g_SlaveLocalResetID      = 0;
+ulong    g_SlaveLastResetClickMs  = 0;
 double   g_SlaveStartEquity       = 0;
 double   g_SlaveStartBalance      = 0;
 bool     g_MasterStopped          = false;
@@ -151,7 +152,8 @@ int Slave_OnInit()
 
    SlaveConfig cfg;
    BuildSlaveConfigSnapshot(cfg);
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(">>> Initializing Slave Runtime (Mode: ", BotSystemMode, ", Channel: ", cfg.channel, ")");
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(">>> Initializing Slave Runtime (Mode: ", BotSystemMode, ", Channel: ", cfg.channel,
+         "). Coordinator=OFF; signal search=OFF; trade execution follows Master IPC only.");
    
    g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
@@ -162,8 +164,13 @@ int Slave_OnInit()
 
    if(Slave_IsSQLiteRuntimeEnabled())
    {
-      if(V3_EnsureRuntimeSchema(Slave_InpV3_SQLitePath))
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Slave SQLite bridge ready: ", Slave_InpV3_SQLitePath);
+      bool localSchemaReady = V3_EnsureRuntimeSchema(Slave_InpV3_SQLitePath);
+      bool ipcSchemaReady = V3_EnsureBridgeSchema(Slave_InpV3_SQLitePath, Slave_InpChannelName);
+      if(localSchemaReady && ipcSchemaReady)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Slave SQLite bridge ready: ",
+               V3_GetBridgeDatabaseFileName(Slave_InpV3_SQLitePath, Slave_InpChannelName));
+      }
       else
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Slave SQLite schema init failed. Using file fallback where available.");
    }
@@ -240,23 +247,43 @@ void Slave_OnTimer()
 
    if(g_SlavePanel.CheckResetRequest())
    {
-      g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
-      g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
-
-      g_SlaveLocalResetID = (ulong)TimeCurrent();
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveResetID", (double)g_SlaveLocalResetID);
-
-      string resetFile = "HedgeReset_" + Slave_InpChannelName + ".bin";
-      int hRst = FileOpen(resetFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-      if(hRst != INVALID_HANDLE)
+      ulong nowMs = GetTickCount64();
+      if(g_SlaveLastResetClickMs == 0 || nowMs < g_SlaveLastResetClickMs || nowMs-g_SlaveLastResetClickMs >= 1500)
       {
-         FileWriteLong(hRst, (long)g_SlaveLocalResetID);
-         FileClose(hRst);
-      }
+         g_SlaveLastResetClickMs = nowMs;
+         string requestId = StringFormat("%I64d-%I64u-%I64d", (long)TimeGMT(), nowMs, ChartID());
+         bool sent = false;
+         if(Slave_IsSQLiteRuntimeEnabled())
+            sent = V3_InsertCounterResetRequest(Slave_InpV3_SQLitePath, Slave_InpChannelName, requestId);
 
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(), " Slave initiated reset. Command sent to MultiBotPro.");
+         // Common-files fallback is used only when the configured SQLite IPC
+         // path is unavailable. The master consumes and deletes this request.
+         if(!sent && Slave_InpV3_EnableFileFallback)
+         {
+            string resetFile = "HedgeCounterReset_" + Slave_InpChannelName + ".req";
+            int file = FileOpen(resetFile, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+            if(file != INVALID_HANDLE)
+            {
+               FileWriteString(file, requestId);
+               FileFlush(file);
+               FileClose(file);
+               sent = true;
+            }
+         }
+
+         if(sent)
+         {
+            g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+            GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+            g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+            GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
+                  " Slave reset request sent to Master (request=", requestId,
+                  "). Master counters will rebaseline without closing trades or pausing trading.");
+         }
+         else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
+               " Slave reset request could not reach Master; counters were not reported as reset. Check shared SQLite/file IPC settings.");
+      }
    }
 
    HedgeState state;
@@ -280,7 +307,7 @@ void Slave_OnTimer()
                g_SlaveLastProcessedTime = sig.time_msc;
 
             Slave_ProcessSignal(sig);
-            V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId);
+            V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId, Slave_InpChannelName);
             processedSignals++;
          }
       }
@@ -715,6 +742,42 @@ bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol)
 }
 
 string Slave_GetMappedSymbol(string in) {
+   string trimmedIn = in;
+   StringTrimLeft(trimmedIn);
+   StringTrimRight(trimmedIn);
+   string rawPrefix = "";
+   int usPos = StringFind(trimmedIn, "_");
+   if(usPos > 0)
+      rawPrefix = StringSubstr(trimmedIn, 0, usPos);
+
+   if(Slave_InpSymbolMap != "")
+   {
+      string mapCopy = Slave_InpSymbolMap;
+      StringReplace(mapCopy, ";", ",");
+      string pairs[];
+      int pairCount = StringSplit(mapCopy, ',', pairs);
+      for(int i = 0; i < pairCount; i++)
+      {
+         string kv[];
+         if(StringSplit(pairs[i], '=', kv) == 2)
+         {
+            string src = kv[0];
+            string dst = kv[1];
+            StringTrimLeft(src);
+            StringTrimRight(src);
+            StringTrimLeft(dst);
+            StringTrimRight(dst);
+            if(src != "" && dst != "" &&
+               (StringCompare(src, trimmedIn, false) == 0 ||
+                (rawPrefix != "" && StringCompare(src, rawPrefix, false) == 0)))
+            {
+               SymbolSelect(dst, true);
+               return dst;
+            }
+         }
+      }
+   }
+
    return Slave_GetBaseSymbol(in);
 }
 
@@ -989,14 +1052,26 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(step <= 0.0) step = minVolume;
    if(step <= 0.0) step = 0.01;
 
+   double rawLots = totalLots;
    totalLots = Slave_NormalizeVolumeDown(totalLots, minVolume, step);
    if(totalLots < minVolume)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat(EmojiWarning() + " Hedge sizing [%s] failed (below min lot): symbol=%s ticket=%I64u | raw_lots=%.6f < min=%.4f (step=%.4f) | desired_cash=$%.2f (master_risk=$%.2f * slave_target=$%.2f / master_target=$%.2f) | sl_pts=%.1f",
+                     stageLabel, mySym, sig.ticket, rawLots, minVolume, step,
+                     desiredTradeCash, sig.risk_money, state.slave_target_gain, state.master_target_risk, sig.sl_dist_points);
       return -1.0;
+   }
 
    double entryPrice = (slaveType == ORDER_TYPE_BUY) ? SymbolInfoDouble(mySym, SYMBOL_ASK) : SymbolInfoDouble(mySym, SYMBOL_BID);
    double fittedLots = Slave_FitLotsToMargin(mySym, slaveType, totalLots, minVolume, maxVolume, step, entryPrice);
    if(fittedLots < minVolume)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat(EmojiWarning() + " Hedge sizing [%s] failed (insufficient margin): symbol=%s ticket=%I64u | target_lots=%.4f min=%.4f | free_margin=$%.2f price=%.5f",
+                     stageLabel, mySym, sig.ticket, totalLots, minVolume, AccountInfoDouble(ACCOUNT_MARGIN_FREE), entryPrice);
       return -1.0;
+   }
 
    if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | master=%s -> slave=%s | Desired=$%.2f -> Total Lots: %.2f",
                stageLabel, sig.ticket, Slave_SignalTypeToText(sig.type), Slave_OrderTypeToText(slaveType), desiredTradeCash, fittedLots);
@@ -1305,7 +1380,7 @@ void Slave_CheckProposals()
                   proposalSymbol);
 
       if(sqliteProposal)
-         V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, "INVALID");
+         V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, "INVALID", Slave_InpChannelName);
 
       return;
    }
@@ -1381,7 +1456,7 @@ void Slave_CheckProposals()
    if(sqliteProposal)
    {
       V3_InsertReplyRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, requestId, reply.action, V3_BuildReplyPayload(replyNote));
-      V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, (reply.action == 1) ? "APPROVED" : "DENIED");
+      V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, (reply.action == 1) ? "APPROVED" : "DENIED", Slave_InpChannelName);
    }
    else
    {

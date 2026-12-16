@@ -35,10 +35,6 @@ try {
             "C:\Program Files\MetaTrader 5\metaeditor64.exe",
             "C:\Program Files (x86)\MetaTrader 5\metaeditor64.exe"
         )
-        MSBuild = @(
-            "${env:ProgramFiles}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe",
-            "${env:ProgramFiles}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe"
-        )
         InnoSetup = @(
             "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
             "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
@@ -55,20 +51,13 @@ try {
         }
     }
 
-    $generatedPaths = @("Output", "PackageStage", "build", "PythonApp\WinPython")
-    foreach ($path in $generatedPaths) {
-        if (Test-Path -LiteralPath $path) {
-            $warnings.Add("Generated/runtime path present: $path")
-        }
-    }
-
-    $artifactPatterns = @("*.ex5", "*.dll", "*.db", "*.db-wal", "*.db-shm", "*.log", "compile*.txt")
-    foreach ($pattern in $artifactPatterns) {
-        $hits = Get-ChildItem -Path . -Filter $pattern -File -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name
-        if ($hits) {
-            $warnings.Add("Generated artifacts present for '$pattern': $($hits -join ', ')")
-        }
+    # Build outputs, compiler logs, and the embedded Python runtime are expected
+    # in a working MT5 build tree. Report their presence for context, but do not
+    # classify them as source or compile warnings.
+    $expectedOutputPaths = @("Output", "PackageStage", "build", "PythonApp\WinPython") |
+        Where-Object { Test-Path -LiteralPath $_ }
+    if ($expectedOutputPaths) {
+        Write-Host ("Expected build/runtime paths present: {0}" -f ($expectedOutputPaths -join ", "))
     }
 
     $compileLogCandidates = @()
@@ -99,12 +88,12 @@ try {
     }
 
     if ((Test-Path "hedgeBridge.mqh") -and (Test-Path "MultiBotPro_HedgeBridge.mqh")) {
-        $legacyHash = (Get-FileHash "hedgeBridge.mqh" -Algorithm SHA256).Hash
-        $canonicalHash = (Get-FileHash "MultiBotPro_HedgeBridge.mqh" -Algorithm SHA256).Hash
-        if ($legacyHash -ne $canonicalHash) {
-            $warnings.Add("Bridge files differ; keep active include unchanged until reconciled.")
+        $activeHash = (Get-FileHash "hedgeBridge.mqh" -Algorithm SHA256).Hash
+        $compatHash = (Get-FileHash "MultiBotPro_HedgeBridge.mqh" -Algorithm SHA256).Hash
+        if ($activeHash -ne $compatHash) {
+            $warnings.Add("Active and compatibility bridge includes differ.")
         } else {
-            Write-Host "Bridge files are byte-identical."
+            Write-Host "Bridge includes are synchronized."
         }
     }
 

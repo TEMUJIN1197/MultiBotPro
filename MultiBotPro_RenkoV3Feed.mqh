@@ -1,4 +1,4 @@
-﻿#ifndef MULTIBOTPRO_RENKO_V3_FEED
+#ifndef MULTIBOTPRO_RENKO_V3_FEED
 #define MULTIBOTPRO_RENKO_V3_FEED
 
 #include "MultiBotPro_RenkoV3History.mqh"
@@ -21,11 +21,19 @@ private:
    CRenkoV3Core m_core;
    long m_dll;
    long m_dllInput[];
-   long m_dllOutput[7168];
+   // A bounded batch avoids one MQL-to-DLL transition per market tick while
+   // preserving every source tick and its original order.
+   long m_tickInput[3072];
+   // Drain several history windows' bricks in one native call/publication.
+   // The previous 1024-brick cap forced repeated journal writes and full
+   // custom-rate updates during startup (the chart visibly caught up in steps).
+   // 4096 keeps memory bounded while covering the common multi-day M1 warm-up
+   // in a single publish batch.
+   long m_dllOutput[28672];
    bool m_lastDrainFull;
    bool m_engineSeeded;
    CRenkoV3Publisher m_publisher;
-   SRenkoV3Brick m_batch[1024];
+   SRenkoV3Brick m_batch[4096];
    SRenkoV3Brick m_quote_bricks[1024];
    double m_tick_size;
    bool m_wicks;
@@ -54,16 +62,60 @@ public:
                    m_last_tick_msc(0), m_last_published_quote_msc(0),
                    m_ticks_at_last_msc(0) {}
 
-   ~CRenkoV3Feed() { if(m_dll>0) MBP_RenkoV3Destroy(m_dll); }
+   ~CRenkoV3Feed() { ReleaseDll(); }
+
+   void ReleaseDll()
+   {
+      if(m_dll > 0)
+      {
+         MBP_RenkoV3Destroy(m_dll);
+         m_dll = 0;
+      }
+   }
+
+   bool SwitchToSyncLiveCore()
+   {
+      if(m_dll <= 0)
+         return true;
+      if(!IsSynchronized())
+         return false;
+      long values[8];
+      if(MBP_RenkoV3Snapshot(m_dll, values) != 1 || values[7] != 0 ||
+         values[5] != m_publisher.Committed())
+         return false;
+      SRenkoV3State state;
+      state.anchor = values[0];
+      state.high = values[1];
+      state.low = values[2];
+      state.size = values[3];
+      state.started_msc = values[4];
+      state.sequence = values[5];
+      state.direction = (int)values[6];
+      if(!m_core.Restore(state))
+         return false;
+      MBP_RenkoV3Destroy(m_dll);
+      m_dll = 0;
+      return true;
+   }
 
    void SetJournal(const string path) { m_journal = path; m_last_failure = ""; }
 
    void Bind(const string owned_symbol, const double tick_size,
              const bool wicks, const datetime display_origin)
    {
+      ReleaseDll();
       m_tick_size = tick_size;
       m_wicks = wicks;
       m_engineSeeded = false;
+      m_failed = false;
+      m_pending = 0;
+      m_draining = false;
+      m_lastDrainFull = false;
+      m_minute_index = 0;
+      m_minute_time = 0;
+      m_last_minute = 0;
+      m_last_tick_msc = 0;
+      m_ticks_at_last_msc = 0;
       m_last_published_quote_msc = 0;
       m_dll = MBP_RenkoV3Create(0,0,0,0,0,0,1,wicks ? 1 : 0);
       m_publisher.Bind(owned_symbol, tick_size, display_origin, 0);
@@ -150,10 +202,12 @@ public:
          }
          if(price!=m_pending_price || time_msc!=m_pending_time || size_ticks!=m_pending_size)
             return false;
-         const int room=ArraySize(m_batch)-m_pending;
+         const int room=MathMin(ArraySize(m_quote_bricks), ArraySize(m_batch)-m_pending);
+         if(room<=0)
+            return false;
          const int emitted=m_core.ProcessQuote(price,time_msc,size_ticks,m_wicks,m_quote_bricks,room);
          for(int i=0;i<emitted;i++) m_batch[m_pending++]=m_quote_bricks[i];
-         m_draining=emitted==room;
+         m_draining=(emitted==room);
          return !m_draining;
       }
       if(ArrayResize(m_dllInput,3)!=3)
@@ -344,6 +398,63 @@ public:
       return true;
    }
 
+   // Submit a bounded source-tick batch in one DLL call. The existing cursor
+   // and same-millisecond ordinal checks remain authoritative, so inclusive
+   // CopyTicksRange windows can safely replay their boundary tick.
+   bool PushRecordedTickBatch(const MqlTick &ticks[], const int &ordinals[],
+                              const long &sizes[], const int start, const int count)
+   {
+      if(start < 0 || count < 0 || start + count > ArraySize(ticks) ||
+         count > ArraySize(ordinals) || count > ArraySize(sizes))
+         return false;
+      if(count == 0)
+         return true;
+
+      if(m_dll <= 0)
+      {
+         for(int i = 0; i < count; ++i)
+            if(!PushRecordedTick(ticks[start+i], ordinals[i], sizes[i]))
+               return false;
+         return true;
+      }
+
+      if(count * 3 > ArraySize(m_tickInput))
+         return false;
+
+      long candidateMsc = m_last_tick_msc;
+      int candidateOrdinal = m_ticks_at_last_msc;
+      int records = 0;
+      for(int i = 0; i < count; ++i)
+      {
+         const MqlTick tick = ticks[start+i];
+         const int ordinal = ordinals[i];
+         if(tick.time_msc < candidateMsc ||
+            (tick.time_msc == candidateMsc && ordinal <= candidateOrdinal))
+            continue;
+         const int expected = (tick.time_msc == candidateMsc) ? candidateOrdinal + 1 : 1;
+         if(ordinal != expected || sizes[i] <= 0)
+            return false;
+
+         candidateMsc = tick.time_msc;
+         candidateOrdinal = ordinal;
+         if(tick.bid <= 0.0 || tick.time_msc <= 0)
+            continue;
+
+         const int offset = records * 3;
+         m_tickInput[offset] = (long)MathRound(tick.bid / m_tick_size);
+         m_tickInput[offset+1] = tick.time_msc;
+         m_tickInput[offset+2] = sizes[i];
+         ++records;
+      }
+
+      if(records > 0 && MBP_RenkoV3Submit(m_dll, m_tickInput, records) != 1)
+         return false;
+
+      m_last_tick_msc = candidateMsc;
+      m_ticks_at_last_msc = candidateOrdinal;
+      return true;
+   }
+
    bool Save(const string path)
    {
       SRenkoV3Checkpoint saved;
@@ -366,15 +477,58 @@ public:
          last.close != saved.engine.anchor)
          return false;
       const datetime slot = saved.display_origin;
-      MqlRates bar[1];
-      if(tick_size <= 0 || CopyRates(owned_symbol, PERIOD_M1, slot, slot, bar) != 1 ||
-         bar[0].time != slot || (long)MathRound(bar[0].close / tick_size) != last.close)
+      MqlRates bars[];
+      const datetime validation_start = slot > 60 ? slot - 60 : 0;
+      if(tick_size <= 0 || slot <= 0 ||
+         CopyRates(owned_symbol, PERIOD_M1, validation_start, slot+60, bars) <= 0)
+         return false;
+      bool checkpoint_bar_found = false;
+      bool exact_close_found = false;
+      for(int i=0; i<ArraySize(bars); ++i)
+      {
+         // Native custom-symbol M1 series can normalize second-level V3 bar
+         // timestamps to the containing minute, and a forming preview brick
+         // starting in the same minute overwrites that bar's close while
+         // keeping open == last.close (the engine anchor).
+         if(MathAbs((long)(bars[i].time-slot)) <= 60)
+         {
+            const long bar_close = (long)MathRound(bars[i].close / tick_size);
+            const long bar_open = (long)MathRound(bars[i].open / tick_size);
+            const long bar_high = (long)MathRound(bars[i].high / tick_size);
+            const long bar_low = (long)MathRound(bars[i].low / tick_size);
+            if(bar_close == last.close)
+            {
+               checkpoint_bar_found = true;
+               exact_close_found = true;
+               break;
+            }
+            if(bar_open == last.close || (bar_low <= last.close && last.close <= bar_high))
+            {
+               checkpoint_bar_found = true;
+            }
+         }
+      }
+      if(!checkpoint_bar_found)
          return false;
       // Remove the former preview and any chart writes after this checkpoint.
       // The restored cursor replays those writes from the original ticks.
-      if(CustomTicksDelete(owned_symbol, (long)(slot + 60) * 1000, LONG_MAX) < 0 ||
-         CustomRatesDelete(owned_symbol, slot + 60, LONG_MAX) < 0 ||
-         !Resume(owned_symbol, tick_size, wicks, saved.display_origin,
+      if(CustomTicksDelete(owned_symbol, (long)(slot + 1) * 1000, LONG_MAX) < 0 ||
+         CustomRatesDelete(owned_symbol, slot + 1, LONG_MAX) < 0)
+         return false;
+      if(!exact_close_found)
+      {
+         MqlRates restore_rate[1];
+         ZeroMemory(restore_rate[0]);
+         restore_rate[0].time = slot;
+         restore_rate[0].open = last.open * tick_size;
+         restore_rate[0].high = last.high * tick_size;
+         restore_rate[0].low = last.low * tick_size;
+         restore_rate[0].close = last.close * tick_size;
+         restore_rate[0].tick_volume = 1;
+         if(CustomRatesUpdate(owned_symbol, restore_rate, 1) != 1)
+            return false;
+      }
+      if(!Resume(owned_symbol, tick_size, wicks, saved.display_origin,
                  saved.engine, saved.last_minute))
          return false;
       m_last_tick_msc = saved.last_tick_msc;

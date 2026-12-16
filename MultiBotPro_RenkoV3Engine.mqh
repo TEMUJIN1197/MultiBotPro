@@ -29,6 +29,29 @@ private:
    double m_last_pumped_ask;
    double m_last_preview_bid;
    double m_last_preview_ask;
+   ulong m_last_preview_publish_ms;
+   ulong m_preview_interval_ms;
+   long m_saved_sequence;
+   long m_saved_tick_msc;
+   long m_last_sweep_quote_msc;
+
+   void MaybeSaveCheckpoint(const ulong now)
+   {
+      const long seq = m_feed.PublishedBricks();
+      const long tick_msc = m_feed.LastTickTime();
+      const bool dirty_brick = (seq != m_saved_sequence &&
+                                (m_last_save == 0 || now - m_last_save >= 5000));
+      const bool dirty_tick = (tick_msc != m_saved_tick_msc &&
+                               (m_last_save == 0 || now - m_last_save >= 30000));
+      if(!dirty_brick && !dirty_tick)
+         return;
+      m_last_save = now;
+      if(m_feed.Save(m_checkpoint))
+      {
+         m_saved_sequence = seq;
+         m_saved_tick_msc = tick_msc;
+      }
+   }
 
    void ReportWait(const string symbol, const string reason, const int error_code)
    {
@@ -37,6 +60,15 @@ private:
          return;
       m_last_diagnostic = now;
       Print("[Renko V3] ", symbol, " waiting: ", reason, " (error ", error_code, ")");
+   }
+
+   void ReleaseProducerLock()
+   {
+      if(m_producer_lock != INVALID_HANDLE)
+      {
+         FileClose(m_producer_lock);
+         m_producer_lock = INVALID_HANDLE;
+      }
    }
 
    void MarkUnready()
@@ -55,15 +87,24 @@ public:
                       m_announced_sequence(0), m_last_heartbeat(0), m_last_diagnostic(0),
                       m_started_ms(0), m_last_pumped_quote_msc(0),
                       m_last_pumped_bid(0.0), m_last_pumped_ask(0.0),
-                      m_last_preview_bid(0.0), m_last_preview_ask(0.0) {}
+                      m_last_preview_bid(0.0), m_last_preview_ask(0.0),
+                      m_last_preview_publish_ms(0), m_preview_interval_ms(100),
+                      m_saved_sequence(0), m_saved_tick_msc(0),
+                      m_last_sweep_quote_msc(0) {}
 
    ~CRenkoV3Engine() { Stop(); }
+
+   void SetPreviewIntervalMs(const ulong interval_ms)
+   {
+      m_preview_interval_ms = (ulong)MathMax(50, MathMin(1000, (long)interval_ms));
+   }
 
    bool Start(const string source, const string output, const string checkpoint,
               const datetime history_start, const bool tick_history,
               const bool rebuild, const bool wicks, const bool preview,
               const ENUM_MBP_RENKO_V3_SIZE mode, const double size,
-              const ENUM_TIMEFRAMES atr_timeframe, const int atr_period)
+              const ENUM_TIMEFRAMES atr_timeframe, const int atr_period,
+              const bool preserve_ready = false)
    {
       if(m_initialized)
          return true;
@@ -79,6 +120,7 @@ public:
       }
       if(history_start <= 0 || !m_sizing.Init(source, mode, size, atr_timeframe, atr_period))
       {
+         ReleaseProducerLock();
          ReportWait(source, "brick sizing could not initialize", GetLastError());
          return false;
       }
@@ -86,9 +128,10 @@ public:
       m_output = output;
       m_announced_sequence = 0;
       m_last_heartbeat = 0;
-      GlobalVariableDel(MBP_RenkoV3ReadyKey(output));
       m_checkpoint = checkpoint;
       const string journal = checkpoint + ".bricks";
+      if(!preserve_ready || rebuild || !FileIsExist(journal))
+         GlobalVariableDel(MBP_RenkoV3ReadyKey(output));
       m_feed.SetJournal(journal);
       m_preview = preview;
       const datetime first_minute = history_start - history_start % 60;
@@ -99,6 +142,8 @@ public:
          ResetLastError();
          if(CopyRates(source, PERIOD_M1, 1, 1, closed) != 1 || closed[0].time <= 0)
          {
+            m_sizing.Release();
+            ReleaseProducerLock();
             ReportWait(source, "closed M1 history unavailable", GetLastError());
             return false;
          }
@@ -118,9 +163,19 @@ public:
       }
       else
       {
+         if(preserve_ready && !rebuild)
+         {
+            m_sizing.Release();
+            ReleaseProducerLock();
+            ReportWait(source, "checkpoint resume failed during live handoff; keeping existing feed intact", GetLastError());
+            return false;
+         }
+         GlobalVariableDel(MBP_RenkoV3ReadyKey(output));
          ResetLastError();
          if(CustomTicksDelete(output, 0, LONG_MAX) < 0 || CustomRatesDelete(output, 0, LONG_MAX) < 0)
          {
+            m_sizing.Release();
+            ReleaseProducerLock();
             ReportWait(source, "could not clear the owned chart for rebuilding", GetLastError());
             return false;
          }
@@ -131,12 +186,40 @@ public:
                         (long)(m_use_minutes ? latest + 60 : first_minute) * 1000);
       }
       m_started_ms = GetTickCount64();
+      m_last_save = 0;
+      m_saved_sequence = m_feed.PublishedBricks();
+      m_saved_tick_msc = m_feed.LastTickTime();
       m_last_pumped_quote_msc = 0;
       m_last_pumped_bid = 0.0;
       m_last_pumped_ask = 0.0;
+      m_last_preview = 0;
       m_last_preview_bid = 0.0;
       m_last_preview_ask = 0.0;
+      m_last_preview_publish_ms = 0;
+      m_last_sweep_quote_msc = 0;
       m_initialized = true;
+      return true;
+   }
+
+   bool HandoffPause()
+   {
+      if(!m_initialized)
+         return true;
+      if(m_ready)
+      {
+         if(!m_feed.Flush() || !m_feed.IsSynchronized())
+            return false;
+         if(!m_feed.Save(m_checkpoint))
+            return false;
+         m_saved_sequence = m_feed.PublishedBricks();
+         m_saved_tick_msc = m_feed.LastTickTime();
+         m_last_save = GetTickCount64();
+      }
+      m_feed.ReleaseDll();
+      m_sizing.Release();
+      ReleaseProducerLock();
+      m_initialized = false;
+      m_ready = false;
       return true;
    }
 
@@ -166,23 +249,38 @@ public:
          return;
       }
       const ulong now = GetTickCount64();
-      // The timer may run several times between source quotes. Once history
-      // and the live cursor are caught up, avoid repeating tick-history reads,
-      // DLL polls and custom-rate publication for an unchanged quote.
+      // The timer may run several times between source quotes, or receive pure
+      // ask-only spread flickers while bid stays unchanged. Once caught up, skip
+      // CopyTicksRange until bid moves or the 1000ms sweep interval elapses.
       bool unchanged_quote = (quote.time_msc == m_last_pumped_quote_msc &&
                               quote.bid == m_last_pumped_bid &&
                               quote.ask == m_last_pumped_ask);
-      if(m_ready && !m_use_minutes && unchanged_quote && m_feed.IsSynchronized())
+      bool ask_only_live = (quote.bid == m_last_pumped_bid &&
+                            m_last_sweep_quote_msc > 0 &&
+                            quote.time_msc >= m_last_sweep_quote_msc &&
+                            (quote.time_msc - m_last_sweep_quote_msc) < 1000);
+      if(m_ready && !m_use_minutes && (unchanged_quote || ask_only_live) && m_feed.IsSynchronized())
       {
-         const long sequence = m_feed.PublishedBricks();
+         m_feed.SwitchToSyncLiveCore();
+         bool preview_current = (quote.time_msc == m_last_preview &&
+                                 quote.bid == m_last_preview_bid &&
+                                 quote.ask == m_last_preview_ask);
+         if(!preview_current)
+         {
+            if(m_feed.PublishPreview(quote, m_preview))
+            {
+               m_last_preview = quote.time_msc;
+               m_last_preview_bid = quote.bid;
+               m_last_preview_ask = quote.ask;
+               m_last_preview_publish_ms = now;
+            }
+            else
+               ReportWait(m_source, "custom quote publication failed: " + m_feed.LastPublishFailure(), GetLastError());
+         }
          if(now - m_last_heartbeat >= 1000 &&
             GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
             m_last_heartbeat = now;
-         if(now - m_last_save >= 5000)
-         {
-            m_last_save = now;
-            m_feed.Save(m_checkpoint);
-         }
+         MaybeSaveCheckpoint(now);
          return;
       }
       const bool caught_up = m_reader.PumpTicks(m_source, quote.time_msc, m_feed, m_sizing);
@@ -194,7 +292,8 @@ public:
       }
       if(!caught_up)
       {
-         MarkUnready();
+         if(!m_ready)
+            MarkUnready();
          return;
       }
       // DLL history/tick inputs are asynchronous. Do not expose a ready
@@ -206,18 +305,58 @@ public:
             MarkUnready();
          return;
       }
-      const bool was_ready = m_ready;
-      m_ready = m_feed.PublishedBricks() > 0;
       if(caught_up)
       {
          m_last_pumped_quote_msc = quote.time_msc;
          m_last_pumped_bid = quote.bid;
          m_last_pumped_ask = quote.ask;
+         m_last_sweep_quote_msc = quote.time_msc;
       }
+      if(m_ready && !m_use_minutes)
+         m_feed.SwitchToSyncLiveCore();
+      const long sequence = m_feed.PublishedBricks();
+      if(sequence <= 0)
+      {
+         MarkUnready();
+         return;
+      }
+      const bool was_ready = m_ready;
+      const bool quote_changed = (quote.time_msc != m_last_preview ||
+                                  quote.bid != m_last_preview_bid ||
+                                  quote.ask != m_last_preview_ask);
+      const bool brick_completed = (sequence != m_announced_sequence);
+      if(!m_ready || brick_completed || quote_changed)
+      {
+         if(m_feed.PublishPreview(quote, m_preview))
+         {
+            m_last_preview = quote.time_msc;
+            m_last_preview_bid = quote.bid;
+            m_last_preview_ask = quote.ask;
+            m_last_preview_publish_ms = now;
+         }
+         else
+         {
+            ReportWait(m_source, "custom quote publication failed: " + m_feed.LastPublishFailure(), GetLastError());
+            // Do not assign a worker until its custom chart has a live quote
+            // and the forming Renko bar has been published successfully.
+            if(!m_ready)
+            {
+               MarkUnready();
+               return;
+            }
+         }
+      }
+      if(!m_ready)
+         m_ready = (quote.time_msc == m_last_preview &&
+                    quote.bid == m_last_preview_bid &&
+                    quote.ask == m_last_preview_ask);
+      if(!m_ready)
+         return;
+      if(!m_use_minutes)
+         m_feed.SwitchToSyncLiveCore();
       if(m_ready && !was_ready && m_announced_sequence == 0)
          Print("[Renko V3] Feed ready: ", m_source, " -> ", m_output,
                ", completed bricks=", m_feed.PublishedBricks(), ", warmup_ms=", GetTickCount64()-m_started_ms);
-      const long sequence = m_feed.PublishedBricks();
       if(m_ready && sequence != m_announced_sequence)
       {
          if(GlobalVariableSet(MBP_RenkoV3CompletedTimeKey(m_output), (double)m_feed.PublishedTime()) != 0 &&
@@ -227,23 +366,7 @@ public:
       if(m_ready && m_announced_sequence == sequence && now - m_last_heartbeat >= 1000 &&
          GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
          m_last_heartbeat = now;
-      if(m_ready && (quote.time_msc != m_last_preview ||
-                     quote.bid != m_last_preview_bid || quote.ask != m_last_preview_ask))
-      {
-         if(m_feed.PublishPreview(quote, m_preview))
-         {
-            m_last_preview = quote.time_msc;
-            m_last_preview_bid = quote.bid;
-            m_last_preview_ask = quote.ask;
-         }
-         else
-            ReportWait(m_source, "custom quote publication failed: " + m_feed.LastPublishFailure(), GetLastError());
-      }
-      if(now - m_last_save >= 5000)
-      {
-         m_last_save = now;
-         m_feed.Save(m_checkpoint);
-      }
+      MaybeSaveCheckpoint(now);
    }
 
    void Stop()
@@ -253,12 +376,9 @@ public:
          m_feed.Save(m_checkpoint);
          GlobalVariableDel(MBP_RenkoV3ReadyKey(m_output));
       }
+      m_feed.ReleaseDll();
       m_sizing.Release();
-      if(m_producer_lock != INVALID_HANDLE)
-      {
-         FileClose(m_producer_lock);
-         m_producer_lock = INVALID_HANDLE;
-      }
+      ReleaseProducerLock();
       m_initialized = false;
       m_ready = false;
    }
