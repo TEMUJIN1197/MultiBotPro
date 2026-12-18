@@ -396,6 +396,7 @@ public:
    int    GridTrailUpdates;      // Number of basket SL trail updates
    double LastStackLot;          // Previous grid/zone stack lot for this basket
    double LastStackMult;         // Previous grid/zone stack multiplier
+   double RawNextStackLot;       // Fractional/un-normalized stack progression anchor for this basket
    SStackTracker GridStack;      // Basket-specific grid/zone stack counter
 
    // Constructor — zero-initializes all fields
@@ -428,6 +429,7 @@ public:
       GridTrailUpdates      = 0;
       LastStackLot          = 0.0;
       LastStackMult         = 1.0;
+      RawNextStackLot       = 0.0;
       GridStack.Counter = 0;
       GridStack.LastProcessedCounter = 0;
       GridStack.SLMovedThisTick = false;
@@ -503,6 +505,12 @@ struct SSymbolData
    ulong             ATR_LastAttemptMs;
    ulong             ATR_LastWarnMs;
    bool              ATR_ClosedReady;
+   int               BaseATR_Handle;
+   double            BaseATR_ClosedValue;
+   datetime          BaseATR_ClosedBarTime;
+   ulong             BaseATR_LastAttemptMs;
+   ulong             BaseATR_LastWarnMs;
+   bool              BaseATR_ClosedReady;
    int               DailyATR_Handle;
    double            DailyATR_ClosedValue;
    datetime          DailyATR_ClosedBarTime;
@@ -711,6 +719,7 @@ struct SSymbolData
    double            LedgerCriticalIn;
    double            LedgerCriticalOut;
    ulong             LastDebtEventId;
+   ulong             LastBankReconcileDeal;
    
    // ADD THESE TWO LINES:
    datetime BoxHighStartTime; // Tracks when the current High level began
@@ -936,6 +945,23 @@ int MBP_ShadowLaunchStatus(long thread,bool release);
       int MBP_IsWorkerProcessRunningW(string workerRole, string sessionKey, string reserved);
       int MBP_QueryWorkerStatusW(string runtimeRoot, string workerRole, string sessionKey, int timeoutMs);
       int MBP_StopWorkersW(string runtimeRoot, string workerRole);
+   #import
+
+   #define MBP_COMPILE_GOV_DLL
+   #import "SynaptixGovernor.dll"
+      int  SRG_InitW(string instanceTag, string stateJsonPath);
+      void SRG_Shutdown();
+      int  SRG_ConfigureThresholds(int cpuY, int cpuO, int cpuR, int ramY, int ramO, int ramR);
+      int  SRG_SetCrossTerminalSync(int enabled);
+      int  SRG_RaiseSlaveExecLease(int durationMs);
+      int  SRG_RaisePriorityLease(int leaseKind, int durationMs);
+      int  SRG_ReportChartMetrics(long chartId, int tickUs, int timerUs, int openTrades, int pendingTasks);
+      int  SRG_IsChartDegraded(long chartId);
+      int  SRG_GetTelemetry(int &outBuf[], int bufLen);
+      int  SRG_SetManualMode(int mode);
+      int  SRG_QueueCoalescedWriteW(string key, string filePath, string content);
+      int  SRG_QueueAsyncAppendW(string filePath, string line);
+      int  SRG_GovernShadowMasterW(string exeName, int memoryCapMB);
    #import
 
    bool MBP_IsAccelDllCompiled() { return true; }

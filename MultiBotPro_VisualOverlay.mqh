@@ -1395,10 +1395,22 @@ void RefreshIndicatorOverlay(const bool allowFullRedraw)
    if(focusIndex >= 0 && focusIndex < ArraySize(SymbolData))
       focusSymbol = SymbolData[focusIndex].symbol;
 
-   if(InpOverlayUseChartSymbol && IsAnalysisSymbol(chartSymbol))
+   long targetChartID = 0;
+   ENUM_TIMEFRAMES targetPeriod = PERIOD_CURRENT;
+   if(focusIndex >= 0 && focusIndex < ArraySize(SymbolData))
+   {
+      string visSym = "";
+      targetChartID = MBP_ResolveWorkerVisualChartId(focusIndex, visSym, targetPeriod);
+      if(targetChartID < 0)
+         return;
+      if(targetChartID > 0 && visSym != "")
+         focusSymbol = visSym;
+   }
+
+   if(targetChartID == 0 && InpOverlayUseChartSymbol && IsAnalysisSymbol(chartSymbol))
       focusSymbol = chartSymbol;
 
-   RefreshIndicatorOverlayForChart(0, focusSymbol, PERIOD_CURRENT, focusIndex, allowFullRedraw);
+   RefreshIndicatorOverlayForChart(targetChartID, focusSymbol, targetPeriod, focusIndex, allowFullRedraw);
 }
 
 

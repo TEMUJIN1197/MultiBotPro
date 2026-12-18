@@ -64,6 +64,8 @@ public:
    // Main coordinator cycle (called from OnTimer)
    void ProcessCycle()
    {
+      ulong t0 = GetTickCount64();
+      ulong dDash = 0, dSync = 0, dWorkers = 0, dBridge = 0, dMaint = 0;
       ulong timerNowMs = GetTickCount();
       bool coordinatorMode = IsParallelCoordinatorMode();
       bool workerMode = IsParallelWorkerMode();
@@ -101,28 +103,67 @@ public:
       // bridge, and housekeeping work can lengthen the live quote interval.
       ProcessSyntheticPump(timerNowMs, coordinatorMode);
 
-      // Sync system state with current account after urgent UI control work.
-      if(ShouldRun(m_lastAccountSyncMs, timerNowMs, 500))
-         SyncAccountState();
+      bool uiPriority = MasterIsUiPriorityWindowActive();
 
-      // Manage coordinator-specific logic
-      if(coordinatorMode && !MasterIsUiPriorityWindowActive() &&
-         ShouldRun(m_lastCoordinatorManageMs, timerNowMs, 1000))
+      // Dashboard UI management (P4 Visuals: scaled and gated by Resource Governor frame budget)
+      uint dashboardCadenceMs = MBP_Gov_ScaleIntervalMs(uiPriority ? 150 : 500, MBP_PRIO_P4_VISUAL_DIAG);
+      if((G_ForceDashboardRefresh || MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG)) &&
+         ShouldRun(m_lastDashboardUiMs, timerNowMs, dashboardCadenceMs))
       {
-         ManageCoordinatorMode();
+         ulong s0 = GetTickCount64();
+         ManageDashboardUi(workerMode);
+         dDash = GetTickCount64() - s0;
       }
 
-      // Dashboard UI management
-      uint dashboardCadenceMs = MasterIsUiPriorityWindowActive() ? 125 : 200;
-      if(ShouldRun(m_lastDashboardUiMs, timerNowMs, dashboardCadenceMs))
-         ManageDashboardUi(workerMode);
+      bool uiInteractionBurst = (IsDragging || G_DashboardDragArmed ||
+                                 MasterHasPendingTradeControlJob() ||
+                                 MasterHasQueuedUiCommands() ||
+                                 MBP_Gov_IsUiOrSafetyLeaseActive() ||
+                                 (GetTickCount() < G_MasterUiPriorityUntilMs));
 
-      // Bridge processing
-      if(ShouldRun(m_lastBridgeProcessMs, timerNowMs, 500))
+      // Keep active UI interactions (clicks, collapse, scale, settings, drags) top-priority
+      // without starving worker spawning when passive panels (Manual/List) stay open.
+      if(uiInteractionBurst)
+         return;
+
+      // Sync system state with current account after urgent UI control work (P3).
+      uint syncCadenceMs = MBP_Gov_ScaleIntervalMs(500, MBP_PRIO_P3_IPC_SYNC);
+      if(MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
+         ShouldRun(m_lastAccountSyncMs, timerNowMs, syncCadenceMs))
+      {
+         ulong s0 = GetTickCount64();
+         SyncAccountState();
+         dSync = GetTickCount64() - s0;
+      }
+
+      // Manage coordinator-specific logic (P3).
+      uint coordCadenceMs = MBP_Gov_ScaleIntervalMs(2000, MBP_PRIO_P3_IPC_SYNC);
+      if(coordinatorMode && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
+         ShouldRun(m_lastCoordinatorManageMs, timerNowMs, coordCadenceMs))
+      {
+         ulong s0 = GetTickCount64();
+         ManageCoordinatorMode();
+         dWorkers = GetTickCount64() - s0;
+      }
+
+      // Bridge processing (P3 IPC sync).
+      uint bridgeCadenceMs = MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC);
+      if(MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
+         ShouldRun(m_lastBridgeProcessMs, timerNowMs, bridgeCadenceMs))
+      {
+         ulong s0 = GetTickCount64();
          ProcessBridgeRequests();
+         dBridge = GetTickCount64() - s0;
+      }
 
-      // Periodic maintenance
-      PerformMaintenance(timerNowMs);
+      // Periodic maintenance (P5 Background + Idle SQLite WAL/Pruning + External Process Governor).
+      if(MBP_Sched_HasBudget(MBP_PRIO_P5_BACKGROUND))
+      {
+         ulong s0 = GetTickCount64();
+         PerformMaintenance(timerNowMs);
+         dMaint = GetTickCount64() - s0;
+      }
+      MBP_Gov_GovernExternalWorkers();
 
       // Worker charts need a timer-side overlay pulse because live/custom bars do
       // not always arrive through the normal tick path while panel UI is active.
@@ -134,6 +175,11 @@ public:
       // Tester support
       if(ShouldRun(m_lastTesterSupportMs, timerNowMs, 250))
          HandleTesterMode(workerMode, coordinatorMode);
+
+      ulong totalMs = GetTickCount64() - t0;
+      if(coordinatorMode && totalMs >= 500)
+         PrintFormat("[Perf] Coordinator OnTimer slow=%I64ums (dash=%I64u sync=%I64u workers=%I64u bridge=%I64u maint=%I64u)",
+                     totalMs, dDash, dSync, dWorkers, dBridge, dMaint);
    }
 
    // Handle chart event from OnChartEvent
@@ -141,7 +187,8 @@ public:
    {
       if(id == CHARTEVENT_OBJECT_DRAG)
       {
-         G_MasterUiPriorityUntilMs = GetTickCount() + 500;
+         G_MasterUiPriorityUntilMs = GetTickCount() + 1000;
+         MBP_RaiseTerminalUiPriority(1500);
          OnPanelDrag(sparam);
          return;
       }
@@ -149,17 +196,21 @@ public:
       if(id == CHARTEVENT_MOUSE_MOVE)
       {
          if(IsDragging || G_DashboardDragArmed)
-            G_MasterUiPriorityUntilMs = GetTickCount() + 500;
+         {
+            G_MasterUiPriorityUntilMs = GetTickCount() + 1000;
+            MBP_RaiseTerminalUiPriority(1500);
+         }
          HandleDashboardMouseMove((int)lparam, (int)dparam, (int)StringToInteger(sparam));
          return;
       }
 
       if(id == CHARTEVENT_OBJECT_CLICK)
       {
-         G_MasterUiPriorityUntilMs = GetTickCount() + 500;
+         G_MasterUiPriorityUntilMs = GetTickCount() + 1000;
          if(MQLInfoInteger(MQL_TESTER) && StringFind(sparam, "Btn_") == 0)
             return;
 
+         MBP_RaiseTerminalUiPriority(1500);
          HandleDashboardClick(sparam);
          return;
       }
@@ -299,7 +350,7 @@ private:
    void PerformMaintenance(ulong timerNowMs)
    {
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
-      uint bankSaveIntervalMs = uiPriorityActive ? 5000 : 1000;
+      uint bankSaveIntervalMs = 10000;
 
       if(timerNowMs - m_lastBankSaveMs >= bankSaveIntervalMs)
       {
@@ -307,13 +358,14 @@ private:
          m_lastBankSaveMs = timerNowMs;
       }
 
-      uint housekeepingIntervalMs = uiPriorityActive ? 5000 : 1000;
+      uint housekeepingIntervalMs = MBP_Gov_ScaleIntervalMs(uiPriorityActive ? 5000 : 1000, MBP_PRIO_P5_BACKGROUND);
       if(m_lastDeferredHousekeepingMs == 0 || timerNowMs < m_lastDeferredHousekeepingMs ||
          (timerNowMs - m_lastDeferredHousekeepingMs) >= housekeepingIntervalMs)
       {
          if(ShadowMaster_ShouldOwnRuntime())
             ShadowMaster_Supervise(false);
          ShadowMaster_PollConfigUpdates(false);
+         MBP_Gov_RunIdleSqliteMaintenance();
          m_lastDeferredHousekeepingMs = timerNowMs;
       }
    }
@@ -485,6 +537,7 @@ private:
       else if(buttonName == "Btn_Settings_Scale_M") queuedCommand = MBP_UI_CMD_SETTINGS_SCALE_DOWN;
       else if(buttonName == "Btn_Settings_Mode_Select") queuedCommand = MBP_UI_CMD_SETTINGS_MODE_NEXT;
       else if(buttonName == "Btn_Settings_Mode_OK") queuedCommand = MBP_UI_CMD_SETTINGS_APPLY_MODE;
+      else if(buttonName == "Btn_Settings_GovMode") queuedCommand = MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE;
       else if(buttonName == "Btn_CloseChart")
       {
          queuedCommand = MBP_UI_CMD_CLOSE_SYMBOL;
@@ -511,6 +564,7 @@ private:
                                       queuedCommand == MBP_UI_CMD_SETTINGS_SCALE_DOWN ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_MODE_NEXT ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_APPLY_MODE ||
+                                      queuedCommand == MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE ||
                                       queuedCommand == MBP_UI_CMD_MASTER_RESET ||
                                       queuedCommand == MBP_UI_CMD_CLOSE_ALL ||
                                       queuedCommand == MBP_UI_CMD_CLOSE_SYMBOL);
@@ -776,8 +830,9 @@ private:
             ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
             MoveDashboard(DashboardX, DashboardY);
             SyncDashboardHeartbeatLayout();
-            SaveFastChartSwitchDashboardState();
             ChartRedraw(0);
+            SaveFastChartSwitchDashboardState();
+            MBP_SetTerminalUiPriorityTail(300);
          }
          return;
       }
@@ -797,6 +852,8 @@ private:
          G_DashboardDragStartX = DashboardX;
          G_DashboardDragStartY = DashboardY;
          ChartSetInteger(0, CHART_MOUSE_SCROLL, false);
+         MasterRaiseUiPriorityWindow(1500);
+         MBP_RaiseTerminalUiPriority(1500);
       }
 
       int newX = MathMax(0, mouseX - DragInteractionX);
@@ -807,14 +864,25 @@ private:
       DashboardX = newX;
       DashboardY = newY;
       static ulong lastPaintMs = 0;
+      static int s_lastDragPaintX = -1;
+      static int s_lastDragPaintY = -1;
       ulong now = GetTickCount64();
-      if(now - lastPaintMs < 16) return;
+      uint dragThrottleMs = InpLiveDragging ? 60 : 33;
+      if(now - lastPaintMs < dragThrottleMs)
+         return;
+      if(InpLiveDragging && s_lastDragPaintX >= 0 &&
+         MathAbs(DashboardX - s_lastDragPaintX) < 4 &&
+         MathAbs(DashboardY - s_lastDragPaintY) < 4)
+         return;
       lastPaintMs = now;
+      s_lastDragPaintX = DashboardX;
+      s_lastDragPaintY = DashboardY;
       if(InpLiveDragging)
-         MoveDashboard(DashboardX, DashboardY);
+         MoveDashboard(DashboardX, DashboardY, true);
       else
          MoveDashboardFrameOnly(DashboardX, DashboardY);
-      G_MasterUiPriorityUntilMs = GetTickCount() + 500;
+      G_MasterUiPriorityUntilMs = GetTickCount() + 1000;
+      MBP_RaiseTerminalUiPriority(1500);
    }
 
    void HandleWorkerRiskBreach(const SMbpMessage &msg)

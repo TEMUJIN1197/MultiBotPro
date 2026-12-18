@@ -145,6 +145,8 @@ if (-not (Test-Path -LiteralPath $WorkerDllPath)) {
     throw "Worker DLL not found: $WorkerDllPath"
 }
 Copy-Item -LiteralPath $WorkerDllPath -Destination (Join-Path $StageLibrariesRoot "accel.dll") -Force
+$GovernorDllPath = Join-Path $ProjectRoot "SynaptixGovernor.dll"
+Copy-RequiredFile -Source $GovernorDllPath -DestinationDirectory $StageLibrariesRoot
 $stagedPythonRoot = Join-Path $StageExpertsRoot "PythonApp"
 foreach ($name in "ShadowMaster","init_database") {
     Copy-RequiredFile -Source (Join-Path $dist "$name.exe") -DestinationDirectory $stagedPythonRoot

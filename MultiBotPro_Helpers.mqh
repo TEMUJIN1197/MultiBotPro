@@ -1594,7 +1594,7 @@ int CreateBasketClone(int baseIndex, ENUM_ORDER_TYPE orderType)
          SymbolData[k].BasketActive = false;
          SymbolData[k].BasketInitialEntry = 0.0;
          SymbolData[k].BasketDirection = (orderType == ORDER_TYPE_BUY) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
-         CopyShadowTuningState(baseIndex, k, false);
+         CopyShadowTuningState(baseIndex, k, true);
          return k;
         }
      }
@@ -1607,7 +1607,7 @@ int CreateBasketClone(int baseIndex, ENUM_ORDER_TYPE orderType)
    if(!InitializeSymbolData(sym, newIndex, mode))
       return -1;
 
-   CopyShadowTuningState(baseIndex, newIndex, false);
+   CopyShadowTuningState(baseIndex, newIndex, true);
 
    SymbolData[newIndex].BasketId = GetNextBasketIdForSymbol(sym);
    SymbolData[newIndex].IsPrimaryBasket = false;
@@ -1643,12 +1643,54 @@ int ResolveBasketIndexForSignal(int symbolIndex, ENUM_ORDER_TYPE orderType, doub
    int maxBaskets = InpMaxBasketsPerSymbol;
    if(maxBaskets < 1) maxBaskets = 1;
 
+   static ulong s_lastBasketRouteLogMs[];
+   static string s_lastBasketRouteReason[];
+   int symCount = ArraySize(SymbolData);
+   if(ArraySize(s_lastBasketRouteLogMs) < symCount)
+     {
+      int prevSize = ArraySize(s_lastBasketRouteLogMs);
+      ArrayResize(s_lastBasketRouteLogMs, symCount);
+      ArrayResize(s_lastBasketRouteReason, symCount);
+      for(int k = prevSize; k < symCount; k++)
+        {
+         s_lastBasketRouteLogMs[k] = 0;
+         s_lastBasketRouteReason[k] = "";
+        }
+     }
+   ulong nowMs = GetTickCount64();
+
    int activeCount = CountActiveBasketsForSymbol(symbol);
    if(activeCount >= maxBaskets)
+     {
+      string reason = StringFormat("max_baskets_%d_%d", activeCount, maxBaskets);
+      if(symbolIndex >= 0 && symbolIndex < symCount &&
+         (s_lastBasketRouteReason[symbolIndex] != reason ||
+          nowMs < s_lastBasketRouteLogMs[symbolIndex] ||
+          (nowMs - s_lastBasketRouteLogMs[symbolIndex]) >= 30000))
+        {
+         s_lastBasketRouteLogMs[symbolIndex] = nowMs;
+         s_lastBasketRouteReason[symbolIndex] = reason;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("[Basket] %s %s entry blocked: max active baskets reached (%d/%d).", symbol, direction, activeCount, maxBaskets);
+        }
       return -1;
+     }
 
    if(!BasketDirectionAllowed(symbol, orderType))
+     {
+      string reason = "opposite_direction_" + direction;
+      if(symbolIndex >= 0 && symbolIndex < symCount &&
+         (s_lastBasketRouteReason[symbolIndex] != reason ||
+          nowMs < s_lastBasketRouteLogMs[symbolIndex] ||
+          (nowMs - s_lastBasketRouteLogMs[symbolIndex]) >= 30000))
+        {
+         s_lastBasketRouteLogMs[symbolIndex] = nowMs;
+         s_lastBasketRouteReason[symbolIndex] = reason;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("[Basket] %s %s entry blocked: opposite-direction basket not allowed while an active basket is open.", symbol, direction);
+        }
       return -1;
+     }
 
    if(!HasAnyActiveBasketForSymbol(symbol))
      {
@@ -1874,7 +1916,7 @@ bool CheckLastTradeLockedInProfit(int symbolIndex, bool isBasketMode)
 
 // 2. Find the last opened position on the REAL SYMBOL
    ulong lastTicket = 0;
-   datetime lastOpenTime = 0;
+   long lastOpenTimeMsc = 0;
    ENUM_POSITION_TYPE lastType = POSITION_TYPE_BUY;
    double lastOpenPrice = 0.0;
 
@@ -1885,23 +1927,24 @@ bool CheckLastTradeLockedInProfit(int symbolIndex, bool isBasketMode)
         {
          // CRITICAL CHECK: Look at Real Symbol
          if(PositionGetString(POSITION_SYMBOL) == trackingSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string comment = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
                continue;
 
-            // FIX: Check for "Grid" OR "Zone" OR "Stack" when in Basket Mode
-            bool isBasketTrade = (StringFind(comment, "Grid") >= 0 || StringFind(comment, "Zone") >= 0 || StringFind(comment, "Stack") >= 0);
+            bool isGridOrZone = (StringFind(comment, "Grid") >= 0 || StringFind(comment, "Zone") >= 0);
+            bool isAnyStack   = (StringFind(comment, "Stack") >= 0);
+            bool matchesMode  = isBasketMode ? (isGridOrZone || isAnyStack) : (!isGridOrZone);
 
-            // Filter: Are we checking Basket trades (Grid/Zone) or Normal trades?
-            if(isBasketMode == isBasketTrade)
+            // Filter: Basket mode checks Grid/Zone/Stack trades; Normal mode checks Master + Normal Stack trades
+            if(matchesMode)
               {
-               datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+               long openTimeMsc = PositionGetInteger(POSITION_TIME_MSC);
                // Find the most recent one
-               if(openTime > lastOpenTime)
+               if(openTimeMsc >= lastOpenTimeMsc)
                  {
-                  lastOpenTime = openTime;
+                  lastOpenTimeMsc = openTimeMsc;
                   lastTicket = ticket;
                   lastType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
                   lastOpenPrice = PositionGetDouble(POSITION_PRICE_OPEN);
@@ -2467,6 +2510,16 @@ void AppendDebtLedgerEvent(string symbol, string eventType, double deltaAmount, 
    }
 
    string ledgerFile = "DebtLedger_" + InpHedgeChannel + ".csv";
+   string row = TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS) + "," +
+                symbol + "," + eventType + "," +
+                DoubleToString(deltaAmount, 2) + "," +
+                DoubleToString(pruningBal, 2) + "," +
+                DoubleToString(criticalBal, 2);
+
+   string fullLedgerPath = TerminalInfoString(TERMINAL_COMMONDATA_PATH) + "\\Files\\" + ledgerFile;
+   if(MBP_Gov_QueueAsyncFileAppend(fullLedgerPath, row))
+      return;
+
    int h = FileOpen(ledgerFile, FILE_READ|FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
    if(h == INVALID_HANDLE)
       h = FileOpen(ledgerFile, FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
@@ -2475,11 +2528,6 @@ void AppendDebtLedgerEvent(string symbol, string eventType, double deltaAmount, 
       return;
 
    FileSeek(h, 0, SEEK_END);
-   string row = TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS) + "," +
-                symbol + "," + eventType + "," +
-                DoubleToString(deltaAmount, 2) + "," +
-                DoubleToString(pruningBal, 2) + "," +
-                DoubleToString(criticalBal, 2);
    FileWriteString(h, row + "\r\n");
    FileClose(h);
 }

@@ -38,6 +38,14 @@ public:
       m_pending_minute = false;
    }
 
+   void AdvanceLiveCursor(const long tick_msc)
+   {
+      if(tick_msc > m_next_tick)
+         m_next_tick = tick_msc;
+      m_index = 0;
+      m_count = 0;
+   }
+
    // Advance at most one history window per call. Keep the current item
    // buffered when a publication must be retried or a large jump must drain.
    bool PumpMinutes(const string symbol, const datetime last_closed,

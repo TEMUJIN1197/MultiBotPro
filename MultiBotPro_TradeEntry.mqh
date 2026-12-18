@@ -90,11 +90,10 @@ void LogEntrySignalSnapshot(const int symbolIndex,
       int requiredMAs = aiMaMode ? 2 : 5;
       for(int ma=0; ma<requiredMAs; ma++)
       {
-         int handle = SymbolData[symbolIndex].MA_Handles[ma][tf];
          double copied[2];
          const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
                            ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
-         if(handle == INVALID_HANDLE || shift < 0 || CopyBuffer(handle,0,shift,2,copied) < 2)
+         if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, ma, tf, shift, 2, copied) < 2)
          {
             ready = false;
             maReady[ma] = false;
@@ -262,6 +261,12 @@ bool MBP_AllowRenkoV3EntryEvaluation(const int symbolIndex)
 
 void CheckEntrySignals(int symbolIndex)
   {   
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
+      return;
+
+   // Always reconcile closed Normal Mode trades before filter/pause/cooldown gates can short-circuit
+   ReconcileNormalTrade(symbolIndex);
+
    if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
       return;
    // --- FIX: CHECK HEDGE BLOCK FIRST ---
@@ -315,9 +320,7 @@ void CheckEntrySignals(int symbolIndex)
       return;
      }
    
-   // --- NEW: RECONCILE PREVIOUS TRADES BEFORE NEW SIGNAL ---
-   ReconcileNormalTrade(symbolIndex);
-   // --------------------------------------------------------
+   // (ReconcileNormalTrade runs at entry of CheckEntrySignals before filters/pause gates)
    
    if(IsBotPaused())
      {
@@ -556,25 +559,10 @@ bool CheckMABuySignal(int symbolIndex)
       double maValues[5];
       for(int i = 0; i < requiredMAs; i++)
         {
-         // --- SELF-REPAIR LOGIC ---
-         if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
-           {
-            SymbolData[symbolIndex].MA_Handles[i][tf] = iMA(symbol, Timeframes[tf],
-                  GetActiveMAPeriod(symbolIndex, i),
-                  0,
-                  GetMAMethod(i==0?MA1_Method : i==1?MA2_Method : i==2?MA3_Method : i==3?MA4_Method : MA5_Method),
-                  GetMASource(i==0?MA1_Source : i==1?MA2_Source : i==2?MA3_Source : i==3?MA4_Source : MA5_Source));
-
-            if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
-              {
-               if(TimeCurrent() % 60 == 0) return false;
-              }
-           }
-
          double ma[1];
          const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
                            ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
-         if(shift < 0 || CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, shift, 1, ma) < 1)
+         if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, i, tf, shift, 1, ma) < 1)
            {
             return false;
            }
@@ -621,25 +609,10 @@ bool CheckMASellSignal(int symbolIndex)
       double maValues[5];
       for(int i = 0; i < requiredMAs; i++)
         {
-         // --- SELF-REPAIR LOGIC ---
-         if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
-           {
-            SymbolData[symbolIndex].MA_Handles[i][tf] = iMA(symbol, Timeframes[tf],
-                  GetActiveMAPeriod(symbolIndex, i),
-                  0,
-                  GetMAMethod(i==0?MA1_Method : i==1?MA2_Method : i==2?MA3_Method : i==3?MA4_Method : MA5_Method),
-                  GetMASource(i==0?MA1_Source : i==1?MA2_Source : i==2?MA3_Source : i==3?MA4_Source : MA5_Source));
-
-            if(SymbolData[symbolIndex].MA_Handles[i][tf] == INVALID_HANDLE)
-              {
-               if(TimeCurrent() % 60 == 0) return false;
-              }
-           }
-
          double ma[1];
          const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
                            ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
-         if(shift < 0 || CopyBuffer(SymbolData[symbolIndex].MA_Handles[i][tf], 0, shift, 1, ma) < 1)
+         if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, i, tf, shift, 1, ma) < 1)
            {
             return false;
            }

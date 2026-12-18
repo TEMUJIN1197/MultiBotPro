@@ -17,6 +17,8 @@ double   g_SlaveStartEquity       = 0;
 double   g_SlaveStartBalance      = 0;
 bool     g_MasterStopped          = false;
 ulong    g_SlaveLastProcessedMasterTicket = 0;
+bool     g_SlaveResetPendingAck   = false;
+ulong    g_SlaveResetPendingAtMs  = 0;
 string   g_SlaveSignalFileName    = "";
 string   g_SlaveStateFileName     = "";
 string   g_SlaveFeedbackFileName  = "";
@@ -98,10 +100,11 @@ void Slave_ProcessSignal(HedgeSignal &sig);
 void Slave_CheckProposals();
 void Slave_SendFeedback(ulong ticket, int action, string note = "");
 bool Slave_IsReasonableHeartbeat(const ulong heartbeat);
-void Slave_WriteRuntimeState(HedgeState &state);
+void Slave_WriteRuntimeState(HedgeState &state, const bool forceWrite = false);
 void Slave_WriteActiveMasterTickets();
 bool Slave_IsBridgeEnabled();
 bool Slave_IsSQLiteRuntimeEnabled();
+double Slave_GetLivePnL();
 string BuildSlavePanelStatusText();
 datetime Slave_GetNewYorkTime();
 bool Slave_CanUseFileFallback(const bool sqliteEnabled);
@@ -245,6 +248,7 @@ void Slave_OnTimer()
    if(Slave_IsBridgeEnabled())
       Slave_CheckProposals();
 
+   bool forceStateWrite = false;
    if(g_SlavePanel.CheckResetRequest())
    {
       ulong nowMs = GetTickCount64();
@@ -277,6 +281,9 @@ void Slave_OnTimer()
             GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
             g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
             GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
+            g_SlaveResetPendingAck = true;
+            g_SlaveResetPendingAtMs = nowMs;
+            forceStateWrite = true;
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
                   " Slave reset request sent to Master (request=", requestId,
                   "). Master counters will rebaseline without closing trades or pausing trading.");
@@ -329,20 +336,29 @@ void Slave_OnTimer()
    {
       g_SlaveLocalResetID = state.reset_id;
       GlobalVariableSet(Slave_InpChannelName + "_SlaveResetID", (double)g_SlaveLocalResetID);
-      g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
-      g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
-      state.slave_pnl = 0.0;
+      ulong ackNowMs = GetTickCount64();
+      if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 15000)
+      {
+         g_SlaveResetPendingAck = false;
+      }
+      else
+      {
+         g_SlaveResetPendingAck = false;
+         g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+         GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+         g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+         GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
+         forceStateWrite = true;
+      }
    }
 
-   state.slave_pnl = AccountInfoDouble(ACCOUNT_EQUITY) - g_SlaveStartEquity;
+   state.slave_pnl = Slave_GetLivePnL();
    state.last_heartbeat = (ulong)TimeGMT();
    state.reset_id = g_SlaveLocalResetID;
 
     if(Slave_IsBridgeEnabled())
     {
-       Slave_WriteRuntimeState(state);
+       Slave_WriteRuntimeState(state, forceStateWrite);
        Slave_WriteActiveMasterTickets();
     }
 
@@ -415,6 +431,17 @@ bool Slave_IsSQLiteRuntimeEnabled()
 bool Slave_CanUseFileFallback(const bool sqliteEnabled)
 {
    return (Slave_IsBridgeEnabled() && (!sqliteEnabled || Slave_InpV3_EnableFileFallback));
+}
+
+double Slave_GetLivePnL()
+{
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(g_SlaveStartEquity <= 0.0 && eq > 0.0)
+   {
+      g_SlaveStartEquity = eq;
+      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+   }
+   return (eq - g_SlaveStartEquity);
 }
 
 double Slave_ClampDouble(const double value, const double minValue, const double maxValue)
@@ -821,33 +848,21 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
    if(haveFileState && !Slave_IsReasonableHeartbeat(fileState.last_heartbeat))
       haveFileState = false;
 
-   const ulong sourceSwitchLeadSec = 3;
-   const ulong cacheHoldSec = 15;
-
    ENUM_MBP_SLAVE_MASTER_STATE_SOURCE chosenSource = MBP_SLAVE_MASTER_STATE_NONE;
    HedgeState chosenState;
    ZeroMemory(chosenState);
 
    if(haveSqliteState && haveFileState)
    {
-      chosenSource = MBP_SLAVE_MASTER_STATE_SQLITE;
-      chosenState = sqliteState;
-
-      if(g_SlavePreferredMasterStateSource == MBP_SLAVE_MASTER_STATE_FILE)
+      if(fileState.last_heartbeat > sqliteState.last_heartbeat)
       {
-         if(fileState.last_heartbeat >= (sqliteState.last_heartbeat + sourceSwitchLeadSec))
-         {
-            chosenSource = MBP_SLAVE_MASTER_STATE_FILE;
-            chosenState = fileState;
-         }
+         chosenSource = MBP_SLAVE_MASTER_STATE_FILE;
+         chosenState = fileState;
       }
       else
       {
-         if(sqliteState.last_heartbeat + sourceSwitchLeadSec < fileState.last_heartbeat)
-         {
-            chosenSource = MBP_SLAVE_MASTER_STATE_FILE;
-            chosenState = fileState;
-         }
+         chosenSource = MBP_SLAVE_MASTER_STATE_SQLITE;
+         chosenState = sqliteState;
       }
    }
    else if(haveSqliteState)
@@ -863,7 +878,7 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
 
    if(chosenSource != MBP_SLAVE_MASTER_STATE_NONE)
    {
-      if(!g_SlaveHasCachedMasterState || chosenState.last_heartbeat >= g_SlaveCachedMasterState.last_heartbeat || chosenSource == g_SlavePreferredMasterStateSource)
+      if(!g_SlaveHasCachedMasterState || chosenState.last_heartbeat >= g_SlaveCachedMasterState.last_heartbeat)
       {
          g_SlaveCachedMasterState = chosenState;
          g_SlaveHasCachedMasterState = true;
@@ -876,6 +891,7 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
 
    if(g_SlaveHasCachedMasterState && Slave_IsReasonableHeartbeat(g_SlaveCachedMasterState.last_heartbeat))
    {
+      const ulong cacheHoldSec = 15;
       ulong now = (ulong)TimeGMT();
       if(now >= g_SlaveCachedMasterState.last_heartbeat && (now - g_SlaveCachedMasterState.last_heartbeat) <= cacheHoldSec)
       {
@@ -887,16 +903,28 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
    return false;
 }
 
-void Slave_WriteRuntimeState(HedgeState &state)
+void Slave_WriteRuntimeState(HedgeState &state, const bool forceWrite = false)
 {
-   if(Slave_IsSQLiteRuntimeEnabled())
-      V3_WriteSlaveStateRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, state);
+   static ulong s_lastSqliteWriteMs = 0;
+   static ulong s_lastFileWriteMs = 0;
+   ulong nowMs = GetTickCount64();
 
-   int h = FileOpen(g_SlaveStateFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
-   if(h != INVALID_HANDLE)
+   if(Slave_IsSQLiteRuntimeEnabled() &&
+      (forceWrite || s_lastSqliteWriteMs == 0 || nowMs < s_lastSqliteWriteMs || (nowMs - s_lastSqliteWriteMs) >= 5000))
    {
-      FileWriteStruct(h, state);
-      FileClose(h);
+      if(V3_WriteSlaveStateRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, state))
+         s_lastSqliteWriteMs = nowMs;
+   }
+
+   if(forceWrite || s_lastFileWriteMs == 0 || nowMs < s_lastFileWriteMs || (nowMs - s_lastFileWriteMs) >= 500)
+   {
+      int h = FileOpen(g_SlaveStateFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+      if(h != INVALID_HANDLE)
+      {
+         FileWriteStruct(h, state);
+         FileClose(h);
+         s_lastFileWriteMs = nowMs;
+      }
    }
 }
 
@@ -1002,13 +1030,14 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(baselineCash <= 0.0)
       return -1.0;
 
+   const double liveSlavePnL = Slave_GetLivePnL();
    double masterDD = MathMax(0.0, -state.master_pnl);
    double masterProgress = Slave_ClampDouble(masterDD / state.master_target_risk, 0.0, 1.0);
    double targetSlavePnL = state.slave_target_gain * masterProgress;
-   double progressGap = targetSlavePnL - state.slave_pnl;
+   double progressGap = targetSlavePnL - liveSlavePnL;
    double desiredTradeCash = baselineCash;
 
-   if(state.slave_pnl < state.slave_target_gain)
+   if(liveSlavePnL < state.slave_target_gain)
    {
       double signalWeight = Slave_ClampDouble(sig.risk_money / state.master_target_risk, 0.08, 0.18);
       double rawCorrection = progressGap * signalWeight * 0.40;
@@ -1200,6 +1229,8 @@ void Slave_ProcessSignal(HedgeSignal &sig)
    if(!Slave_IsBridgeEnabled())
       return;
 
+   MBP_Gov_RaiseSlaveExecLease(450);
+
    string masterSym = CharArrayToString(sig.symbol);
    string mySym = Slave_GetMappedSymbol(masterSym);
 
@@ -1240,6 +1271,7 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, "master_state_unavailable");
          return;
       }
+      state.slave_pnl = Slave_GetLivePnL();
 
       if(state.is_paused || state.is_daily_stopped || state.is_total_stopped)
       {
@@ -1369,6 +1401,8 @@ void Slave_CheckProposals()
    if(!hasProposal)
       return;
 
+   MBP_Gov_RaiseSlaveExecLease(450);
+
    string proposalSymbol = CharArrayToString(prop.symbol);
    if(prop.lots <= 0.0 || prop.risk_money <= 0.0 || prop.sl_dist_points <= 0.0 || proposalSymbol == "")
    {
@@ -1402,6 +1436,8 @@ void Slave_CheckProposals()
 
    HedgeState state;
    bool stateLoaded = Slave_LoadLatestMasterState(state);
+   if(stateLoaded)
+      state.slave_pnl = Slave_GetLivePnL();
 
    BridgeReply reply;
    ZeroMemory(reply);

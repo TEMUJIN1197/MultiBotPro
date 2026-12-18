@@ -1,4 +1,4 @@
-﻿#ifndef __MULTIBOTPRO_RISK_MQH__
+#ifndef __MULTIBOTPRO_RISK_MQH__
 #define __MULTIBOTPRO_RISK_MQH__
 //+------------------------------------------------------------------+
 //|                                             MultiBotPro_Risk.mqh |
@@ -96,6 +96,57 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
    // ==============================================================================
    // CASE 1: Active Grid (Levels > 0) -> Use Stored Next Lot
    // ==============================================================================
+   if(isGridActive && SymbolData[symbolIndex].RawNextGridLot <= 0.0)
+     {
+      double newestVolume = 0.0;
+      datetime newestTime = 0;
+      int nonStackCount = 0;
+      for(int i = 0; i < PositionsTotal(); i++)
+        {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != execSymbol)
+            continue;
+         if(!IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
+            continue;
+         string comment = PositionGetString(POSITION_COMMENT);
+         if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, comment))
+            continue;
+         if(StringFind(comment, "Stack") >= 0)
+            continue;
+
+         nonStackCount++;
+         datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+         double vol = PositionGetDouble(POSITION_VOLUME);
+         if(vol > 0.0 && (newestTime == 0 || openTime >= newestTime))
+           {
+            newestTime = openTime;
+            newestVolume = vol;
+           }
+        }
+
+      if(newestVolume <= 0.0)
+         newestVolume = (SymbolData[symbolIndex].LastUsedGridRawLot > 0.0) ? SymbolData[symbolIndex].LastUsedGridRawLot :
+                        ((SymbolData[symbolIndex].GridBasketBaseLot > 0.0) ? SymbolData[symbolIndex].GridBasketBaseLot : FixedLot);
+
+      if(newestVolume > 0.0)
+        {
+         int seqDepth = MathMax(SymbolData[symbolIndex].GridSequenceDepth,
+                                MathMax(SymbolData[symbolIndex].GridLevels, nonStackCount));
+         double mult = (seqDepth >= GridStakeStartLevel) ? GridStakeMultiplier : 1.0;
+         double recoveredRaw = newestVolume * mult;
+         if(GridMaxStake > 0.0 && recoveredRaw > GridMaxStake)
+            recoveredRaw = GridMaxStake;
+
+         SymbolData[symbolIndex].LastUsedGridRawLot = newestVolume;
+         SymbolData[symbolIndex].RawNextGridLot = recoveredRaw;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("[Grid] %s recovered missing RawNextGridLot: base=%.4f mult=%.2f next=%.4f (depth=%d)",
+                        execSymbol, newestVolume, mult, recoveredRaw, seqDepth);
+        }
+     }
+
    if(isGridActive && SymbolData[symbolIndex].RawNextGridLot > 0)
      {
       double finalLot = SymbolData[symbolIndex].RawNextGridLot;
@@ -940,14 +991,9 @@ void ResetAccountLossSymbolAfterClose(const int primaryIndex)
    for(int i=0;i<ArraySize(SymbolData);i++)
    {
       if(StringCompare(GetBaseSymbol(SymbolData[i].symbol),base,false)!=0) continue;
-      SymbolData[i].AccumulatedPruningLoss=0.0;
-      SymbolData[i].AccumulatedCriticalLoss=0.0;
-      SymbolData[i].CurrentRecoveryPortion=0.0;
-      SymbolData[i].RecoveryIteration=1;
+      WipeBankState(i);
       SymbolData[i].LastGridReset=now+10;
       ResetGridTracking(i,true,BasketRuntimeIdForIndex(i));
-      string debtName="Debt_"+SymbolData[i].symbol;
-      if(GlobalVariableCheck(debtName)) GlobalVariableDel(debtName);
    }
    SymbolData[primaryIndex].AccountLossRealizedSinceBaseline=0.0;
    SymbolData[primaryIndex].AccountLossBaselineFloating=0.0;
@@ -1069,21 +1115,14 @@ void CheckAccountEquityLimits()
       // 1. PRE-EMPTIVE WIPE & POISONING
       for(int i=0; i<ArraySize(SymbolData); i++)
       {
-         // A. Reset Banks
-         SymbolData[i].AccumulatedPruningLoss  = 0.0;
-         SymbolData[i].AccumulatedCriticalLoss = 0.0;
-         SymbolData[i].CurrentRecoveryPortion  = 0.0;
-         SymbolData[i].RecoveryIteration       = 1;
+         // A. Wipe RAM & All Disk Bank GVs
+         WipeBankState(i);
 
          // B. Poison History Scan
          SymbolData[i].LastGridReset = TimeCurrent() + 10; 
 
          // C. Reset Logic
          ResetGridTracking(i, true);
-
-         // D. Delete Disk Debt
-         string gvName = "Debt_" + SymbolData[i].symbol;
-         if(GlobalVariableCheck(gvName)) GlobalVariableDel(gvName);
       }
 
       // 2. Close ALL Trades

@@ -1,4 +1,4 @@
-﻿#ifndef __MULTIBOTPRO_GRIDZONE_STATE_MQH__
+#ifndef __MULTIBOTPRO_GRIDZONE_STATE_MQH__
 #define __MULTIBOTPRO_GRIDZONE_STATE_MQH__
 //+------------------------------------------------------------------+
 //|                                  MultiBotPro_GridZone_State.mqh  |
@@ -52,6 +52,7 @@ void MirrorBasketStateToSymbol(int symbolIndex, SBasketState* basketState)
    SymbolData[symbolIndex].GridTrailUpdates = basketState.GridTrailUpdates;
    SymbolData[symbolIndex].LastStackLot = basketState.LastStackLot;
    SymbolData[symbolIndex].LastStackMult = basketState.LastStackMult;
+   SymbolData[symbolIndex].RawNextStackLot = basketState.RawNextStackLot;
    SymbolData[symbolIndex].GridStack = basketState.GridStack;
    SymbolData[symbolIndex].CurrentRecoveryPortion = basketState.CurrentRecoveryPortion;
    SymbolData[symbolIndex].ZoneActive = basketState.ZoneActive;
@@ -85,6 +86,7 @@ void MirrorSymbolToBasketState(int symbolIndex, SBasketState* basketState)
    basketState.GridTrailUpdates = SymbolData[symbolIndex].GridTrailUpdates;
    basketState.LastStackLot = SymbolData[symbolIndex].LastStackLot;
    basketState.LastStackMult = SymbolData[symbolIndex].LastStackMult;
+   basketState.RawNextStackLot = SymbolData[symbolIndex].RawNextStackLot;
    basketState.GridStack = SymbolData[symbolIndex].GridStack;
    basketState.CurrentRecoveryPortion = SymbolData[symbolIndex].CurrentRecoveryPortion;
    basketState.ZoneActive = SymbolData[symbolIndex].ZoneActive;

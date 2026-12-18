@@ -245,32 +245,25 @@ double GetDashboardSymbolDebt(const int symbolIndex, const bool critical)
       trackedSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
    if(trackedSymbol == "")
       trackedSymbol = SymbolData[symbolIndex].symbol;
-   double totalDebt = 0.0;
 
-   for(int i = 0; i < ArraySize(SymbolData); i++)
+   if(IsParallelCoordinatorMode())
    {
-      if(!SymbolData[i].active)
-         continue;
-
-      string symbolKey = GetManagedBaseSymbol(i);
-      if(symbolKey == "")
-         symbolKey = GetBaseSymbol(SymbolData[i].symbol);
-      if(symbolKey == "")
-         symbolKey = SymbolData[i].symbol;
-
-      if(StringCompare(symbolKey, trackedSymbol, false) != 0)
-         continue;
-
-      double bankValue = critical ? SymbolData[i].AccumulatedCriticalLoss
-                                  : SymbolData[i].AccumulatedPruningLoss;
-      if(!MathIsValidNumber(bankValue) || bankValue < 0.0)
-         continue;
-      totalDebt += bankValue;
-      if(!MathIsValidNumber(totalDebt))
-         return 0.0;
+      string gvName = StringFormat("MBP_%d_%s_%s", MagicNumber, trackedSymbol, (critical ? "Crit" : "Prune"));
+      if(GlobalVariableCheck(gvName))
+         return MBP_NormalizeBankAmount(GlobalVariableGet(gvName));
    }
 
-   return totalDebt;
+   int ownerIdx = MBP_BankOwnerIndex(symbolIndex);
+   if(ownerIdx >= 0 && ownerIdx < ArraySize(SymbolData) && SymbolData[ownerIdx].active)
+   {
+      double ownerBank = critical ? SymbolData[ownerIdx].AccumulatedCriticalLoss
+                                  : SymbolData[ownerIdx].AccumulatedPruningLoss;
+      return MBP_NormalizeBankAmount(ownerBank);
+   }
+
+   double fallbackBank = critical ? SymbolData[symbolIndex].AccumulatedCriticalLoss
+                                  : SymbolData[symbolIndex].AccumulatedPruningLoss;
+   return MBP_NormalizeBankAmount(fallbackBank);
 }
 
 bool DashboardSymbolHasManagedPosition(const int symbolIndex)
@@ -309,6 +302,86 @@ void ResolveDashboardStatus(const int symbolIndex, string &statusStr, color &sta
    }
 
    string trackedSymbol = SymbolData[symbolIndex].symbol;
+
+   if(IsParallelCoordinatorMode())
+   {
+      string execSymbol = GetBaseSymbol(trackedSymbol);
+      if(execSymbol == "") execSymbol = trackedSymbol;
+      int liveGridLegs = 0;
+      int liveZoneLegs = 0;
+      int liveStacks = 0;
+      bool anyProtectedSL = false;
+      for(int i = 0; i < PositionsTotal(); i++)
+      {
+         ulong ticket = PositionGetTicket(i);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != execSymbol ||
+            !IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
+            continue;
+         string c = PositionGetString(POSITION_COMMENT);
+         if(PositionGetDouble(POSITION_SL) > 0.0)
+            anyProtectedSL = true;
+         if(StringFind(c, "Stack") >= 0)
+            liveStacks++;
+         else if(StringFind(c, "Zone") >= 0)
+            liveZoneLegs++;
+         else if(StringFind(c, "Grid") >= 0)
+            liveGridLegs++;
+      }
+
+      if(RiskMode == RISK_MODE_GRID)
+      {
+         if(liveStacks > 0)
+         {
+            statusStr = "Trail+Stk " + IntegerToString(liveStacks);
+            statColor = clrLime;
+            return;
+         }
+         if(anyProtectedSL && liveGridLegs > 0)
+         {
+            statusStr = "Trail Basket";
+            statColor = clrLime;
+            return;
+         }
+         if(liveGridLegs > 0)
+         {
+            statusStr = "Grid Lvl " + IntegerToString(liveGridLegs);
+            statColor = clrAqua;
+            return;
+         }
+      }
+      else if(RiskMode == RISK_MODE_ZONE_RECOVERY)
+      {
+         if(liveStacks > 0 || (anyProtectedSL && liveZoneLegs > 0))
+         {
+            statusStr = "Trail Zone";
+            statColor = clrLime;
+            return;
+         }
+         if(liveZoneLegs > 0)
+         {
+            statusStr = "Zone Seq " + IntegerToString(liveZoneLegs);
+            statColor = clrOrange;
+            return;
+         }
+      }
+      else
+      {
+         if(liveStacks > 0)
+         {
+            statusStr = "Trail+Stk " + IntegerToString(liveStacks);
+            statColor = clrLime;
+            return;
+         }
+         if(anyProtectedSL)
+         {
+            statusStr = "Active";
+            statColor = clrLime;
+            return;
+         }
+      }
+   }
 
    if(RiskMode == RISK_MODE_GRID)
    {
@@ -383,7 +456,7 @@ int GetDashboardWidth()
 
 int GetDashboardSettingsHeight()
 {
-   return S_Dash(180);
+   return S_Dash(205);
 }
 
 void CreateDashboardSettingsPanel()
@@ -412,8 +485,12 @@ void CreateDashboardSettingsPanel()
 
    CreateLabelObj(DASH_SETTINGS_PREFIX + "LblActive", DashboardX + S_Dash(12), rowY + S_Dash(36),
                   "Active: " + MBP_DataModeToText(MBP_EffectiveDataMode()), clrCyan);
-   CreateLabelObj(DASH_SETTINGS_PREFIX + "LblSpace", DashboardX + S_Dash(12), rowY + S_Dash(72),
-                  "More settings can be added here.", clrDimGray);
+   CreateLabelObj(DASH_SETTINGS_PREFIX + "LblGov", DashboardX + S_Dash(12), rowY + S_Dash(72),
+                  "Governor", clrSilver);
+   CreateBtnObj("Btn_Settings_GovMode", DashboardX + S_Dash(92), rowY + S_Dash(67), S_Dash(160), S_Dash(24),
+                "Mode: " + MBP_Gov_ManualModeText(), MBP_Gov_ManualModeColor());
+   CreateLabelObj(DASH_SETTINGS_PREFIX + "LblGovStats", DashboardX + S_Dash(12), rowY + S_Dash(104),
+                  MBP_Gov_DetailedStatusLine(), clrLightGray);
 }
 
 int ResolveWorkerDashboardSymbolIndex()
@@ -626,11 +703,11 @@ void MoveWorkerDashboard(int x, int y)
    ChartRedraw();
 }
 
-void UpdateWorkerDashboard()
+bool UpdateWorkerDashboard(const bool forceRefresh = false)
 {
    int symbolIndex = ResolveWorkerDashboardSymbolIndex();
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
-      return;
+      return false;
 
    string statusStr = "Idle";
    color statusColor = clrGray;
@@ -641,28 +718,80 @@ void UpdateWorkerDashboard()
    int basketCount = GetWorkerDashboardActiveBasketCount(symbolIndex);
    int positionCount = GetWorkerDashboardPositionCount(symbolIndex);
 
-   if(ObjectFind(0, "WK_State") >= 0)
+   string stateText  = "State: " + statusStr;
+   string gridText   = "Grid Level: " + IntegerToString(gridLevel);
+   string basketText = "Baskets: " + IntegerToString(basketCount);
+   string posText    = "Positions: " + IntegerToString(positionCount);
+   string pnlText    = "Float: " + DoubleToString(floatingProfit, 2);
+   color  pnlColor   = (floatingProfit >= 0.0) ? clrLime : clrTomato;
+   string equityText = "Equity: " + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2);
+   string trailText  = "Trail: " + GetWorkerDashboardTrailLabel(symbolIndex);
+   string smartText  = "Smart: " + GetWorkerDashboardSmartLabel(symbolIndex);
+
+   static bool   s_wkInit = false;
+   static string s_wkState = "", s_wkGrid = "", s_wkBasket = "", s_wkPos = "";
+   static string s_wkPnL = "", s_wkEquity = "", s_wkTrail = "", s_wkSmart = "";
+   static color  s_wkStateClr = clrNONE, s_wkPnLClr = clrNONE;
+
+   bool changed = false;
+
+   if((!s_wkInit || forceRefresh || stateText != s_wkState || statusColor != s_wkStateClr) &&
+      ObjectFind(0, "WK_State") >= 0)
    {
-      ObjectSetString(0, "WK_State", OBJPROP_TEXT, "State: " + statusStr);
+      ObjectSetString(0, "WK_State", OBJPROP_TEXT, stateText);
       ObjectSetInteger(0, "WK_State", OBJPROP_COLOR, statusColor);
+      s_wkState = stateText;
+      s_wkStateClr = statusColor;
+      changed = true;
    }
-   if(ObjectFind(0, "WK_Grid") >= 0)
-      ObjectSetString(0, "WK_Grid", OBJPROP_TEXT, "Grid Level: " + IntegerToString(gridLevel));
-   if(ObjectFind(0, "WK_Basket") >= 0)
-      ObjectSetString(0, "WK_Basket", OBJPROP_TEXT, "Baskets: " + IntegerToString(basketCount));
-   if(ObjectFind(0, "WK_Pos") >= 0)
-      ObjectSetString(0, "WK_Pos", OBJPROP_TEXT, "Positions: " + IntegerToString(positionCount));
-   if(ObjectFind(0, "WK_PnL") >= 0)
+   if((!s_wkInit || forceRefresh || gridText != s_wkGrid) && ObjectFind(0, "WK_Grid") >= 0)
    {
-      ObjectSetString(0, "WK_PnL", OBJPROP_TEXT, "Float: " + DoubleToString(floatingProfit, 2));
-      ObjectSetInteger(0, "WK_PnL", OBJPROP_COLOR, floatingProfit >= 0.0 ? clrLime : clrTomato);
+      ObjectSetString(0, "WK_Grid", OBJPROP_TEXT, gridText);
+      s_wkGrid = gridText;
+      changed = true;
    }
-   if(ObjectFind(0, "WK_Equity") >= 0)
-      ObjectSetString(0, "WK_Equity", OBJPROP_TEXT, "Equity: " + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2));
-   if(ObjectFind(0, "WK_Trail") >= 0)
-      ObjectSetString(0, "WK_Trail", OBJPROP_TEXT, "Trail: " + GetWorkerDashboardTrailLabel(symbolIndex));
-   if(ObjectFind(0, "WK_Smart") >= 0)
-      ObjectSetString(0, "WK_Smart", OBJPROP_TEXT, "Smart: " + GetWorkerDashboardSmartLabel(symbolIndex));
+   if((!s_wkInit || forceRefresh || basketText != s_wkBasket) && ObjectFind(0, "WK_Basket") >= 0)
+   {
+      ObjectSetString(0, "WK_Basket", OBJPROP_TEXT, basketText);
+      s_wkBasket = basketText;
+      changed = true;
+   }
+   if((!s_wkInit || forceRefresh || posText != s_wkPos) && ObjectFind(0, "WK_Pos") >= 0)
+   {
+      ObjectSetString(0, "WK_Pos", OBJPROP_TEXT, posText);
+      s_wkPos = posText;
+      changed = true;
+   }
+   if((!s_wkInit || forceRefresh || pnlText != s_wkPnL || pnlColor != s_wkPnLClr) &&
+      ObjectFind(0, "WK_PnL") >= 0)
+   {
+      ObjectSetString(0, "WK_PnL", OBJPROP_TEXT, pnlText);
+      ObjectSetInteger(0, "WK_PnL", OBJPROP_COLOR, pnlColor);
+      s_wkPnL = pnlText;
+      s_wkPnLClr = pnlColor;
+      changed = true;
+   }
+   if((!s_wkInit || forceRefresh || equityText != s_wkEquity) && ObjectFind(0, "WK_Equity") >= 0)
+   {
+      ObjectSetString(0, "WK_Equity", OBJPROP_TEXT, equityText);
+      s_wkEquity = equityText;
+      changed = true;
+   }
+   if((!s_wkInit || forceRefresh || trailText != s_wkTrail) && ObjectFind(0, "WK_Trail") >= 0)
+   {
+      ObjectSetString(0, "WK_Trail", OBJPROP_TEXT, trailText);
+      s_wkTrail = trailText;
+      changed = true;
+   }
+   if((!s_wkInit || forceRefresh || smartText != s_wkSmart) && ObjectFind(0, "WK_Smart") >= 0)
+   {
+      ObjectSetString(0, "WK_Smart", OBJPROP_TEXT, smartText);
+      s_wkSmart = smartText;
+      changed = true;
+   }
+
+   s_wkInit = true;
+   return changed;
 }
 
 //+------------------------------------------------------------------+
@@ -713,16 +842,17 @@ void CreateDashboard()
    ApplyPanelBackgroundLayer(bgName);
 
    // 2. Main Title & Controls
-   string modeSuffix = "";
-   if(BotSystemMode == BOT_MODE_MASTER) modeSuffix = " [MASTER]";
-   else if(BotSystemMode == BOT_MODE_SLAVE) modeSuffix = " [SLAVE]";
-   if(IsParallelCoordinatorMode()) modeSuffix += " [COORD]";
-   else if(IsParallelWorkerMode()) modeSuffix += " [WORKER]";
+   string panelTitle = (BotSystemMode == BOT_MODE_SLAVE) ? "Synaptix [SLAVE]" : "Synaptix [MASTER]";
+   if(BotSystemMode == BOT_MODE_MASTER)
+   {
+      if(IsParallelCoordinatorMode()) panelTitle = "Synaptix [M-COORD]";
+      else if(IsParallelWorkerMode()) panelTitle = "Synaptix [WORKER]";
+   }
    
    int dashboardBitmapSize = GetDashboardBitmapSize();
    CreateBitmapObj("Dash_RobotPic", DashboardX + S_Dash(10), DashboardY + S_Dash(5), GetDashboardBitmapResource(), dashboardBitmapSize, dashboardBitmapSize);
    ApplyDashboardBitmapLayout(DashboardX, DashboardY);
-   CreateLabelObj("Dash_Title", GetDashboardTitleX(), GetDashboardTitleY(), "MultiBotPro" + modeSuffix, clrWhite);
+   CreateLabelObj("Dash_Title", GetDashboardTitleX(), GetDashboardTitleY(), panelTitle, clrWhite);
    CreateBtnObj("Btn_Collapse", DashboardX + S_Dash(320), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), DashboardCollapsed ? "+" : "-", clrDimGray);
    CreateBtnObj("Btn_ToggleMan", DashboardX + S_Dash(295), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "M", ShowManualSection ? clrRoyalBlue : clrMidnightBlue);
    ObjectSetString(0, "Btn_ToggleMan", OBJPROP_TOOLTIP, "Toggle Manual Trading Section");
@@ -875,9 +1005,10 @@ void MoveDashboardFrameOnly(int x, int y)
    ApplyDashboardBitmapLayout(x, y);
    ObjectSetInteger(0, "Dash_Title", OBJPROP_XDISTANCE, x + S_Dash(10) + GetDashboardBitmapSize() + S_Dash(5));
    ObjectSetInteger(0, "Dash_Title", OBJPROP_YDISTANCE, y + (GetDashboardTitleY() - DashboardY));
+   ChartRedraw(0);
 }
 
-void MoveDashboard(int x, int y)
+void MoveDashboard(int x, int y, const bool fastDrag = false)
 {
    if(G_DashboardSettingsOpen)
    {
@@ -925,7 +1056,8 @@ void MoveDashboard(int x, int y)
    // Time
    ObjectSetInteger(0, "Dash_Time", OBJPROP_XDISTANCE, x + S_Dash(10));
    ObjectSetInteger(0, "Dash_Time", OBJPROP_YDISTANCE, y + S_Dash(25));
-   SyncDashboardHeartbeatLayout();
+   if(!fastDrag)
+      SyncDashboardHeartbeatLayout();
 
    // Headers
    int startY = y + S_Dash(45);
@@ -1131,6 +1263,7 @@ void DestroyDashboard()
    ObjectDelete(0, "Btn_Settings_Scale_M");
    ObjectDelete(0, "Btn_Settings_Mode_Select");
    ObjectDelete(0, "Btn_Settings_Mode_OK");
+   ObjectDelete(0, "Btn_Settings_GovMode");
    ObjectsDeleteAll(0, DASH_SETTINGS_PREFIX);
    ObjectDelete(0, DASH_HEARTBEAT_DOT);
    ObjectDelete(0, DASH_HEARTBEAT_TEXT);
@@ -1176,7 +1309,7 @@ void UpdateDashboard(int dummyIndex)
 
    // [OPTIONAL] Throttle Redraws internally if called from multiple sources
    static uint lastDraw = 0;
-   uint redrawThrottleMs = (ShowManualSection || ShowTradeList || Panel_IsModifying || IsWorkerDashboardMode()) ? 50 : 75;
+   uint redrawThrottleMs = IsWorkerDashboardMode() ? 500 : ((ShowManualSection || ShowTradeList || Panel_IsModifying) ? 50 : 75);
    if(!G_ForceDashboardRefresh && GetTickCount() - lastDraw < redrawThrottleMs) return;
    bool forceDashboardRefresh = G_ForceDashboardRefresh;
    G_ForceDashboardRefresh = false;
@@ -1184,18 +1317,35 @@ void UpdateDashboard(int dummyIndex)
 
    if(IsWorkerDashboardMode())
    {
-      UpdateWorkerDashboard();
-      RequestChartRedraw(0);
+      if(UpdateWorkerDashboard(forceDashboardRefresh) || forceDashboardRefresh)
+         RequestChartRedraw(0);
       return;
    }
 
-   // 2. Update Time
+   bool anyUiChanged = forceDashboardRefresh;
+
+   // 2. Update Time + Resource Governor Badge (dirty-checked to avoid redundant UI IPC)
    MqlDateTime ny_time;
    ConvertToNYTime(TimeCurrent(), ny_time);
-   string timeStr = StringFormat("Time: %02d:%02d (%s)", ny_time.hour, ny_time.min, EnumToString((ENUM_DAY_OF_WEEK)ny_time.day_of_week));
-   if(ObjectFind(0, "Dash_Time") >= 0) ObjectSetString(0, "Dash_Time", OBJPROP_TEXT, timeStr);
-   SyncDashboardHeartbeatLayout();
-   SetDashboardHeartbeatVisible(IsDashboardHeartbeatVisibleNow());
+   string timeStr = StringFormat("Time: %02d:%02d (%s) | %s", ny_time.hour, ny_time.min, EnumToString((ENUM_DAY_OF_WEEK)ny_time.day_of_week), MBP_Gov_StatusBadgeText());
+   static string s_lastDashTimeStr = "";
+   if(forceDashboardRefresh || timeStr != s_lastDashTimeStr)
+   {
+      if(ObjectFind(0, "Dash_Time") >= 0)
+         ObjectSetString(0, "Dash_Time", OBJPROP_TEXT, timeStr);
+      s_lastDashTimeStr = timeStr;
+      anyUiChanged = true;
+   }
+   bool hbVisible = IsDashboardHeartbeatVisibleNow();
+   static int s_lastHbVis = -1;
+   int hbVisState = hbVisible ? 1 : 0;
+   if(forceDashboardRefresh || hbVisState != s_lastHbVis)
+   {
+      SyncDashboardHeartbeatLayout();
+      SetDashboardHeartbeatVisible(hbVisible);
+      s_lastHbVis = hbVisState;
+      anyUiChanged = true;
+   }
 
    // 3. Update Multi-Symbol Table
    int rowCount = GetDashboardRowCount();
@@ -1252,6 +1402,7 @@ void UpdateDashboard(int dummyIndex)
          g_DashRowCache[row].stat = statusStr;
          g_DashRowCache[row].statClr = statColor;
 
+         anyUiChanged = true;
          if(ObjectFind(0, "Row_Sym_" + idx) >= 0) {
             ObjectSetString(0, "Row_Sym_" + idx, OBJPROP_TEXT, symStr);
             ObjectSetString(0, "Row_PL_" + idx, OBJPROP_TEXT, plStr);
@@ -1302,18 +1453,28 @@ void UpdateDashboard(int dummyIndex)
          ObjectSetInteger(0, "Dash_VWAP", OBJPROP_COLOR, vwapColor);
       }
 
+      if(!IsParallelCoordinatorMode() && chartIdx >= 0)
+         anyUiChanged = true;
       lastIndicatorDraw = nowDraw;
    }
 
-   if(IsPaused) {
-      ObjectSetString(0, "Btn_Pause", OBJPROP_TEXT, "Resume");
-      ObjectSetInteger(0, "Btn_Pause", OBJPROP_BGCOLOR, clrGreen);
-   } else {
-      ObjectSetString(0, "Btn_Pause", OBJPROP_TEXT, "Pause Bot");
-      ObjectSetInteger(0, "Btn_Pause", OBJPROP_BGCOLOR, clrOrange);
+   static int s_lastPauseBtnState = -1;
+   int pauseBtnState = IsPaused ? 1 : 0;
+   if(forceDashboardRefresh || pauseBtnState != s_lastPauseBtnState)
+   {
+      if(IsPaused) {
+         ObjectSetString(0, "Btn_Pause", OBJPROP_TEXT, "Resume");
+         ObjectSetInteger(0, "Btn_Pause", OBJPROP_BGCOLOR, clrGreen);
+      } else {
+         ObjectSetString(0, "Btn_Pause", OBJPROP_TEXT, "Pause Bot");
+         ObjectSetInteger(0, "Btn_Pause", OBJPROP_BGCOLOR, clrOrange);
+      }
+      s_lastPauseBtnState = pauseBtnState;
+      anyUiChanged = true;
    }
 
-   RequestChartRedraw(0);
+   if(anyUiChanged)
+      RequestChartRedraw(0);
 }
 
 //+------------------------------------------------------------------+

@@ -234,3 +234,527 @@
 - **Artifacts**:
   - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,319,064` bytes | SHA256 `745BFFFCCB2D2F367F3E7DC6916989F4E0B1279D362E0DEF2F3267A12F6C63EB`
   - `Output\Synaptix_Prime_Setup.exe`: `54,798,133` bytes | SHA256 `0B8FE8C49126C9AFC34F28ADA76250BD49FDC0F54033554CD4160A4C9AD86EB8`
+
+
+---
+
+## 2026-12-16 (Batch 2) — GitHub Snapshot Push, Worker-Owned Lean Renko V3, Top-Priority Instant Panel & `TARGET_PROFIT_ATR` Net-Profit/HTF ATR Fix
+
+### Phase A: GitHub Snapshot Push
+- Pushed previous verified snapshot (`32` files) to `origin/main` (`https://github.com/TEMUJIN1197/MultiBotPro.git`) at commit `9e87a7f3aaa47c78bf789427b0fa2598d00c4080` (`9e87a7f`).
+
+### Phase B: Changes Implemented
+1. **Lean Tick-Driven Renko V3 Fast Path** (`MultiBotPro_RenkoV3Reader.mqh`, `MultiBotPro_RenkoV3Feed.mqh`, `MultiBotPro_RenkoV3Engine.mqh`, LF preserved, block-forming core untouched):
+   - Added `CRenkoV3Reader::AdvanceLiveCursor()`, `CRenkoV3Feed::IsSyncCoreActive()`, `CRenkoV3Feed::PushLiveQuote()`, and `CRenkoV3Engine::ProcessLiveTick()` for 0ms single-tick live bar & preview publishing without `CopyTicksRange` polling on every tick.
+2. **Worker-Owned Renko V3 on Base Charts + Direct Timer Rotation** (`MultiBotPro_ChartFactory.mqh`, `MultiBotPro_MasterRuntime.mqh`, `MultiBotPro.mq5`, `MultiBotPro_Indicators.mqh`, `MultiBotPro_VisualOverlay.mqh`):
+   - Internal `MBP_DATA_RENKO_V3` workers in Coordinator mode now attach directly to base/source charts (`primarySymbol`) via `MBP_EnsureWorkerSlots()` & `MasterEnsureRuntimeWorkers()`, initialize their custom symbol & own single-symbol `CRenkoV3Engine`, open & draw visuals onto the custom chart (`MBP_ResolveWorkerVisualChartId`), pump live ticks at 0ms in `OnTick` (`MasterPumpWorkerRenkoV3LiveTick()`), warm up rapidly via bounded `35ms` bursts in `MasterPumpWorkerRenkoV3Feeds()`, and cleanly close their owned display chart on Coordinator shutdown.
+   - Coordinator creates and pumps ZERO Renko V3 feeds (`coordinatorProduces = false`) and returns immediately in `OnTick()`.
+   - Non-Coordinator (Direct single-EA) mode retains centralized Renko V3 production and rotates across symbols on a fixed `25–50ms` timer budget (`MasterPumpRenkoV3LiveFeeds()`).
+3. **Top-Priority Instant Dashboard Panel** (`MultiBotPro.mq5`, `MultiBotPro_Dashboard.mqh`, `MultiBotPro_Coordinator.mqh`):
+   - Changed default `InpLiveDragging` to `false` with lightweight 4-object `MoveDashboardFrameOnly()` + `ChartRedraw(0)` at `33ms` (and `60ms`/4px `fastDrag` cap when `InpLiveDragging = true`).
+   - Dirty-checked `UpdateDashboard(0)` time/heartbeat/pause UI updates (`RequestChartRedraw(0)` called only when a value changes).
+   - `OnChartEvent` raises a `1000ms` `G_MasterUiPriorityUntilMs` window on clicks, drags, and active drag moves; `CCoordinator::ProcessCycle()` runs `ManageDashboardUi()` and returns early while `uiPriority` is active; calmed Coordinator timer (`200ms`), `ManageDashboardUi` (`500ms`), `ManageCoordinatorMode` (`2000ms`), `SaveAllBankStates` (`10000ms`), and `MasterConsumeSlaveCounterResetRequests` (`1000ms`, skipped during UI priority/drag).
+4. **`TARGET_PROFIT_ATR` Net-Profit Floor & Higher-TF ATR Comparison** (`MultiBotPro_Defines.mqh`, `MultiBotPro_Indicators.mqh`, `MultiBotPro_GridZone_Analysis.mqh`, `MultiBotPro_GridZone_Recovery.mqh`):
+   - Added `BaseATR_*` cache in `SymbolData` (refreshed when `ATR_Timeframe > PERIOD_M1` on `baseSymbol`) and `GetTargetProfitATR()` returning `MathMax(analysisATR, baseATR)` when higher TF ATR is selected.
+   - Added `MBP_ComputeNetBreakevenAnchor()` and required `totalGridProfit > 0.0` / `totalProfit > 0.0` before marking `GridTPHit` and before clearing the positive-direction transition buffer when `TARGET_PROFIT_ATR` is active (leaving `TARGET_PROFIT_DOLLARS` and existing transition-buffer mechanics unchanged).
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_worker_renko_panel_tp_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_worker_renko_panel_tp.log`): `Result: 0 errors, 0 warnings`.
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,336,040` bytes | SHA256 `7425F0756698F48F2A599D2C808512C488F2FCA739FB1918F73F0BA1A8B1F502`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,811,660` bytes | SHA256 `CF62F902FA5F031611D022073627FBCD4F157FDB34E52B5FC246CAB6D5070F4C`
+
+
+---
+
+## 2026-12-16 (Batch 3) — Coordinator Worker Spawning, UI Burst Guard & Startup Indicator Fix
+
+### Root Causes Found from `13:46` Startup Log
+1. **`MultiBotPro.mq5` (`MasterEnsureRuntimeWorkers`)**: Internal Renko V3 workers assigned to base charts (`workerChartSymbol == baseSymbol`) skipped the warm-up shell check and fell into `else if(MBP_IsSyntheticDataMode(workerDataMode) && !externalAnalysisFeed)`, attempting `CustomSymbolCreate` on broker symbols (`EURGBP`, `USDCAD`) instead of spawning their worker charts. Also guarded `G_LastWorkerEnsureMs > 0` and cleared `G_MasterUiPriorityUntilMs = 0` at end of `Master_OnInit`.
+2. **`MultiBotPro_Coordinator.mqh` (`CCoordinator::ProcessCycle`)**: Replaced `if(uiPriority) return;` with `uiInteractionBurst` (only active dragging, pending control/UI jobs, or within `G_MasterUiPriorityUntilMs`) so leaving `ShowManualSection` / `ShowTradeList` open never stalls `ManageCoordinatorMode()`, `SyncAccountState()`, `ProcessBridgeRequests()`, or `PerformMaintenance()`.
+3. **`MultiBotPro_Indicators.mqh` (`RefreshIndicator_MA1`, `RefreshIndicator_MA2`, `RefreshIndicator_ADX`)**: Added `if(IsParallelCoordinatorMode()) return;` so Coordinator does not create unused `iMA`/`iADX` handles on worker-owned custom symbols (eliminating the `10x [4302]` errors on `EURGBP_v3` and `USDCAD_v3`).
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_coordinator_spawn_fix_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_coordinator_spawn_fix.log`): `Result: 0 errors, 0 warnings`.
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,337,228` bytes | SHA256 `8586C9D42BC7F60B26FB57646E610931AB368C0E18A8F0C226ED65551697909B`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,813,276` bytes | SHA256 `37C4757CA9C00EFBA586C37BD32B568BE3BC7E7C97DFAD234B0CC189F5813CE5`
+
+
+---
+
+## 2026-12-16 (Batch 4) — Direct Custom-Chart Worker Attachment & `OnTimer`-Only Renko V3 Production
+
+### Root Cause & Topology Change
+- Prior Batch 2/3 attached internal `MBP_DATA_RENKO_V3` workers to regular source charts (`EURGBP,M1`, `USDCAD,M1`) and opened a second unattached custom display chart (`EURGBP_v3,M1`, `USDCAD_v3,M1`).
+- Updated Coordinator/Worker topology so Coordinator creates/selects custom analysis symbols metadata-only (`<1ms`, zero history build on Coordinator), opens **only** the custom analysis symbol charts directly (`EURGBP_v3,M1`, `USDCAD_v3,M1`), and attaches each Worker EA directly onto its own custom chart.
+
+### Changes Implemented
+1. **`MultiBotPro.mq5` (CRLF no-BOM preserved)**:
+   - `MBP_EnsureWorkerSlots()`: Restored synthetic custom symbol target resolution for internal `MBP_DATA_RENKO_V3` (`EURGBP_v3`, `USDCAD_v3`) while preserving external custom feeds (`AUDNZD_V3`, `CHFJPY_V3`).
+   - `MasterEnsureRuntimeWorkers()`: Replaced warm-up shell wait gate with `Worker_EnsureRenkoV3CustomSymbolOnly(baseSymbol, workerChartSymbol)` (<1ms symbol creation/selection) and immediate Worker EA attachment directly onto the custom chart.
+   - `Master_OnInit()`: Set Worker timer cadence to `MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))` ms (`25–50ms`, 20–40 Hz) in `MBP_DATA_RENKO_V3` mode.
+   - `Master_OnTimer()`: Gated clearing `G_WorkerDeferredInitialVisuals` on `MBP_RenkoV3FeedReady(sym)` so rolling S/R BoxLines and Indicator Overlays appear immediately upon warm-up completion.
+   - `OnTick()`: Removed `MasterPumpWorkerRenkoV3LiveTick()` so a Worker sitting directly on `EURGBP_v3,M1` never writes `CustomRatesUpdate`/`CustomTicksAdd` from inside `OnTick()` (zero self-re-entrancy; all Renko writes happen in `OnTimer()`).
+2. **`MultiBotPro_ChartFactory.mqh` (LF no-BOM preserved)**:
+   - Lowered `StartRenkoV3Engine()` preview clamp floor from `50ms` to `25ms`.
+   - `EnsureStartupShell()`: In Worker `MBP_DATA_RENKO_V3` mode, ensures custom symbol, reuses `ChartID()`/`FindChartBySymbol(m_customSymbol)` without opening extra charts, and sets `CHART_CANDLES` / `CHART_FOREGROUND = false`.
+   - `Deinit()`: Stops Worker producer cleanly and clears ownership without ever closing `ChartID()`.
+   - `OwnsRenkoV3Producer()`: Allows Worker directly on its custom chart (`!m_externalRenko && !m_handedOffToWorker`) to own and produce its single-symbol Renko V3 feed.
+3. **`MultiBotPro_MasterRuntime.mqh` (CRLF no-BOM preserved)**:
+   - `Worker_InitRenkoV3StandbyFactories()`: Removed self-custom-chart skip so Worker sitting on `EURGBP_v3,M1` creates its single `CChartFactory` reusing `ChartID()` (`openChart = false`).
+   - `MasterPumpWorkerRenkoV3Feeds()`: Tightened post-warmup cadence from `250ms` to `25–50ms` polling `SymbolInfoTick(baseSym, liveTick)` into `renko.ProcessLiveTick(liveTick)` (fallback `renko.ProcessTimer()`).
+4. **`MultiBotPro_Indicators.mqh` (CRLF + UTF-8 BOM preserved)**:
+   - `EnsureStableATRHandle()`: Reduced `ATR_Handle == INVALID_HANDLE` retry interval from `5000ms` to `1000ms` in `MBP_DATA_RENKO_V3` mode so ATR initializes within 1s of Renko warm-up completion.
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_custom_chart_workers_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_custom_chart_workers_20261216\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_custom_chart_workers.log`): `Result: 0 errors, 0 warnings` (`75924 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,334,264` bytes | SHA256 `21061EBDF7714F812488F9B3FDB7EC42339EB54DBA6DB82ED5E92BAA8933526E`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,812,076` bytes | SHA256 `55109F055B3D85049505256DEAAC0D6DA12177EAD24FD424EDD16CB3B91DF07B`
+
+
+---
+
+## 2026-12-16 (Batch 5) — Cross-Chart Master Panel Priority, 10s Coordinator Stall Fix & 100s+ Worker Freeze Fix
+
+### Root Causes Diagnosed from Live `20261216.log` & Disk Inspection
+1. **`7–11.5s` Coordinator `OnTimer()` Stalls (`BTCUSD,M1`)**:
+   - `MultiBotPro_v3_IPC_HEDGE_A.db` had grown to `386,138,112` bytes (`674,674` `state_slave` rows + `45,176` `state_master` rows, plus `4.1 MB` WAL). `MasterPublishBridgeState()` wrote to SQLite and `FILE_COMMON` every `250ms`, and workers wrote `V3_UpsertWorkerStatus` every heartbeat and opened `FILE_COMMON` files every `50ms`.
+2. **`103–195s` Worker `OnTimer()` Freezes (`EURGBP_v3`, `USDCAD_v3`)**:
+   - `CRenkoV3Engine::ProcessLiveTick()` fell back to blocking `Pump()` / `CopyTicksRange()` whenever `(quote.time_msc - m_last_pumped_quote_msc) >= 2000`, stalling MT5's chart/history lock across normal 2s+ quiet market gaps and starving `OnChartEvent` (`chart=6265ms`).
+3. **Global GUI Thread Flooding Across Charts**:
+   - `UpdateWorkerDashboard()` ran every `50ms` across 4 workers with zero dirty-checking + unconditional `RequestChartRedraw(0)`; `ManageTradeListMode()` called `ObjectsDeleteAll(0, BTN_PREFIX_LIST)` every `500ms` when hidden; `ProcessLiveTick()` published unthrottled previews on every tick and never yielded MT5's GUI thread during Master panel interaction.
+
+### Changes Implemented
+1. **`MultiBotPro.mq5` (CRLF no-BOM preserved)**:
+   - Added terminal-scoped cross-chart UI priority helpers (`MBP_TerminalUiPriorityGVName()`, `MBP_RaiseTerminalUiPriority()`, `MBP_SetTerminalUiPriorityTail()`, `MBP_IsTerminalUiPriorityActive()`) and hooked `MasterRaiseUiPriorityWindow()` to publish cross-chart UI priority.
+   - Throttled `MBP_WriteWorkerHeartbeatRecord()` SQLite upserts to `>= 5000ms` (or immediate on state change, suppressed during `MBP_IsTerminalUiPriorityActive()`); RAM GlobalVariables remain real-time.
+   - Calmed `MasterEnsureRuntimeWorkers()` from `1000ms` to `3000ms` when all worker slots are healthy.
+   - Throttled `MBP_WorkerShouldStopForMissingCoordinator("timer")` to `1000ms`.
+   - Broadened `OnTimer()` `uiUrgent`, guarded `MBP_WriteInstanceLease()` (`5000ms`) and ATR/AI background polls during UI bursts, guarded `CheckGlobalDollarLimits`/`CheckAccountEquityLimits`/`MasterConsumeSlaveCounterResetRequests` in `Master_OnTimer()`, and made workers skip non-critical GUI/ShadowMaster polling (`ShadowMaster_PollConfigUpdates`, `UpdateDashboard`, `RefreshCurrentChartBoxLines`, `RefreshIndicatorOverlay`) during `MBP_IsTerminalUiPriorityActive()`.
+   - Throttled `MasterProcessBridgeFeedback()` to `1500ms` and `MasterPublishBridgeState()` routine updates to `2000ms` (with immediate publish on pause/stop/reset transitions, skipping during drag/UI priority), and calmed `MasterConsumeSlaveCounterResetRequests()` to `2000ms`.
+2. **`MultiBotPro_Coordinator.mqh` (CRLF no-BOM preserved)**:
+   - Raised `MBP_RaiseTerminalUiPriority(1500)` on clicks, drags, and active mouse moves; painted `MoveDashboard` + `ChartRedraw(0)` on drag release before `SaveFastChartSwitchDashboardState()` and `MBP_SetTerminalUiPriorityTail(300)`.
+   - Calmed `ProcessBridgeRequests()` cadence to `1000ms` and added `[Perf] Coordinator OnTimer slow=...` timing breakdown logging only when `>= 500ms`.
+3. **`MultiBotPro_Dashboard.mqh` (CRLF no-BOM preserved)**:
+   - Converted `UpdateWorkerDashboard()` to `bool UpdateWorkerDashboard(const bool forceRefresh = false)` with full static dirty-checking on all 8 `WK_*` labels, increased worker dashboard redraw interval to `500ms`, and only called `RequestChartRedraw(0)` when labels actually changed.
+4. **`MultiBotPro_GUI.mqh` (CRLF + UTF-8 BOM preserved)**:
+   - Guarded `ManageTradeListMode()` hidden cleanup with one-shot `s_tradeListNeedsCleanup` instead of running `ObjectsDeleteAll(0, BTN_PREFIX_LIST)` every `500ms`.
+5. **`MultiBotPro_RenkoV3Engine.mqh` & `MultiBotPro_ChartFactory.mqh` (LF no-BOM preserved)**:
+   - Raised `ProcessLiveTick()` `CopyTicksRange` gap fallback from `2000ms` to `60000ms`, clamped `SetPreviewIntervalMs()` to `80–1000ms`, enforced `m_preview_interval_ms` on previews while yielding cosmetic previews during `MBP_IsTerminalUiPriorityActive()` (completed bricks still publish immediately), and guarded `SyncBrokerLevels()` with `MBP_IsTerminalUiPriorityActive()`.
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_panel_priority_perf_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_panel_priority_perf_20261216\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_panel_priority_perf.log`): `Result: 0 errors, 0 warnings` (`147031 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,340,728` bytes | SHA256 `331EBF8FC3555B834F4D129FFFEAB1A3EA1D00182CF2F43FC82DD7D9AC89E1ED`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,811,404` bytes | SHA256 `92D8475BC17ABF90E0C57BA07D9AD5EB6B7EC81510C9768625E45D419A129A2E`
+
+
+---
+
+## 2026-12-16 (Batch 6) — Stale Live `.ex5` Diagnosis & Worker `OnTick()` UI Yield Closure
+
+### Key Diagnostic Finding
+- Checked live MT5 binary (`MQL5\Experts\SynaptixPrime\SynaptixPrime.ex5`) and `MQL5\Logs\20261216.log`: MT5 was still executing the `2:12 PM` Batch 4 binary (`1,334,264` bytes, SHA256 `21061EBDF7...`) with `0` `[Perf]` log entries, confirming the Batch 5 installer (`Synaptix_Prime_Setup.exe`) had not yet been run to replace the running EA in MT5.
+
+### Additional Fixes Implemented (`MultiBotPro.mq5`, CRLF no-BOM preserved)
+1. **`MBP_WorkerShouldStopForMissingCoordinator()`**: Extended `1000ms` throttling from `"timer"` only to both `"timer"` and `"tick"` so Worker `OnTick()` stops opening `FILE_COMMON` assignment files on every tick.
+2. **`Master_OnTick()`**: Added `MBP_IsTerminalUiPriorityActive()` to `uiPanelActive` so Workers also yield BoxLines/VisualOverlay drawing during `OnTick()` whenever the user is dragging or clicking the Master panel.
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_worker_ontick_ui_yield_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_worker_ontick_ui_yield_20261216\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_worker_ontick_ui_yield.log`): `Result: 0 errors, 0 warnings` (`235210 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,341,512` bytes | SHA256 `10FE0036D0767CBDCAC10575EA36B3EF968AB5FA0994A5D1145C85DD0DCBEC91`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,811,778` bytes | SHA256 `A3340643240B7C243C4B5069A9E7ACE708FCBD7E8C2A0B12B98888153AB28455`
+
+
+
+---
+
+## 2026-12-16/17 (Batch 7) — Reattached Live Basket Adoption, Grid Level 2 Lot Recovery & Cooldown Spam Fix, and Basket Block Logging
+
+### Root Causes Diagnosed from Live Log
+1. **Reattached Baskets Lost `RawNextGridLot` (`USDCAD_v3` `lot_calc_failed` Loop)**:
+   - On worker startup, `AdoptExistingPositionsOnStartup()` ran while `BasketId` was still `1`, skipping live broker positions tagged `B#2` (`USDCAD`) or `B#3` (`EURGBP`). When `AdoptOpenBasketIdForChartSymbol()` later reattached the worker to `B#2`, it did not re-run `AdoptExistingPositionsOnStartup()`, leaving `RawNextGridLot = 0.0`.
+   - When `USDCAD` Level 2 triggered, `CalculateLotSize()` saw `isGridActive == true` with `RawNextGridLot == 0.0`, fell through into Standard Non-Grid CASE 4 with `stopLoss == 0`, logged `ERROR: Fixed Money Risk requires a valid StopLoss > 0. Reverting to FixedLot.`, and proposed `0.01` lots (`risk=0.71–0.73`), causing Slave `lot_calc_failed` rejections and 2-minute cooldown loops.
+2. **Per-Tick Grid Trigger Log Spam During Cooldown/Blocks**:
+   - `CheckGridOnTick()` logged `📈 Grid entry triggered` / `- Level:` / `[CONSERVATIVE]` and called `OpenTrade()` on every tick without checking active hedge/hard blocks or bridge pending/lock/stop states.
+3. **Silent Basket-Router Rejections (`EURGBP_v3`)**:
+   - `ResolveBasketIndexForSignal()` returned `-1` without logging when `activeCount >= maxBaskets` or `!BasketDirectionAllowed()`.
+
+### Changes Implemented
+1. **`MultiBotPro_GridZone_Positions.mqh` (CRLF no-BOM preserved)**:
+   - Added forward declaration `void AdoptOpenBasketIdForChartSymbol(const int symbolIndex, const bool adoptPositions = true);`.
+   - Called `AdoptOpenBasketIdForChartSymbol(symbolIndex, false)` at the start of `AdoptExistingPositionsOnStartup()` before `BasketRuntimeIdForIndex(symbolIndex)`.
+   - Updated `AdoptOpenBasketIdForChartSymbol()` so a runtime reattachment (`adoptPositions = true`) immediately invokes `AdoptExistingPositionsOnStartup(symbolIndex)` to restore `RawNextGridLot`, `GridSequenceDepth`, `GridBasketBaseLot`, and `GridEntries`.
+2. **`MultiBotPro_Risk.mqh` (CRLF + UTF-8 BOM preserved)**:
+   - Added defensive `RawNextGridLot` recovery in `CalculateLotSize()` when `isGridActive && RawNextGridLot <= 0.0`, reconstructing the next grid lot from the live basket's newest/base position volume × `GridStakeMultiplier` (clamped by `GridMaxStake`).
+3. **`MultiBotPro_GridZone_Analysis.mqh` (CRLF no-BOM preserved)**:
+   - Gated `CheckGridOnTick()` before `📈 Grid entry triggered` / `OpenTrade()` when `IsHedgeBlocked()`, `IsSymbolHedgeBlocked()`, `G_Cache_IsHardBlock`, `G_BridgePending.active || G_BridgePending.approved`, `IsBridgeChannelLockActive()`, or `_STOP_FLAG` is active, with 30-second per-(symbol, reason) throttled `[Grid] <sym> Level <N> held: <reason>` logging.
+4. **`MultiBotPro_Helpers.mqh` (CRLF no-BOM preserved)**:
+   - Added 30-second throttled `[Basket]` rejection logs in `ResolveBasketIndexForSignal()` for `activeCount >= maxBaskets` and `!BasketDirectionAllowed()`.
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_grid_reattach_lot_fix_20261216\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_grid_reattach_lot_fix_20261216\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_grid_reattach_lot_fix.log` / `build\logs\compile_current.log`): `Result: 0 errors, 0 warnings` (`120754 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`).
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,348,904` bytes | SHA256 `25CEB44218B6D4BEA4240085B066B55D3335D9BF487C815BFA40887654F9B3FE`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,824,667` bytes | SHA256 `06E9390ED679F6006AC87840850AAB0F7BBCD665E0706F449F7FF4018006254C`
+
+
+
+---
+
+## 2026-12-17 (Batch 8) — Stack Pyramiding Progression Fix & Cross-Chart Trailing Audit
+
+### Root Causes Diagnosed
+1. **Stack Pyramiding State Wipes & Collisions (Grid/Zone Phase 2 & Multi-Basket)**:
+   - `RawNextStackLot` was only stored on `SymbolData` (lost on basket state switches via `MirrorBasketStateToSymbol`), not in `SBasketState`.
+   - `AdoptOpenBasketIdForChartSymbol()` lacked an `IsPrimaryBasket` guard and an already-owned `BasketId` exclusion check, allowing basket slots to collide or re-attach repeatedly (e.g., `B#9` -> `B#10`) and re-run `TransitionToGridPhase2()` multiple times per basket (observed in `20261217.log` for `AUDNZD B#6`, `B#7`, `B#8` and `USDCAD B#3`), wiping `GridStackLevels = 0`, `LastStackLot = 0.0`, `LastStackMult = 1.0`, and resetting `GridTrailUpdates = 0`.
+   - Neither `OpenGridStackTrade()` nor `OpenStackTrade()` fell back to live open broker `Stack` positions when in-memory stack state lagged or restarted, causing subsequent stacks to size as Level 1 (`base * StackInitial`) instead of compounding `(1 + StackBoost)`.
+2. **Trailing Bugs Across Modes & Chart Types**:
+   - **Normal mode `ProfitMoveCounter` never incremented in `ManageTrailingStop()`**: Unlike `ApplyPendingTrail()`, `ManageTrailingStop()` incremented `NonGridStack.Counter++` but never incremented `NonGridStack.ProfitMoveCounter` when `newSL` was locked in profit, blocking Normal-mode stacking and compounding.
+   - **Normal mode `TRAIL_BOX` lock buffer & freeze level**: When `TrailType == TRAIL_BOX` with `LockTrail != LOCK_TRAIL_NONE`, `ManageTrailingStop()` left `atrValue = 0.0` (so `trailDist` fell back to `minStopDist`) and omitted `SYMBOL_TRADE_FREEZE_LEVEL` + 2-point safety padding.
+   - **`CheckGridTrailingConditions()` missing `TRAIL_POINTS`**: Grid/Zone Phase 2 only implemented `TRAIL_BOX` and `TRAIL_ATR`; selecting `TRAIL_POINTS` fell through without trailing.
+   - **SELL basket `ApplyPendingTrail()` monotonic guard with `InpEnableMultiBaskets = false`**: `OpenTrade()` only assigned `BasketDirection` inside `if(InpEnableMultiBaskets ...)`, leaving SELL baskets with default `POSITION_TYPE_BUY` when multi-baskets was off and causing `ApplyPendingTrail()` to reject valid SELL stop tightening.
+   - **Non-Renko synthetic/external chart trailing (`HEIKEN_ASHI`, `CUSTOM_TIME`, external custom feeds)**: `MultiBotPro.mq5` bar-change detection (`barTf`) and `MultiBotPro_Indicators.mqh` (`UpdateBoxLevels()`, `RefreshCurrentChartBoxLines()`, `GridATRTimeframe()`) used `PERIOD_CURRENT` / `ChartPeriod(0)` or `baseSymbol != _Symbol` heuristics instead of `GetManagedSeriesTimeframe(symbolIndex)`, so `TRAIL_BOX` / `TRAIL_ATR` could read the wrong timeframe on synthetic charts or when the host chart period differed from `PERIOD_M1`. Basket clones also did not inherit ready ATR snapshots from the primary basket in `SyncSharedSymbolRuntimeToBasketClones()`.
+
+### Changes Implemented
+1. **`MultiBotPro_Defines.mqh` (CRLF no-BOM preserved) & `MultiBotPro_GridZone_State.mqh` (CRLF + UTF-8 BOM preserved)**:
+   - Added `RawNextStackLot` to `SBasketState` (zero-initialized in constructor) and mirrored it bidirectionally in `MirrorBasketStateToSymbol()` and `MirrorSymbolToBasketState()`.
+2. **`MultiBotPro_GridZone_Positions.mqh` (CRLF no-BOM preserved)**:
+   - Restored `basketState.RawNextStackLot` in `AdoptExistingPositionsOnStartup()` (Grid & Zone branches).
+   - Updated `OpenTrade()` so `BasketDirection` is set at basket start even when `InpEnableMultiBaskets == false`.
+   - Guarded `AdoptOpenBasketIdForChartSymbol()` with `!SymbolData[symbolIndex].IsPrimaryBasket` and skipped `basketId`s already actively owned by another `SymbolData` slot for the same base symbol.
+3. **`MultiBotPro_GridZone_Recovery.mqh` (CRLF no-BOM preserved)**:
+   - Added re-entry guard `if(basketState.GridPhase2Active && !basketState.GridProtectionPending) return;` at the top of `TransitionToGridPhase2()`.
+   - Counted existing live `Stack` positions inside `TransitionToGridPhase2()` and preserved stack progression state if live stack legs already exist (or cleanly zeroed both `basketState` and `SymbolData` when none exist).
+4. **`MultiBotPro_GridZone_Analysis.mqh` (CRLF no-BOM preserved)**:
+   - Added `bs.RawNextStackLot = 0.0;` in `ResetGridTracking()`.
+   - Added live broker `Stack` position volume fallback in `OpenStackTrade()` (Normal mode) and `OpenGridStackTrade()` (Grid/Zone Phase 2), persisting `RawNextStackLot` and `LastUsedStackRawLot` across fills and `SBasketState`.
+   - Added the missing `TRAIL_POINTS` branch to `CheckGridTrailingConditions()`.
+   - Moved the live position volume/direction scan ahead of the monotonic SL regression check in `ApplyPendingTrail()` and derived `buyBasket` from live net volume (falling back to `BasketDirection` when flat).
+   - Updated `ManageTrailingStop()` to fetch ATR when `TrailType == TRAIL_BOX && LockTrail != LOCK_TRAIL_NONE`, pad `minStopDist` using `MathMax(stopLevel, freezeLevel) + 2`, verify `TRADE_RETCODE_DONE || TRADE_RETCODE_NO_CHANGES`, and increment `NonGridStack.ProfitMoveCounter` on profitable SL updates.
+5. **`MultiBotPro.mq5` & `MultiBotPro_Indicators.mqh` (CRLF no-BOM preserved)**:
+   - Switched bar-detection timeframe in `Master_OnTick()` (`MultiBotPro.mq5:7995`), `UpdateBoxLevels()`, `RefreshCurrentChartBoxLines()`, and `GridATRTimeframe()` (`MultiBotPro_Indicators.mqh`) to `GetManagedSeriesTimeframe(symbolIndex)` so `MBP_DATA_LIVE`, `MBP_DATA_RENKO_V3`, `MBP_DATA_HEIKEN_ASHI`, `MBP_DATA_CUSTOM_TIME`, and external custom charts consistently use their true analysis series timeframe.
+   - Mirrored ready `ATR_Closed*` and `BaseATR_Closed*` snapshots from primary to basket clones inside `SyncSharedSymbolRuntimeToBasketClones()`.
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_stack_pyramid_and_trail_fix_20261217\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_stack_pyramid_and_trail_fix_20261217\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_stack_pyramid_and_trail_fix.log` / `build\logs\compile_current.log`): `Result: 0 errors, 0 warnings` (`97799 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`); Inno Setup compiled in `35.547 sec`.
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,351,244` bytes | SHA256 `41E677D577CC0503500CEDDBEA0024A31098296BF196E2202B4F33712785626C`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,825,139` bytes | SHA256 `76265DAEA65F49B37E3B24F901FC9730EB0784C370586A1CD6458522722C2700`
+
+
+
+---
+
+## 2026-12-17 (Batch 9) — Master-Slave Equity Sync, Reset Rebaselining, Daily Rollover, Live Slave PnL Sizing & IPC SQLite Throttling
+
+### Root Causes Diagnosed
+1. **`Master Reset` Reset Slave Equity Without Rebaselining Master (`MultiBotPro.mq5`)**:
+   - `FinishAsyncControlJob()` (`MBP_CONTROL_JOB_RESET`) bumped `CurrentResetID` (causing Slave to reset `g_SlaveStartEquity`) but left `MasterStartEquity`, `m_day_start_equity`, and SmartHedge adjustments unchanged, producing a false `progressGap` that skewed Slave lot sizing.
+2. **Stale Round-Tripped `slave_pnl` Used in `Slave_CalculateRobustLots()` (`MultiBotPro_SlaveRuntime.mqh`)**:
+   - `Slave_CheckProposals()` and `Slave_ProcessSignal()` passed Master's `state_master.slave_pnl` snapshot directly into `Slave_CalculateRobustLots()` instead of Slave's live `AccountEquity - g_SlaveStartEquity`.
+3. **Missing Runtime 5 PM NY Rollover (`MultiBotPro.mq5`)**:
+   - `m_day_start_equity` was only computed during `Master_OnInit()`, never rolled forward at 5 PM NY at runtime.
+4. **Incomplete SmartHedge Reset & Slave Double-Reset (`MultiBotPro.mq5` & `MultiBotPro_SlaveRuntime.mqh`)**:
+   - `MasterApplyCounterResetFromSlave()` did not rebaseline SmartHedge closed adjustments or open protected-trade baselines.
+   - Clicking Reset on Slave reset `g_SlaveStartEquity` on click, then reset it a second time when Master published the acknowledged `reset_id`.
+5. **250ms `state_slave` SQLite Bloat & Hysteresis (`MultiBotPro_SlaveRuntime.mqh`)**:
+   - `Slave_WriteRuntimeState()` inserted into `state_slave` every `250ms` (bloating `MultiBotPro_v3_IPC_HEDGE_A.db` to `561,385,472` bytes / `945,357` rows), and `Slave_LoadLatestMasterState()` used a 3-second hysteresis before switching to a fresher heartbeat source.
+
+### Changes Implemented
+1. **`MultiBotPro.mq5` (CRLF no-BOM preserved)**:
+   - Added `SmartHedge_RebaselineAllBaselines()` and invoked it inside `MasterApplyCounterResetFromSlave()` along with persisting `_MasterDayOfYear` and forcing `MasterPublishBridgeState(true)`.
+   - Rebaselined `MasterStartEquity`, `m_day_start_equity`, `m_daily_stop_hit`, `m_total_stop_hit`, SmartHedge state (`SmartHedge_ResetAll()`), `_MasterStartEq`/`_MasterDayEq`/`_MasterDayOfYear`, and forced `MasterPublishBridgeState(true)` in `FinishAsyncControlJob()` (`MBP_CONTROL_JOB_RESET`).
+   - Added `MasterCheckDailyEquityRollover()` (invoked every `15s` in `Master_OnTimer()`) to roll `m_day_start_equity`, daily stop/counters, and SmartHedge daily baselines at 5 PM NY and immediately publish `HedgeState`.
+   - Added `const bool forcePublish = false` parameter to `MasterPublishBridgeState()`.
+2. **`MultiBotPro_SlaveRuntime.mqh` (CRLF no-BOM preserved)**:
+   - Added `Slave_GetLivePnL()` and ensured `Slave_CheckProposals()`, `Slave_ProcessSignal()`, `Slave_CalculateRobustLots()`, and `Slave_OnTimer()` always evaluate live `AccountEquity - g_SlaveStartEquity` rather than Master's stale round-tripped `slave_pnl`.
+   - Added single-reset acknowledgement guard (`g_SlaveResetPendingAck` / `g_SlaveResetPendingAtMs`) in `Slave_OnTimer()` so clicking Reset on Slave does not re-overwrite `g_SlaveStartEquity` when Master publishes the matching `reset_id`.
+   - Updated `Slave_LoadLatestMasterState()` to select whichever of SQLite vs file state has the newer `last_heartbeat` immediately.
+   - Added `const bool forceWrite = false` parameter to `Slave_WriteRuntimeState()`, throttling SQLite `state_slave` inserts to `5000ms` and `HedgeSlave_<channel>.bin` writes to `500ms` (with immediate flush on reset).
+
+### Verification & Build Outputs
+- **Backup & Revert**: `backups\pre_bridge_equity_sync_fix_20261217\` (`manifest_sha256.txt` + syntax-validated `revert.ps1`).
+- **Revert command**: `powershell -ExecutionPolicy Bypass -File backups\pre_bridge_equity_sync_fix_20261217\revert.ps1`
+- **Untouched Invariants Verified**:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` & `MultiBotPro_HedgeBridge.mqh`: `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`
+- **MetaEditor Compile** (`compile_bridge_equity_sync_fix.log` / `build\logs\compile_current.log`): `Result: 0 errors, 0 warnings` (`154586 ms`).
+- **`scripts\check.ps1`**: `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- **`scripts\build.ps1 -SkipMql -SkipDll`**: Succeeded (`Build wrapper complete.`); Inno Setup compiled in `51.406 sec`.
+- **Artifacts**:
+  - `MultiBotPro.ex5` & `PackageStage\E\SynaptixPrime.ex5`: `1,354,914` bytes | SHA256 `1A33830D87B7A1D962FDF498827616832E3F6E8354079FC0D1222D6DB8089F5E`
+  - `Output\Synaptix_Prime_Setup.exe`: `54,833,074` bytes | SHA256 `39401AB63584B419EDE9AD146C889188035E4887B86C7732069C93CC93EA4C82`
+
+
+---
+
+## Batch 10 (2026-12-17): Prune Rules, Prune Bank & Critical Bank Fixes
+
+### Backup & Revert
+- Backup folder: `backups\pre_prune_bank_audit_fix_20261217\`
+- Manifest: `backups\pre_prune_bank_audit_fix_20261217\manifest_sha256.txt`
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_prune_bank_audit_fix_20261217\revert.ps1`
+
+### Root Causes Fixed
+1. **Double/Triple Counting & Winning-Basket Critical Pollution (`OnTradeTransaction` + `ProcessClosedSequence` + `ReconcileSequenceFromHistory`):**
+   - Removed per-leg Grid/Zone/Stack bank mutation from `OnTradeTransaction` ([MultiBotPro.mq5](MultiBotPro.mq5)) and delegated `ProcessClosedSequence()` to `ReconcileSequenceFromHistory()` ([MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh)) with a closed-position ID ring (`MBP_MarkPositionBankAccounted` / `MBP_IsPositionBankAccounted`), `LastBankReconcileDeal` high-watermark, and basket comment filtering via `DEAL_ENTRY_IN` (`IsPositionInBasket`).
+2. **Phantom Debt Inflation (`CurrentRecoveryPortion` refunded when never deducted):**
+   - Removed `AccumulatedPruningLoss += CurrentRecoveryPortion` on failed cycles in both `ReconcileSequenceFromHistory` and `ProcessClosedSequence`.
+3. **Critical Bank -> Prune Bank Merge Stranded Outside Phase 2:**
+   - Added `MBP_PromoteCriticalBankIfReady()` and unified `MBP_ApplyClosedSequenceToBanks()`, automatically promoting `AccumulatedCriticalLoss` into `AccumulatedPruningLoss` whenever `AccumulatedPruningLoss < $1.00` after profit repayment in Normal, Grid, Zone (`ZoneCloseOnTP`), and Phase 2 broker-close paths.
+4. **Zone Hard Pruning Orphan Trade & Skipped Loss:**
+   - Updated `ManageZonePruning()` with `bool &outHardPruned` ([MultiBotPro_GridZone_Recovery.mqh](MultiBotPro_GridZone_Recovery.mqh)) so `CheckZoneRecovery()` returns immediately instead of opening an orphan hedge leg, and updated `ResetGridTracking()` to reconcile when `ZoneActive || ZoneSeqCount > 0`.
+5. **Zone `ZoneCloseOnTP` & Phase 2 Double Deduction / Duplicate Reset:**
+   - Guarded `CloseAllGridPositions()` return values and removed duplicate post-close deductions and redundant `ResetGridTracking()`/`ProcessClosedSequence()` calls.
+6. **Non-Blocking Close Reconciliation Skip & Grid Level 3+ Target Wipe:**
+   - Removed `skipReconciliation = !allowBlockingWait` in `CloseAllGridPositions()`, using bounded 50ms history polling (only when blocking allowed) or immediate pre-close `basketNetProfit` fallback.
+   - Preserved `basketState.CurrentRecoveryPortion` in `CheckNewGridLevel()` across Level 3+.
+   - Extracted Grid Soft/Hard pruning into `MBP_ExecuteGridPruningIfNeeded()` invoked post-fill in `OpenTrade()` ([MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh)), fixing `oldestTime` selection, Bridge async timing, ledger events, and slave close queuing.
+7. **Normal Mode Reconciliation, Margin Rescue, Account-Limit Wipes & Persistence:**
+   - Moved `ReconcileNormalTrade()` to the entry of `CheckEntrySignals()` ([MultiBotPro_TradeEntry.mqh](MultiBotPro_TradeEntry.mqh)) using `HistorySelectByPosition(ticket)` and incrementing `RecoveryIteration++` on partial profit repayment.
+   - Gated Margin Rescue bank additions by `UsePruningRecovery` + `SaveBankState()` + `AppendDebtLedgerEvent()`.
+   - Replaced partial GV deletes with `WipeBankState()` in [MultiBotPro_Risk.mqh](MultiBotPro_Risk.mqh) and keyed GVs by base symbol with clone synchronization so inactive clones never overwrite primary debt GVs.
+
+### Verification
+- Compile (`compile_prune_bank_audit_fix.log`): `Result: 0 errors, 0 warnings, 91401 ms elapsed, cpu='X64 Regular'`
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- `MultiBotPro.ex5`: `1,363,194` bytes | SHA256 `665B995A8C89D07E25A861B664EFB1CF61034E5AE13ABD2B07D1470A09EE021D`
+
+---
+
+## Batch 11 (2026-12-17): Synaptix Resource Governor (Phases 1, 2 & 3)
+
+### Backup & Revert
+- Backup folder: `backups\pre_resource_governor_20261217\`
+- Manifest: `backups\pre_resource_governor_20261217\manifest_sha256.txt`
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_resource_governor_20261217\revert.ps1`
+
+### Architecture & Files Implemented
+1. **Native C++ Resource Governor (`SynaptixGovernor\SynaptixGovernor.cpp` -> `SynaptixGovernor.dll`) & Build Script (`SynaptixGovernor\build_governor.ps1`):**
+   - Shared-memory control plane (`Local\SynaptixGovernor_<instanceTag>`) with `pressureState` (`GREEN=0`, `YELLOW=1`, `ORANGE=2`, `RED=3`), `cpuPct`, `ramPct`, `mt5WorkingSetMB`, `ioQueueDepth`, `uiPriorityUntilMs`, `safetyPriorityUntilMs`, `shadowMasterThrottlePct`, `activeFrameBudgetUs`, `manualMode`, and 32 chart telemetry slots.
+   - Real Win32 telemetry thread (`200ms` cadence) sampling `GetSystemTimes`, `GlobalMemoryStatusEx`, `GetProcessMemoryInfo`, and active MT5 chart handler latencies with hysteretic step-down (`3` calm samples) and immediate step-up.
+   - Atomic `governor_state.json` publication on state/throttle changes, async latest-wins coalesced writer (`SRG_QueueCoalescedWriteW`) + bounded append queue (`SRG_QueueAsyncAppendW`), and Windows Job Object (`JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` + `JOB_OBJECT_LIMIT_PROCESS_MEMORY` + priority class) governance for `ShadowMaster.exe`.
+   - Built via MinGW-w64 `g++ -O2 -std=c++17 -shared -static -static-libgcc -static-libstdc++`; `objdump -p` verified only `KERNEL32.dll` and Windows UCRT `api-ms-win-crt-*` imports (zero external `libstdc++`/`libgcc`/`winpthread` DLL dependencies).
+   - Python `ctypes` unit tests verified `SRG_InitW`, real OS telemetry (`[3, 90, 80, 13, ...]`), `SRG_RaisePriorityLease` `RED` transition, atomic latest-wins coalesced writes, `SRG_QueueAsyncAppendW`, `governor_state.json`, `SRG_GovernShadowMasterW`, and clean `SRG_Shutdown`.
+2. **MQL5 Cooperative Priority Scheduler (`MultiBotPro_Scheduler.mqh` + `MultiBotPro_Defines.mqh` + runtime wiring):**
+   - Added guarded `#import "SynaptixGovernor.dll"` in `MultiBotPro_Defines.mqh` and pure-MQL5 fallback telemetry when DLL imports are disabled.
+   - Added P0–P5 tiers (`MBP_PRIO_P0_REALTIME`..`MBP_PRIO_P5_BACKGROUND`), 64-slot coalescing ring, dynamic open-trade priority boost, anti-starvation aging, microsecond frame budgets (`MBP_Sched_BeginFrame`/`MBP_Sched_EndFrame`), and input group `=== 15. Resource Governor & Task Priority ===` in [MultiBotPro.mq5](MultiBotPro.mq5).
+   - Wired across `OnInit`/`OnDeinit`/`OnTimer`/`OnTick`/`OnChartEvent` ([MultiBotPro.mq5](MultiBotPro.mq5)), Coordinator cycle & external governance ([MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh)), Renko/Synthetic batch & pump budgets ([MultiBotPro_MasterRuntime.mqh](MultiBotPro_MasterRuntime.mqh)), and compact dirty-checked `GOV:...` status badge on `Dash_Time` ([MultiBotPro_Dashboard.mqh](MultiBotPro_Dashboard.mqh)).
+3. **ShadowMaster Cooperative Hook & Installer Packaging:**
+   - Added `read_governor_throttle()` and `apply_governor_yield()` in [PythonApp\ShadowMaster.py](PythonApp/ShadowMaster.py) inside `optimize_symbol` (`done % 50 == 0`).
+   - Updated [build_installer.ps1](build_installer.ps1) to stage `SynaptixGovernor.dll` into `PackageStage\L\SynaptixGovernor.dll`.
+
+### Verification & Final Artifact Hashes
+- `python -m py_compile PythonApp\ShadowMaster.py`: exit code `0`
+- MQL5 compile (`compile_resource_governor.log`): `Result: 0 errors, 0 warnings, 145633 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82...`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191...`, `hedgeBridge.mqh` / `MultiBotPro_HedgeBridge.mqh` = `0633ACE9...`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Installer build complete` (`109.046 sec`)
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,371,900` bytes | SHA256 `1D9BC5E2AAA8B73D2E334F876522037B635DC6F9B646BE294C63326992A1142F`
+- `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll` == `..\..\Libraries\SynaptixGovernor.dll`: `688,436` bytes | SHA256 `62050A349ADBD47B7FCCAD24439E839D10952C5B9B1A1D2B610F16FD64F420F9`
+- `Output\Synaptix_Prime_Setup.exe`: `54,929,304` bytes | SHA256 `EABB2FC1C3204DEEBC380798AA1DF9B6D0AE5128627BB8A2641527B95ABE0121`
+
+---
+
+## Batch 12 (2026-12-17): Synaptix Resource Governor v2 (All 5 Upgrades)
+
+### Backup & Revert
+- Backup folder: `backups\pre_resource_governor_v2_20261217\`
+- Manifest: `backups\pre_resource_governor_v2_20261217\manifest_sha256.txt`
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_resource_governor_v2_20261217\revert.ps1`
+
+### Upgrades Implemented
+1. **Configurable VPS Pressure Thresholds (`SRG_ConfigureThresholds`):**
+   - Added configurable `YELLOW`/`ORANGE`/`RED` CPU & RAM thresholds in [SynaptixGovernor\SynaptixGovernor.cpp](SynaptixGovernor/SynaptixGovernor.cpp) (defaults tuned to `65/82/94` CPU% and `78/88/95` RAM%) and exposed them under `=== 15. Resource Governor & Task Priority ===` in [MultiBotPro.mq5](MultiBotPro.mq5).
+2. **Async File I/O Offloading & Idle-Only SQLite Maintenance:**
+   - Routed non-forced `ShadowMaster_WriteRuntimeConfig` ([MultiBotPro.mq5](MultiBotPro.mq5)) through `MBP_Gov_QueueCoalescedFileWrite()` (`SRG_QueueCoalescedWriteW`) and `AppendDebtLedgerEvent` ([MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh)) through `MBP_Gov_QueueAsyncFileAppend()` (`SRG_QueueAsyncAppendW`).
+   - Added `MBP_Gov_RunIdleSqliteMaintenance()` in [MultiBotPro_Scheduler.mqh](MultiBotPro_Scheduler.mqh) invoked from `PerformMaintenance` ([MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh)) every 15 minutes strictly while `GREEN` and idle (trims `state_slave`/`state_master` to latest 50 rows and runs `PRAGMA wal_checkpoint(PASSIVE)`).
+3. **Dynamic Risk-First Per-Symbol Urgency Ordering (`MBP_Sched_BuildUrgencyOrder`):**
+   - Replaced fixed round-robin symbol ordering in `Master_OnTick()` ([MultiBotPro.mq5](MultiBotPro.mq5)) with risk-first urgency tiers (`3`: Grid>=2/Zone/Phase2/Trailing -> `2`: active open position -> `1`: pending new bar -> `0`: rotated flat symbols), guaranteeing all open-risk symbols execute before tick/frame budget breaks.
+4. **Interactive `AUTO / ECO / TURBO` Settings Button & Slow-Chart Isolation:**
+   - Added `SRG_IsChartDegraded()` per-chart slow-streak isolation in [SynaptixGovernor\SynaptixGovernor.cpp](SynaptixGovernor/SynaptixGovernor.cpp) + `MBP_Gov_IsCurrentChartDegraded()` visual shedding in [MultiBotPro.mq5](MultiBotPro.mq5) so one slow worker chart cannot push healthy charts into `RED`.
+   - Added `Btn_Settings_GovMode` (`AUTO` -> `ECO` -> `TURBO` cycle persisted in terminal GV) + live Governor telemetry line inside the Settings panel in [MultiBotPro_Dashboard.mqh](MultiBotPro_Dashboard.mqh), [MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), and [MultiBotPro.mq5](MultiBotPro.mq5).
+5. **Cross-Terminal Master + Slave Coordination (`Local\SynaptixGovernor_Machine`):**
+   - Added machine-wide shared memory `SynaptixMachinePlane` (`SRG_SetCrossTerminalSync`, `SRG_RaiseSlaveExecLease`, and `SRG_GetTelemetry` slot 9) in [SynaptixGovernor\SynaptixGovernor.cpp](SynaptixGovernor/SynaptixGovernor.cpp), triggered inside `Slave_ProcessSignal()` and `Slave_CheckProposals()` ([MultiBotPro_SlaveRuntime.mqh](MultiBotPro_SlaveRuntime.mqh)) to preempt `ShadowMaster` and Master background maintenance during Slave trade executions.
+
+### Verification & Final Artifact Hashes
+- `SynaptixGovernor.dll`: `690,833` bytes | SHA256 `5C575C9C37BF3B5E99F9F17AE32E3D19A5E9C16DCD44EB970BC16B7C3672992E` (`KERNEL32.dll` + UCRT only; `ALL SRG V2 DLL TESTS PASSED`)
+- MQL5 compile (`compile_resource_governor_v2.log`): `Result: 0 errors, 0 warnings, 95387 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82...`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191...`, `hedgeBridge.mqh` / `MultiBotPro_HedgeBridge.mqh` = `0633ACE9...`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Installer build complete` (`30.469 sec`)
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,385,464` bytes | SHA256 `FE2002EC14AF89A85CC32BF83CB1D45A29B077A0BFD70751CF74B794E17E449A`
+- `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll` == `..\..\Libraries\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `5C575C9C37BF3B5E99F9F17AE32E3D19A5E9C16DCD44EB970BC16B7C3672992E`
+- `Output\Synaptix_Prime_Setup.exe`: `54,944,803` bytes | SHA256 `E05DD575848CEADF3BE95C98049983874BDFFD5B643464F4065D40E5B710BC4A`
+
+---
+
+## Batch 13 (2026-12-18): Coordinator Reclaim / Fast OnDeinit & Trailing/Stacking Fixes Across All Modes
+
+### Backup & Revert
+- Backup folder: `backups\pre_coord_reclaim_deinit_fix_20261218\`
+- Manifest: `backups\pre_coord_reclaim_deinit_fix_20261218\manifest_sha256.txt` (`MultiBotPro.mq5`, `SynaptixGovernor\SynaptixGovernor.cpp`, `MultiBotPro_GridZone_Recovery.mqh`, `MultiBotPro_GridZone_Analysis.mqh`, `MultiBotPro_GridZone_Positions.mqh`, `MultiBotPro_Helpers.mqh`)
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_coord_reclaim_deinit_fix_20261218\revert.ps1` (AST-validated cleanly)
+
+### Root Cause of Multi-Panel / Multi-Coordinator Logs
+1. During Coordinator removal, `Master_OnDeinit()` called sequential blocking `ChartApplyTemplate()` (~2.4 s each across adopted external charts), hitting MT5's 3-second `OnDeinit` watchdog and triggering `Abnormal termination`. Leftover charts (`AUDNZD_V3`, `CHFJPY_V3`, `EURGBP_V3`) retained `SynaptixPrime` with no worker assignment.
+2. On restart, `ResolveRuntimeRoleForCurrentChart()` saw the Coordinator lease already held and fell back to `MBP_RUNTIME_LEGACY` (`role=DIRECT`) on those charts, causing every leftover chart to display full master panels and independently trade all 4 symbols in triplicate.
+3. Simultaneously, `MBP_FindOpenExternalCustomChart()` treated our own attached `SynaptixPrime` EA on those charts as a foreign EA, stalling Coordinator `OnTimer()` (`workers=2454-3640ms`).
+
+### Changes Implemented
+1. **Coordinator Reclaim, Self-Demotion & Fast Parallel `OnDeinit` ([MultiBotPro.mq5](MultiBotPro.mq5), [SynaptixGovernor\SynaptixGovernor.cpp](SynaptixGovernor/SynaptixGovernor.cpp)):**
+   - Added `G_AbortDuplicateDirectBoot`, `G_WorkerBootMs`, `MBP_CoordShutdownGVName()`, and adopted-chart restart guard (`MBP_ReadWorkerRestoreTemplate(myChartId) != ""`) in `ResolveRuntimeRoleForCurrentChart()` so leftover/adopted charts self-demote to single-symbol `MBP_RUNTIME_WORKER` (and duplicate direct charts detach with `INIT_FAILED`) instead of booting in `role=DIRECT`.
+   - Updated `MBP_FindOpenExternalCustomChart()` (`outHasOwnEA`) & `MasterEnsureRuntimeWorkers()` to reclaim external custom charts already running `SynaptixPrime`/`MultiBotPro` without overwriting pre-adoption backup templates, plus `8000 ms` busy-slot backoff.
+   - Updated `Master_OnDeinit()` to broadcast `MBP_CoordShutdownGVName()` and cap `ChartClose` at `1200 ms` while adopted workers restore their own pre-adoption templates in parallel (`MBP_WorkerShouldStopForMissingCoordinator()`).
+   - Added early `g_stopWorker` exit guards in `UpdateTelemetrySample()` (`SynaptixGovernor\SynaptixGovernor.cpp`) for sub-millisecond `SRG_Shutdown()` and wrapped `..\..\Libraries\SynaptixGovernor.dll` deployment in `SynaptixGovernor\build_governor.ps1` with a locked-file warning fallback when MT5 is running.
+2. **Trailing & Stacking Fixes Across Normal, Grid & Zone Recovery Modes:**
+   - **TS-1 ([MultiBotPro_GridZone_Recovery.mqh](MultiBotPro_GridZone_Recovery.mqh)):** Fixed inverted `ManageGridPhase2()` entry guard (`if(!basketState.GridPhase2Active || basketState.GridProtectionPending) return;`) which previously blocked Phase 2 trailing, stacking, broker SL updates, and active hard-close monitoring on both Grid and Zone Phase 2 baskets.
+   - **TS-1b ([MultiBotPro.mq5](MultiBotPro.mq5)):** Eliminated duplicate per-tick `ApplyPendingTrail()` / `CheckStackTradesOnTick()` execution in `Master_OnTick()` when `GridPhase2Active` is already handled inside `ManageAllPositionsOnTick()` -> `ManageGridPhase2()`.
+   - **TS-2 ([MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh)):** Updated `CheckLastTradeLockedInProfit()` to use `IsAnyBotTrade()`, millisecond `POSITION_TIME_MSC`, and proper Normal vs Basket comment classification (`!isGridOrZone` for Normal Master + Normal Stack vs `(isGridOrZone || isAnyStack)` for Basket).
+   - **TS-3 ([MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh)):** Added `CountLiveNormalStacks()` so Normal-mode `UseProgressiveStackTrail` scales tighten steps accurately for `TRAIL_ATR` and `EffectiveTrailBoxLookback()`, and queued pending retry in `ManageTrailingStop()` when `ApplyMasterSLToStacks()` fails to confirm all stack SLs.
+   - **TS-4 & TS-5 ([MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh), [MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh)):** Extended `ApplyPendingTrail()` monotonic stop-loss guard to `RISK_MODE_ZONE_RECOVERY`, anchored Zone Phase 2 `inProfit` evaluation to `GridTPHitPrice`, added Zone Phase 2 & Normal startup SL/TP adoption recovery (and Phase 2 `ProfitMoveCounter` initialization) in `AdoptExistingPositionsOnStartup()`.
+   - **TS-6 ([MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh)):** Required `UseStackMinSpacing && StackMinSpacingATR > 0.0` (`useSpacingCadence`) in `CheckStackTradesOnTick()`.
+   - **TS-7 ([MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh)):** Added `minStopDist` & `GridTPHitPrice` non-regression enforcement in `CheckGridTrailingConditions()`, added missing `SendBridgeSignal()` on Grid/Zone Phase 2 stack opens in `OpenGridStackTrade()`, and stopped decrementing `NonGridStack.Counter` on failed `OpenStackTrade()`.
+   - **TS-8 & TS-9 & TS-10 ([MultiBotPro_GridZone_Recovery.mqh](MultiBotPro_GridZone_Recovery.mqh), [MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh)):** Preserved/reset `GridStack.ProfitMoveCounter` and `LastOpenedProfitMove` during `TransitionToGridPhase2()`, respected `ZoneCloseOnTP` inside `TransitionToGridPhase2()`, guarded `ZoneActive` cleanup on `basketState.GridPhase2Active`, and prevented `UpdatePositionTracking()` from re-enabling `ZoneActive` during Phase 2.
+
+### Verification & Final Artifact Hashes
+- `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523` (`KERNEL32.dll` + UCRT only; `..\..\Libraries\SynaptixGovernor.dll` remained locked by live MT5 at `5C575C9C37BF3B5E99F9F17AE32E3D19A5E9C16DCD44EB970BC16B7C3672992E` and is deployed by the installer once MT5 is closed)
+- Python `ctypes` smoke test on `SynaptixGovernor\SynaptixGovernor.dll`: `SRG_InitW= 1`, `SRG_GetTelemetry= 10 pressure= 3`, `SRG_Shutdown_ms=0.90`
+- MQL5 compile (`compile_coord_reclaim_deinit_fix.log`): `Result: 0 errors, 0 warnings, 117852 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`, `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh` = `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (49.500 sec)`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,391,298` bytes | SHA256 `B91977ED55CD4D25061D3DFE3B0143C63F2C556B259A2D62621C800C98698DAF`
+- `Output\Synaptix_Prime_Setup.exe`: `54,946,458` bytes | SHA256 `38CA7F19DD67889A10DA63D6842188BF7D031DBFB38F6D315E39B1BF`
+
+---
+
+## Batch 14 (2026-12-18): Fix Coordinator Not Attaching Workers After Shutdown (`RELOADING` Heartbeat & Empty-Chart Guard)
+
+### Backup & Revert
+- Backup folder: `backups\pre_worker_reload_reattach_fix_20261218\`
+- Manifest: `backups\pre_worker_reload_reattach_fix_20261218\manifest_sha256.txt` (`MultiBotPro.mq5`: `397BADB764802A39BE1C0B3752359F177E4DD1EBBAADAF8DD10F089018DF7756`)
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_worker_reload_reattach_fix_20261218\revert.ps1` (AST-validated cleanly)
+
+### Root Cause From Live Logs (`10:23:07`–`10:23:30`)
+1. On Coordinator removal at `10:23:07`, adopted workers (`AUDNZD_V3`, `CHFJPY_V3`, `EURGBP_V3`, `USDCAD_V3`) restored their pre-adoption templates cleanly, triggering `Master_OnDeinit(reason = 7 [REASON_TEMPLATE])`.
+2. `Master_OnDeinit()` called `MBP_ShouldMarkWorkerReloadingOnDeinit(reason)` without knowing the worker was detaching for shutdown, so all 4 workers wrote `"RELOADING"` heartbeats (15-minute `MBP_WORKER_GRACE_STALE_SEC = 900` TTL).
+3. On Coordinator restart at `10:23:27–10:23:30`, `MBP_FindAssignedWorkerChart()` and `MasterEnsureRuntimeWorkers()` accepted those `"RELOADING"` heartbeats without checking whether an EA was actually attached (`CHART_EXPERT_NAME == ""`), leaving all 4 charts empty with `templateRequired = false`.
+
+### Changes Implemented ([MultiBotPro.mq5](MultiBotPro.mq5))
+1. **Shutdown-Detach State Guard (`G_WorkerDetachingForShutdown`) & Cleanup:**
+   - Added `G_WorkerDetachingForShutdown` (reset inside `ResolveRuntimeRoleForCurrentChart()`), set in `MBP_WorkerShouldStopForMissingCoordinator()` alongside deleting the worker's SQLite status (`V3_DeleteWorkerStatus`) and heartbeat file before calling `MBP_RestoreAdoptedExternalChart()` or `ExpertRemove()`.
+   - Updated `Master_OnDeinit()` (`MBP_ShouldMarkWorkerReloadingOnDeinit(reason) && !G_WorkerDetachingForShutdown && !G_WorkerCoordinatorDegraded`) so detaching workers never write `"RELOADING"`.
+   - Renamed `MBP_CoordShutdownGVName()` to `"MBP_COORD_SHUTDOWN_" + ...` so `WipeAllTerminalGlobalVariables()` preserves it, and deduplicated `signaledCharts[]` inside `Master_OnDeinit()` so it logs unique adopted worker counts (`4` instead of `8`).
+2. **Attached-EA Verification & Immediate Reapply in Worker Discovery:**
+   - Added `MBP_GetCleanChartExpertName(chartId)` and `MBP_ChartHasOwnExpertAttached(chartId)` helpers (reused in `MBP_FindOpenExternalCustomChart()`).
+   - Required `MBP_ChartHasOwnExpertAttached(chartId)` in `MBP_FindProtectedWorkerChartBySymbol()` heartbeat matches, and updated `MBP_FindAssignedWorkerChart()` to discard/delete stale heartbeat files & SQLite rows when the target chart has no own EA attached and is not in active launch grace for this Coordinator.
+   - Updated `MasterEnsureRuntimeWorkers()` so any assigned chart without an attached EA outside launch grace immediately sets `templateRequired = true` (backing up its pre-adoption template first if needed) instead of waiting 5 minutes (`MBP_WORKER_TEMPLATE_RETRY_MS`).
+
+### Verification & Final Artifact Hashes
+- MQL5 compile (`compile_worker_reload_reattach_fix.log`): `Result: 0 errors, 0 warnings, 108864 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`, `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh` = `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (52.125 sec)`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,396,264` bytes | SHA256 `38B26BEBE58BB1D166ED77CAE83AC32E0C87482D24998F2FD509E41DD4377324`
+- `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `54,955,290` bytes | SHA256 `39845500AC3C179A931E14B6D995C375D1858424B151B43096CE6D0BDF6CF428`
+
+---
+
+## Batch 15 (2026-12-18): Shared MA Handle Fix (`NO_DATA`), Coordinator `workers=` CPU Reduction, Dashboard Sync & Cross-Pair `loss/lot=0`
+
+### Backup & Revert
+- Backup folder: `backups\pre_ma_handle_coord_perf_dash_fix_20261218\`
+- Manifest: `backups\pre_ma_handle_coord_perf_dash_fix_20261218\manifest_sha256.txt` (`MultiBotPro.mq5`, `MultiBotPro_Indicators.mqh`, `MultiBotPro_Helpers.mqh`, `MultiBotPro_TradeEntry.mqh`, `MultiBotPro_Dashboard.mqh`, `MultiBotPro_GridZone_Positions.mqh`)
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_ma_handle_coord_perf_dash_fix_20261218\revert.ps1` (AST-validated cleanly)
+
+### Findings From Live Logs & Screenshot (`11:20`–`12:09`)
+- **What worked cleanly:** All 4 single-symbol workers (`AUDNZD_V3`, `CHFJPY_V3`, `EURGBP_V3`, `USDCAD_V3`) attached properly with zero panel duplication; `EURGBP` transitioned B#1 & B#2 to Grid Phase 2 (`11:44:02`, `11:54:28`), opened a level-1 stack trade (`11:53:58`), and paid off its entire Prune Bank (`$2.75 -> $1.70 -> $0.00`, Net `$3.93`); `USDCAD` transitioned to Grid Phase 2 (`11:58:58`); Coordinator reclaimed pinned role across symbol swaps (`11:46:29`, `12:02:11`).
+- **Four issues fixed in Batch 15:**
+  1. **`EURGBP_V3` MA `NO_DATA` after B#1/B#2 clone lifecycle (`11:53:26`+):** Closing/refreshing shared MQL5 indicator handles destroyed MT5's handle ID still referenced by the sibling basket slot (`ERR_INDICATOR_WRONG_HANDLE`), which `== INVALID_HANDLE` never caught.
+  2. **Coordinator `OnTimer` `workers=600–2813ms` (`GOV:RED C:100%`):** `MasterEnsureRuntimeWorkers()` polled every `3000 ms` while healthy, ran `MasterReclaimDeadWorkerRenkoV3Feeds()` + `MBP_CloseInactiveWorkerCharts()` + `ApplyChartStyles()` + duplicate heartbeat reads + `MBP_CloseDuplicateWorkerChartsForChartSymbol()` on every healthy pass.
+  3. **Coordinator Dashboard clipping & stale `BANK`/`CRIT`/`STATUS`:** `"MultiBotPro [MASTER] [COORD]"` clipped against the `[S]` button; `GetDashboardSymbolDebt()` summed stale coordinator `SymbolData[]` debt across clones instead of reading live terminal `MBP_<magic>_<sym>_Prune/Crit` GVs; `ResolveDashboardStatus()` showed `Grid Lvl 1` on Coordinator while workers were already in `Trail Basket` / stacked.
+  4. **`AUDNZD` `Grid start deferred ... loss/lot=0` (`11:30:33`):** `ComputeBridgeRiskMoneyFromStop()` stopped if `SYMBOL_TRADE_TICK_VALUE` returned `<= 0` before checking `SYMBOL_TRADE_TICK_VALUE_LOSS` / `SYMBOL_TRADE_TICK_VALUE_PROFIT`.
+
+### Changes Implemented
+1. **Shared Indicator Handle Safety & Self-Repair ([MultiBotPro_Indicators.mqh](MultiBotPro_Indicators.mqh), [MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh), [MultiBotPro_TradeEntry.mqh](MultiBotPro_TradeEntry.mqh)):**
+   - Added `MBP_IsIndicatorHandleShared(handle, skipIndex)` and guarded `IndicatorRelease()` in `DeinitializeSymbolData()`, `RefreshIndicator_MA1()`, `RefreshIndicator_MA2()`, and `RefreshIndicator_ADX()`.
+   - Added `MBP_EnsureValidMAHandle()` and shared `MBP_CopyMAValuesWithRepair()` handling both `INVALID_HANDLE` and `ERR_INDICATOR_WRONG_HANDLE` across `LogEntryTrace()`, `CheckMABuySignal()`, and `CheckMASellSignal()`.
+   - Updated `CreateBasketClone()` in [MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh) to pass `refreshHandles = true` to `CopyShadowTuningState()`.
+2. **Coordinator `MasterEnsureRuntimeWorkers()` Optimization ([MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Increased healthy ensure cadence to `8000 ms` (`15000 ms` when `MBP_Gov_PressureState() >= MBP_GOV_PRESSURE_ORANGE`), throttled `MasterReclaimDeadWorkerRenkoV3Feeds()` & `MBP_CloseInactiveWorkerCharts()` to `30000 ms` when healthy, restricted `ApplyChartStyles()` & `MBP_CloseDuplicateWorkerChartsForChartSymbol()` to transitions/new assignments, and reused cached healthy target heartbeats.
+3. **Coordinator Dashboard Title, Bank & Status Sync ([MultiBotPro_Dashboard.mqh](MultiBotPro_Dashboard.mqh)):**
+   - Concise non-clipping panel titles (`Synaptix [M-COORD]`, `Synaptix [WORKER]`, `Synaptix [MASTER]`, `Synaptix [SLAVE]`).
+   - Live `MBP_<magic>_<sym>_Prune`/`Crit` GV lookup on Coordinator in `GetDashboardSymbolDebt()` and `MBP_BankOwnerIndex()` deduplication on Workers.
+   - Live `PositionsTotal()` phase/stack detection in `ResolveDashboardStatus()` (`Trail+Stk N`, `Trail Basket`, `Grid Lvl N`, `Trail Zone`, `Zone Seq N`, `Active`).
+4. **Cross-Pair Risk Tick-Value Fallback ([MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh)):**
+   - Added `SYMBOL_TRADE_TICK_VALUE_LOSS` and `SYMBOL_TRADE_TICK_VALUE_PROFIT` fallbacks in `ComputeBridgeRiskMoneyFromStop()`.
+
+### Verification & Final Artifact Hashes
+- MQL5 compile (`compile_ma_handle_coord_perf_dash_fix.log`): `Result: 0 errors, 0 warnings, 230042 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`, `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh` = `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (50.656 sec)`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,398,912` bytes | SHA256 `66E08C76484468EE60AC306E500D5EF816262C6329426A604FC329F416E460E6`
+- `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `54,956,022` bytes | SHA256 `7DB16F51D00093673EB70C72DB4997C9BCCE6ECF04F0CA5F01CDE6BF03DF8DD4`

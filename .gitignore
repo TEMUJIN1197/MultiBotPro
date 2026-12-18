@@ -17,3 +17,7 @@ compile.log
 
 # Python embedded distribution (PyInstaller uses source ShadowMaster.py)
 PythonApp/WinPython/
+
+# Python bytecode cache
+__pycache__/
+*.pyc

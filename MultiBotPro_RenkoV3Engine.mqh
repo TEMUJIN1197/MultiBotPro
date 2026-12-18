@@ -96,7 +96,7 @@ public:
 
    void SetPreviewIntervalMs(const ulong interval_ms)
    {
-      m_preview_interval_ms = (ulong)MathMax(50, MathMin(1000, (long)interval_ms));
+      m_preview_interval_ms = (ulong)MathMax(80, MathMin(1000, (long)interval_ms));
    }
 
    bool Start(const string source, const string output, const string checkpoint,
@@ -225,6 +225,87 @@ public:
 
    bool Ready() const { return m_ready; }
    bool Started() const { return m_initialized; }
+
+   bool ProcessLiveTick(const MqlTick &quote)
+   {
+      if(!m_initialized || !m_ready || m_use_minutes ||
+         !m_feed.IsSyncCoreActive() || !m_feed.IsSynchronized())
+      {
+         Pump();
+         return m_ready;
+      }
+      if(quote.time_msc <= 0 || quote.bid <= 0.0 || quote.ask <= 0.0)
+         return false;
+      if(quote.time_msc < m_last_pumped_quote_msc)
+         return true;
+      if(m_last_pumped_quote_msc == 0 || (quote.time_msc - m_last_pumped_quote_msc) >= 60000)
+      {
+         Pump();
+         return m_ready;
+      }
+      if(quote.time_msc == m_last_pumped_quote_msc &&
+         quote.bid == m_last_pumped_bid &&
+         quote.ask == m_last_pumped_ask)
+         return true;
+
+      const ulong now = GetTickCount64();
+      if(quote.bid != m_last_pumped_bid)
+      {
+         const long size = m_sizing.SizeAt((datetime)(quote.time_msc / 1000));
+         if(size <= 0 || !m_feed.PushLiveQuote(quote, size) || !m_feed.Flush())
+         {
+            Pump();
+            return m_ready;
+         }
+         m_reader.AdvanceLiveCursor(quote.time_msc);
+         m_last_pumped_quote_msc = quote.time_msc;
+         m_last_pumped_bid = quote.bid;
+         m_last_pumped_ask = quote.ask;
+         m_last_sweep_quote_msc = quote.time_msc;
+      }
+      else
+      {
+         m_last_pumped_quote_msc = quote.time_msc;
+         m_last_pumped_ask = quote.ask;
+      }
+
+      const long sequence = m_feed.PublishedBricks();
+      if(sequence <= 0)
+      {
+         MarkUnready();
+         return false;
+      }
+      const bool quote_changed = (quote.time_msc != m_last_preview ||
+                                  quote.bid != m_last_preview_bid ||
+                                  quote.ask != m_last_preview_ask);
+      const bool brick_completed = (sequence != m_announced_sequence);
+      const bool preview_due = (m_last_preview_publish_ms == 0 ||
+                                now < m_last_preview_publish_ms ||
+                                (now - m_last_preview_publish_ms) >= m_preview_interval_ms);
+      if(brick_completed || (quote_changed && preview_due && !MBP_IsTerminalUiPriorityActive()))
+      {
+         if(m_feed.PublishPreview(quote, m_preview))
+         {
+            m_last_preview = quote.time_msc;
+            m_last_preview_bid = quote.bid;
+            m_last_preview_ask = quote.ask;
+            m_last_preview_publish_ms = now;
+         }
+         else
+            ReportWait(m_source, "custom quote publication failed: " + m_feed.LastPublishFailure(), GetLastError());
+      }
+      if(brick_completed)
+      {
+         if(GlobalVariableSet(MBP_RenkoV3CompletedTimeKey(m_output), (double)m_feed.PublishedTime()) != 0 &&
+            GlobalVariableSet(MBP_RenkoV3SequenceKey(m_output), (double)sequence) != 0)
+            m_announced_sequence = sequence;
+      }
+      if(m_announced_sequence == sequence && now - m_last_heartbeat >= 1000 &&
+         GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
+         m_last_heartbeat = now;
+      MaybeSaveCheckpoint(now);
+      return true;
+   }
 
    void Pump()
    {

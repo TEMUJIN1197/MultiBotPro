@@ -1,0 +1,14 @@
+{
+    "name":  "MultiBotPro",
+    "built_at_utc":  "2026-12-16T11:52:46Z",
+    "git_hash":  "9e87a7f",
+    "mql_compile_errors":  null,
+    "mql_compile_warnings":  null,
+    "skipped_mql":  true,
+    "skipped_dll":  true,
+    "skipped_python":  false,
+    "skipped_installer":  false,
+    "bridge_include_active":  "hedgeBridge.mqh",
+    "bridge_canonical_target":  "MultiBotPro_HedgeBridge.mqh",
+    "schema_runtime_truth":  "hedgeBridge.mqh / extras/schema_clean.sql / PythonApp/init_database.py"
+}

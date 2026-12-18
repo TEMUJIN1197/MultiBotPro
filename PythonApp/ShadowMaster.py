@@ -1,4 +1,4 @@
-﻿import json
+import json
 import logging
 import math
 import os
@@ -421,6 +421,8 @@ class ShadowMasterV3:
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._heartbeat_state = "STARTING"
+        self._last_gov_poll = 0.0
+        self._cached_gov_throttle = 100
         self.write_heartbeat("STARTING")
         if nltk and SentimentIntensityAnalyzer:
             try:
@@ -486,6 +488,46 @@ class ShadowMasterV3:
         self._heartbeat_stop.set()
         if self._heartbeat_thread and self._heartbeat_thread.is_alive():
             self._heartbeat_thread.join(timeout=5)
+
+    def read_governor_throttle(self) -> int:
+        now = time.monotonic()
+        if (now - self._last_gov_poll) < 1.0:
+            return self._cached_gov_throttle
+        self._last_gov_poll = now
+        data_dir = self.cfg.get("mt5_data_dir") or os.getcwd()
+        gov_path = os.path.join(data_dir, "governor_state.json")
+        try:
+            if os.path.exists(gov_path):
+                with open(gov_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                updated_age = abs(time.time() * 1000.0 - float(payload.get("updated_ms", 0)))
+                # Fall back to unthrottled if telemetry file isn't fresh or valid
+                pct = int(payload.get("shadow_throttle_pct", 100))
+                self._cached_gov_throttle = max(0, min(100, pct))
+                return self._cached_gov_throttle
+        except Exception:
+            pass
+        self._cached_gov_throttle = 100
+        return 100
+
+    def apply_governor_yield(self) -> None:
+        pct = self.read_governor_throttle()
+        if pct == 0:
+            prev_state = self._heartbeat_state or "RUNNING"
+            waited = 0
+            while pct == 0 and waited < 30:
+                if waited == 0 and prev_state != "THROTTLED":
+                    self.write_heartbeat("THROTTLED")
+                time.sleep(0.5)
+                waited += 1
+                self._last_gov_poll = 0.0
+                pct = self.read_governor_throttle()
+            if self._heartbeat_state == "THROTTLED" and prev_state != "THROTTLED":
+                self.write_heartbeat(prev_state)
+        elif pct <= 15:
+            time.sleep(0.15)
+        elif pct <= 35:
+            time.sleep(0.03)
 
     def fetch_data(self, sym: str, timeframe: int, days: int) -> pd.DataFrame:
         if not mt5.symbol_select(sym, True):
@@ -923,6 +965,8 @@ class ShadowMasterV3:
                             for dl in delta_p:
                                 for gr in grid_p:
                                     done += 1
+                                    if done % 50 == 0:
+                                        self.apply_governor_yield()
                                     if done % 200 == 0:
                                         sys.stdout.write(
                                             f"\r{datetime.now().strftime('%H:%M:%S')} [INFO] Optimizing {symbol}: {done}/{total} combinations..."

@@ -15,6 +15,8 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
   {
    SBasketState* basketState = GetOrCreateBasketState(symbolIndex, basketId);
    if(basketState == NULL) return;
+   if(basketState.GridPhase2Active && !basketState.GridProtectionPending)
+      return;
    if(basketState.GridTargetProfit > 0.0)
       SymbolData[symbolIndex].GridTargetProfit = basketState.GridTargetProfit;
    if(basketState.CurrentRecoveryPortion > 0.0)
@@ -32,6 +34,9 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
 // =======================================================
    double basketNetProfit = 0.0;
    int activeTradeCount = 0;
+   int existingLiveStacks = 0;
+   double newestLiveStackVol = 0.0;
+   long newestLiveStackMsc = 0;
 
    for(int i = 0; i < PositionsTotal(); i++)
      {
@@ -48,6 +53,17 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
                double p = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP) + GetPositionCommission(PositionGetInteger(POSITION_IDENTIFIER));
                basketNetProfit += p;
                activeTradeCount++; // Count this trade
+               if(StringFind(comment, "Stack") >= 0)
+                 {
+                  existingLiveStacks++;
+                  long posMsc = PositionGetInteger(POSITION_TIME_MSC);
+                  double posVol = PositionGetDouble(POSITION_VOLUME);
+                  if(posVol > 0.0 && posMsc >= newestLiveStackMsc)
+                    {
+                     newestLiveStackMsc = posMsc;
+                     newestLiveStackVol = posVol;
+                    }
+                 }
               }
            }
         }
@@ -123,29 +139,13 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
 // --- FIX: ALWAYS CHECK BANK MERGER AFTER SUCCESS ---
 // If the Main Bank is empty (or we just paid it off), pull from the Critical Bank.
 // ==================================================================
-   if(SymbolData[symbolIndex].AccumulatedCriticalLoss > 0)
-     {
-      // We allow merging if PruningBank is empty OR if we just want to consolidate.
-      // Best practice: If Pruning Bank is empty, move Critical over immediately.
-      if(SymbolData[symbolIndex].AccumulatedPruningLoss < 1.0) // "Empty" tolerance
-        {
-         double transferAmount = SymbolData[symbolIndex].AccumulatedCriticalLoss;
-         SymbolData[symbolIndex].AccumulatedPruningLoss += transferAmount;
-         SymbolData[symbolIndex].AccumulatedCriticalLoss = 0.0;
-         SaveBankState(symbolIndex);
-
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(trackingSymbol, " 💥 Critical bank merge: transferred $", DoubleToString(transferAmount, 2),
-               " to the main debt bank. Recovery restarts next cycle.");
-
-         // Reset iteration to 1 to prevent aggressive multipliers immediately after taking a massive hit
-         SymbolData[symbolIndex].RecoveryIteration = 1;
-        }
-     }
+   MBP_PromoteCriticalBankIfReady(symbolIndex, "Phase2Transition");
 // ==================================================================
 
 
 // OPTION A: Close Everything (Default)
-   if(GridCloseOnTP)
+   bool closeOnTP = (RiskMode == RISK_MODE_ZONE_RECOVERY) ? ZoneCloseOnTP : GridCloseOnTP;
+   if(closeOnTP)
      {
       if(!CloseAllGridPositions(symbolIndex, "Grid TP Reached - Closing All"))
          return;
@@ -153,7 +153,6 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
       basketState.GridPhase2Active = false;
       SymbolData[symbolIndex].GridPhase1Active = false;
       SymbolData[symbolIndex].GridPhase2Active = false;
-      ResetGridTracking(symbolIndex, false, basketId);
      }
 // OPTION B: Secure and Trail (Basket SL Mode)
    else
@@ -220,15 +219,55 @@ void TransitionToGridPhase2(int symbolIndex, int basketId)
       SymbolData[symbolIndex].PreviousBasketSL = SymbolData[symbolIndex].GridBasketStopLoss;
       SymbolData[symbolIndex].GridTrailUpdates = 0;
       basketState.GridTrailUpdates = 0;
-      basketState.GridStackLevels = 0;
-      basketState.LastStackLot = 0.0;
-      basketState.LastStackMult = 1.0;
+      if(existingLiveStacks == 0)
+      {
+         SymbolData[symbolIndex].GridStackLevels = 0;
+         SymbolData[symbolIndex].LastStackLot = 0.0;
+         SymbolData[symbolIndex].LastStackMult = 1.0;
+         SymbolData[symbolIndex].RawNextStackLot = 0.0;
+         SymbolData[symbolIndex].LastUsedStackRawLot = 0.0;
+         SymbolData[symbolIndex].LastStackEntryPrice = 0.0;
+         basketState.GridStackLevels = 0;
+         basketState.LastStackLot = 0.0;
+         basketState.LastStackMult = 1.0;
+         basketState.RawNextStackLot = 0.0;
+         basketState.LastStackEntryPrice = 0.0;
+      }
+      else
+      {
+         int preservedStacks = MathMax(basketState.GridStackLevels, existingLiveStacks);
+         double preservedLastLot = (newestLiveStackVol > 0.0 ? newestLiveStackVol : basketState.LastStackLot);
+         double preservedRawNext = (basketState.RawNextStackLot > 0.0 ? basketState.RawNextStackLot : preservedLastLot);
+         double preservedMult = (SymbolData[symbolIndex].GridBasketBaseLot > 0.0 && preservedLastLot > 0.0)
+                                ? (preservedLastLot / SymbolData[symbolIndex].GridBasketBaseLot)
+                                : basketState.LastStackMult;
+         SymbolData[symbolIndex].GridStackLevels = preservedStacks;
+         SymbolData[symbolIndex].LastStackLot = preservedLastLot;
+         SymbolData[symbolIndex].LastStackMult = preservedMult;
+         SymbolData[symbolIndex].RawNextStackLot = preservedRawNext;
+         SymbolData[symbolIndex].LastUsedStackRawLot = preservedRawNext;
+         basketState.GridStackLevels = preservedStacks;
+         basketState.LastStackLot = preservedLastLot;
+         basketState.LastStackMult = preservedMult;
+         basketState.RawNextStackLot = preservedRawNext;
+      }
 
       // RESET GRID STACK COUNTER (CRITICAL for Stacking to work)
       SymbolData[symbolIndex].GridStack.Counter = 0;
       SymbolData[symbolIndex].GridStack.LastProcessedCounter = 0;
       SymbolData[symbolIndex].GridStack.SLMovedThisTick = false;
       SymbolData[symbolIndex].GridSLMovedThisTick = false;
+      if(existingLiveStacks == 0)
+      {
+         SymbolData[symbolIndex].GridStack.ProfitMoveCounter = 0;
+         SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = 0;
+      }
+      else
+      {
+         int restoredMoves = MathMax(StackStart, existingLiveStacks);
+         SymbolData[symbolIndex].GridStack.ProfitMoveCounter = restoredMoves;
+         SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = restoredMoves;
+      }
       basketState.GridStack = SymbolData[symbolIndex].GridStack;
       basketState.HasPendingTrail = false;
       basketState.PendingTrailSL = 0.0;
@@ -246,6 +285,8 @@ void ManageGridPhase2(int symbolIndex, int basketId)
 {
    SBasketState* basketState = GetOrCreateBasketState(symbolIndex, basketId);
    if(basketState == NULL) return;
+   if(!basketState.GridPhase2Active || basketState.GridProtectionPending)
+      return;
    MirrorBasketStateToSymbol(symbolIndex, basketState);
 
    string trackingSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
@@ -291,16 +332,14 @@ void ManageGridPhase2(int symbolIndex, int basketId)
      {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(trackingSymbol, " Phase 2: All trades disappeared (Broker Close). Processing Result...");
 
-      // Calculate profit from History instead of Open Trades
-      ProcessClosedSequence(symbolIndex);
+      // Reconcile & reset once before clearing flags (ReconcileSequenceFromHistory checks active flags/levels)
+      ResetGridTracking(symbolIndex, false, basketId);
 
       // Reset Everything
       basketState.GridPhase1Active = false;
       basketState.GridPhase2Active = false;
       SymbolData[symbolIndex].GridPhase1Active = false;
       SymbolData[symbolIndex].GridPhase2Active = false;
-      // BUG-B7 FIX: Single ResetGridTracking call (was duplicated before)
-      ResetGridTracking(symbolIndex, false, basketId);
       return;
      }
 
@@ -352,14 +391,13 @@ void ManageGridPhase2(int symbolIndex, int basketId)
       else
         {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(trackingSymbol, " Basket B#",basketId," SL hit (active monitor); closing this basket.");
-      // This works because trades are still open
-      CloseAllGridPositions(symbolIndex, "Basket SL Hit");
+         if(!CloseAllGridPositions(symbolIndex, "Basket SL Hit"))
+            return;
 
-      basketState.GridPhase1Active = false;
-      basketState.GridPhase2Active = false;
-      SymbolData[symbolIndex].GridPhase1Active = false;
-      SymbolData[symbolIndex].GridPhase2Active = false;
-      ResetGridTracking(symbolIndex, false, basketId);
+         basketState.GridPhase1Active = false;
+         basketState.GridPhase2Active = false;
+         SymbolData[symbolIndex].GridPhase1Active = false;
+         SymbolData[symbolIndex].GridPhase2Active = false;
      }
     }
 }
@@ -475,18 +513,24 @@ void CheckZoneRecovery(int symbolIndex)
 
       // A. PRUNE FIRST (if limit reached)
       // Note: ManageZonePruning resets RecoveryIteration to 1 if it prunes.
-      double prunedLoss = ManageZonePruning(symbolIndex, orderType);
+      bool hardPruned = false;
+      double prunedLoss = ManageZonePruning(symbolIndex, orderType, hardPruned);
+      if(hardPruned)
+         return;
 
       // B. CALCULATE TARGET & DEBT (Only on First Hedge of the Sequence)
       // This logic sets the "Goal" for the entire zone sequence.
       if(isFirstHedgeTrigger)
         {
          double portion = 0.0;
+         int ownerIdx = MBP_BankOwnerIndex(symbolIndex);
+         double ownerPruneDebt = (ownerIdx >= 0) ? SymbolData[ownerIdx].AccumulatedPruningLoss : 0.0;
+         int ownerRecovIter = (ownerIdx >= 0) ? MathMax(1, SymbolData[ownerIdx].RecoveryIteration) : 1;
 
-         if(UsePruningRecovery && SymbolData[symbolIndex].AccumulatedPruningLoss > 0)
+         if(UsePruningRecovery && ownerPruneDebt > 0)
            {
             // 1. Determine Multiplier (Iteration)
-            double mult = SymbolData[symbolIndex].RecoveryIteration;
+            double mult = ownerRecovIter;
 
             // 2. Calculate Percentage
             double pct = PruningRecovPercent * mult;
@@ -494,12 +538,12 @@ void CheckZoneRecovery(int symbolIndex)
                pct = 100.0;
 
             // 3. Calculate Amount
-            portion = SymbolData[symbolIndex].AccumulatedPruningLoss * (pct / 100.0);
+            portion = ownerPruneDebt * (pct / 100.0);
             if(portion < 0.01)
-               portion = SymbolData[symbolIndex].AccumulatedPruningLoss; // Clear small remainders
+               portion = ownerPruneDebt; // Clear small remainders
 
             // 4. DO NOT DEDUCT YET - Just Allocate
-            // We leave the debt in the bank. It will be deducted in TransitionToGridPhase2.
+            // We leave the debt in the bank. It will be settled on close/transition.
 
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " 🎯 Recovery target set. Iteration: ", (int)mult,
                   " | Portion allocated: $", DoubleToString(portion, 2),
@@ -651,17 +695,22 @@ void CheckZoneTarget(int symbolIndex)
    if(basketState.ZoneSeqCount == 1)
      {
       double atrValue = 0.0;
-      if(!GetStableATR(symbolIndex,atrValue))
-         return;
-
-      // 1. Calculate Distances
-      double impulseMultiplier = ZoneImpulseATR;
-      if(ZoneTargetType == TARGET_PROFIT_ATR)
+      bool isZoneAtrTarget = (ZoneTargetType == TARGET_PROFIT_ATR);
+      if(isZoneAtrTarget)
         {
+         if(!GetTargetProfitATR(symbolIndex, atrValue))
+            return;
          if(ZoneTargetATR <= 0.0 || !MathIsValidNumber(ZoneTargetATR))
             return;
-         impulseMultiplier = ZoneTargetATR;
         }
+      else
+        {
+         if(!GetStableATR(symbolIndex, atrValue))
+            return;
+        }
+
+      // 1. Calculate Distances
+      double impulseMultiplier = isZoneAtrTarget ? ZoneTargetATR : ZoneImpulseATR;
       double impulseDist = atrValue * impulseMultiplier;
       double bufferDist  = 0.0;
 
@@ -672,17 +721,26 @@ void CheckZoneTarget(int symbolIndex)
          bufferDist = 50 * SymbolInfoDouble(trackingSymbol, SYMBOL_POINT); // Fallback
 
       // 2. Determine "Price X" (The Impulse Trigger Price)
+      double anchorPrice = initialEntryPrice;
+      if(isZoneAtrTarget)
+      {
+         double singleZoneVol = (initialType == POSITION_TYPE_BUY) ? buyVolume : sellVolume;
+         anchorPrice = MBP_ComputeNetBreakevenAnchor(trackingSymbol, initialType, currentPrice,
+                                                     initialEntryPrice, totalProfit, singleZoneVol);
+      }
       double priceX = 0.0;
       if(initialType == POSITION_TYPE_BUY)
-         priceX = initialEntryPrice + impulseDist;
+         priceX = anchorPrice + impulseDist;
       else
-         priceX = initialEntryPrice - impulseDist;
+         priceX = anchorPrice - impulseDist;
 
       // 3. STEP 1: MARK PRICE X (If not already marked)
       if(!basketState.GridTPHit)
         {
          bool hitX = (initialType == POSITION_TYPE_BUY && currentPrice >= priceX) ||
                      (initialType == POSITION_TYPE_SELL && currentPrice <= priceX);
+         if(isZoneAtrTarget && totalProfit <= 0.0)
+            hitX = false;
 
          if(hitX)
            {
@@ -690,7 +748,6 @@ void CheckZoneTarget(int symbolIndex)
             basketState.GridTPHitPrice = priceX; // Lock SL exactly at Price X
             SymbolData[symbolIndex].GridTPHit = true;
             SymbolData[symbolIndex].GridTPHitPrice = priceX;
-            //Print(trackingSymbol, " Zone Impulse Hit at ", priceX, ". Waiting for Buffer (", DoubleToString(bufferDist/_Point,0), " pts)...");
            }
         }
 
@@ -712,6 +769,8 @@ void CheckZoneTarget(int symbolIndex)
             if(currentPrice <= triggerPrice)
                bufferCleared = true;
            }
+         if(isZoneAtrTarget && totalProfit <= 0.0)
+            bufferCleared = false;
 
          if(bufferCleared)
            {
@@ -743,18 +802,22 @@ void CheckZoneTarget(int symbolIndex)
          if(ZoneTargetATR <= 0.0 || !MathIsValidNumber(ZoneTargetATR))
             return;
          double targetAtr=0.0;
-         if(!GetStableATR(symbolIndex,targetAtr))
+         if(!GetTargetProfitATR(symbolIndex, targetAtr))
             return;
          targetDistance = targetAtr * ZoneTargetATR;
          double directionalEntry = (targetDirection == POSITION_TYPE_BUY)
                                    ? ((buyVolume > 0.0) ? buyEntryValue / buyVolume : initialEntryPrice)
                                    : ((sellVolume > 0.0) ? sellEntryValue / sellVolume : initialEntryPrice);
+         double netZoneVol = MathAbs(buyVolume - sellVolume);
+         double zoneAnchor = MBP_ComputeNetBreakevenAnchor(trackingSymbol, targetDirection, targetCurrentPrice,
+                                                          directionalEntry, totalProfit, netZoneVol);
          targetMarkPrice = (targetDirection == POSITION_TYPE_BUY)
-                           ? directionalEntry + targetDistance
-                           : directionalEntry - targetDistance;
-         targetReached = (targetDirection == POSITION_TYPE_BUY)
-                         ? (targetCurrentPrice >= targetMarkPrice)
-                         : (targetCurrentPrice <= targetMarkPrice);
+                           ? zoneAnchor + targetDistance
+                           : zoneAnchor - targetDistance;
+         targetReached = (totalProfit > 0.0) &&
+                         ((targetDirection == POSITION_TYPE_BUY)
+                          ? (targetCurrentPrice >= targetMarkPrice)
+                          : (targetCurrentPrice <= targetMarkPrice));
         }
 
       if(targetReached)
@@ -767,29 +830,17 @@ void CheckZoneTarget(int symbolIndex)
                            basketState.GridTargetProfit,
                            DoubleToString(targetMarkPrice, (int)SymbolInfoInteger(trackingSymbol, SYMBOL_DIGITS)),
                            targetDistance);
-            CloseAllGridPositions(symbolIndex, "Zone TP Hit");
+            if(!CloseAllGridPositions(symbolIndex, "Zone TP Hit"))
+               return;
             basketState.ZoneActive = false;
             basketState.ZoneResolved = true;
             SymbolData[symbolIndex].ZoneActive = false;
             SymbolData[symbolIndex].ZoneResolved = true;
+            basketState.CurrentRecoveryPortion = 0.0;
+            SymbolData[symbolIndex].CurrentRecoveryPortion = 0.0;
             // Clear objects
             ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneTop_", trackingSymbol));
             ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneBot_", trackingSymbol));
-
-            // Clean up debt tracking (AccumulatedPruningLoss and RecoveryIteration remain symbol-level)
-            if(UsePruningRecovery && basketState.CurrentRecoveryPortion > 0)
-              {
-               SymbolData[symbolIndex].AccumulatedPruningLoss -= basketState.CurrentRecoveryPortion;
-               if(SymbolData[symbolIndex].AccumulatedPruningLoss < 0)
-                  SymbolData[symbolIndex].AccumulatedPruningLoss = 0;
-               basketState.CurrentRecoveryPortion = 0.0;
-               SymbolData[symbolIndex].CurrentRecoveryPortion = 0.0;
-               if(SymbolData[symbolIndex].AccumulatedPruningLoss > 1.0)
-                  SymbolData[symbolIndex].RecoveryIteration++;
-               else
-                  SymbolData[symbolIndex].RecoveryIteration = 1;
-               SaveBankState(symbolIndex);
-              }
             return;
            }
          else
@@ -814,14 +865,18 @@ void CheckZoneTarget(int symbolIndex)
             if(ZoneTransitionDist > 0.0)
               {
                double bufferAtr=0.0;
-               if(!GetStableATR(symbolIndex,bufferAtr))
+               bool gotBufferAtr = (ZoneTargetType == TARGET_PROFIT_ATR)
+                                   ? GetTargetProfitATR(symbolIndex, bufferAtr)
+                                   : GetStableATR(symbolIndex, bufferAtr);
+               if(!gotBufferAtr)
                   return;
                buffer = ZoneTransitionDist * bufferAtr;
               }
 
-            if(targetDirection == POSITION_TYPE_BUY && targetCurrentPrice >= (basketState.GridTPHitPrice + buffer))
+            bool zoneAtrNetOk = (ZoneTargetType != TARGET_PROFIT_ATR || totalProfit > 0.0);
+            if(zoneAtrNetOk && targetDirection == POSITION_TYPE_BUY && targetCurrentPrice >= (basketState.GridTPHitPrice + buffer))
                readyToTransition = true;
-            if(targetDirection == POSITION_TYPE_SELL && targetCurrentPrice <= (basketState.GridTPHitPrice - buffer))
+            if(zoneAtrNetOk && targetDirection == POSITION_TYPE_SELL && targetCurrentPrice <= (basketState.GridTPHitPrice - buffer))
                readyToTransition = true;
            }
         }
@@ -853,19 +908,23 @@ void CheckZoneTarget(int symbolIndex)
 
       TransitionToGridPhase2(symbolIndex, lastBasketId);
 
-      // Cleanup Zone Specifics
-      basketState.ZoneActive = false;
-      SymbolData[symbolIndex].ZoneActive = false;
-      ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneTop_", trackingSymbol));
-      ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneBot_", trackingSymbol));
+      // Cleanup Zone Specifics only once Phase 2 protection is actually active
+      if(basketState.GridPhase2Active)
+      {
+         basketState.ZoneActive = false;
+         SymbolData[symbolIndex].ZoneActive = false;
+         ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneTop_", trackingSymbol));
+         ObjectDelete(0, BasketScopedObjectName(symbolIndex, "ZoneBot_", trackingSymbol));
+      }
      }
   }
 
 //+------------------------------------------------------------------+
 //| Manage Zone Pruning (Updated: Smart Routing & Hard/Soft Logic)   |
 //+------------------------------------------------------------------+
-double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
+double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType, bool &outHardPruned)
   {
+   outHardPruned = false;
    // 1. Safety Check: Is pruning enabled globally?
    if(!UseGridPruning) return 0.0;
 
@@ -877,6 +936,8 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
    if(currentCount < PruningLevel) return 0.0;
 
    string execSymbol = GetBaseSymbol(SymbolData[symbolIndex].symbol);
+   int ownerIdx = MBP_BankOwnerIndex(symbolIndex);
+   if(ownerIdx < 0) ownerIdx = symbolIndex;
 
    // =================================================================================
    // CASE A: SOFT PRUNING (FIFO / Strategic Reduction)
@@ -890,6 +951,7 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
       ENUM_POSITION_TYPE targetType = (pendingOrderType == ORDER_TYPE_BUY) ? POSITION_TYPE_SELL : POSITION_TYPE_BUY;
 
       ulong targetTicket = 0;
+      ulong targetPosId = 0;
       double maxVol = -1.0;
       double targetNetProfit = 0.0;
 
@@ -918,10 +980,11 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
                        {
                         maxVol = v;
                         targetTicket = ticket;
+                        targetPosId = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
                         // Calculate Net Profit (Swap + Commission + Profit)
                         targetNetProfit = PositionGetDouble(POSITION_PROFIT) +
                                           PositionGetDouble(POSITION_SWAP) +
-                                          GetPositionCommission(PositionGetInteger(POSITION_IDENTIFIER));
+                                          GetPositionCommission(targetPosId);
                        }
                     }
                  }
@@ -932,22 +995,28 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
       // If a suitable candidate was found, close it.
       if(targetTicket > 0)
         {
+         bool protectedTicket = SmartHedge_IsProtectedTicket(targetTicket);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " Soft Pruning (Zone): Closing Largest Opposite Trade: #", targetTicket);
 
          if(Trade.PositionClose(targetTicket))
            {
+            MBP_MarkPositionBankAccounted(targetPosId);
+            if(!protectedTicket && IsBridgeRuntimeEnabled())
+               SmartHedge_QueueSlaveClose(targetTicket, execSymbol);
+
             // Calculate the realized loss to add to the recovery bank
             double realizedLoss = (targetNetProfit < 0) ? MathAbs(targetNetProfit) : 0.0;
 
             if(UsePruningRecovery && realizedLoss > 0)
               {
-               // Add loss to the Pruning Bank
-               SymbolData[symbolIndex].AccumulatedPruningLoss += realizedLoss;
-
-               // Reset iteration to 1 to ensure the next recovery trade isn't too aggressive immediately
-               SymbolData[symbolIndex].RecoveryIteration = 1;
+               SymbolData[ownerIdx].AccumulatedPruningLoss = MBP_NormalizeBankAmount(SymbolData[ownerIdx].AccumulatedPruningLoss + realizedLoss);
+               SymbolData[ownerIdx].RecoveryIteration = 1;
                SymbolData[symbolIndex].PruningOccurredThisSequence = true;
-               SaveBankState(symbolIndex);
+               MBP_SyncBanksToSameBaseClones(ownerIdx);
+               AppendDebtLedgerEvent(execSymbol, "PRUNING_ADD", realizedLoss,
+                                     SymbolData[ownerIdx].AccumulatedPruningLoss,
+                                     SymbolData[ownerIdx].AccumulatedCriticalLoss);
+               SaveBankState(ownerIdx);
               }
             return realizedLoss;
            }
@@ -961,19 +1030,10 @@ double ManageZonePruning(int symbolIndex, ENUM_ORDER_TYPE pendingOrderType)
    // =================================================================================
    else
      {
+      outHardPruned = true;
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " ⚠️ Hard zone pruning triggered.");
 
-      // 1. Close Everything
-      // We pass the specific reason "Hard Pruning".
-      // The updated CloseAllGridPositions function detects this string and automatically
-      // routes the loss to 'AccumulatedPruningLoss' instead of 'AccumulatedCriticalLoss'.
-      // This prevents the "Double Counting" issue.
       CloseAllGridPositions(symbolIndex, "Hard Pruning (Zone Limit)");
-
-      // 2. Return 0.0
-      // We return 0 here because the accounting is handled inside CloseAllGridPositions.
-      // Returning a value here is only necessary if the caller needs to know the specific
-      // loss amount immediately, but for the logic flow, the side-effects are already handled.
       return 0.0;
      }
 

@@ -1,4 +1,4 @@
-﻿#ifndef __MULTIBOTPRO_GUI_MQH__
+#ifndef __MULTIBOTPRO_GUI_MQH__
 #define __MULTIBOTPRO_GUI_MQH__
 //+------------------------------------------------------------------+
 //|                                              MultiBotPro_GUI.mqh |
@@ -193,13 +193,19 @@ void CheckManualEntryActions()
 //+------------------------------------------------------------------+
 void ManageTradeListMode()
   {
+   static bool s_tradeListNeedsCleanup = true;
 // 1. VISIBILITY CHECK
    if(!ShowTradeList)
      {
-      // Ensure UI is clean
-      ObjectsDeleteAll(0, BTN_PREFIX_LIST);
+      // Ensure UI is clean once rather than scanning chart objects every 500ms
+      if(s_tradeListNeedsCleanup)
+        {
+         ObjectsDeleteAll(0, BTN_PREFIX_LIST);
+         s_tradeListNeedsCleanup = false;
+        }
       return;
      }
+   s_tradeListNeedsCleanup = true;
 
 // DYNAMIC START POSITION (Attached to bottom of dashboard)
    int startY = GetDashboardBottomY() + 5;

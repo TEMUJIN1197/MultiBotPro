@@ -1,4 +1,4 @@
-﻿#ifndef __MULTIBOTPRO_INDICATORS_MQH__
+#ifndef __MULTIBOTPRO_INDICATORS_MQH__
 #define __MULTIBOTPRO_INDICATORS_MQH__
 //+------------------------------------------------------------------+
 //|                                       MultiBotPro_Indicators.mqh |
@@ -6,11 +6,16 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2025, MetaQuotes Ltd."
 #property link      "https://discord.com/channels/929723953415589918/929723953415589920"
-ENUM_TIMEFRAMES GridATRTimeframe(const string baseSymbol)
+ENUM_TIMEFRAMES GridATRTimeframe(const string baseSymbol, const int symbolIndex = -1)
 {
-   if(ATR_Timeframe==PERIOD_CURRENT && baseSymbol!=_Symbol &&
-      (Period()>PERIOD_MN1 || Period()==PERIOD_M2 || Period()==PERIOD_M3 ||
-       Period()==PERIOD_M4 || Period()==PERIOD_M6)) return PERIOD_M1;
+   if(ATR_Timeframe==PERIOD_CURRENT)
+   {
+      if(symbolIndex >= 0 && symbolIndex < ArraySize(SymbolData))
+         return GetManagedSeriesTimeframe(symbolIndex);
+      if(baseSymbol!=_Symbol &&
+         (Period()>PERIOD_MN1 || Period()==PERIOD_M2 || Period()==PERIOD_M3 ||
+          Period()==PERIOD_M4 || Period()==PERIOD_M6)) return PERIOD_M1;
+   }
    return ATR_Timeframe;
 }
 
@@ -24,14 +29,15 @@ bool EnsureStableATRHandle(const int index)
       return true;
 
    const ulong now=GetTickCount64();
+   const ulong retryIntervalMs=(SymbolData[index].DataMode==MBP_DATA_RENKO_V3) ? 1000 : 5000;
    if(SymbolData[index].ATR_LastAttemptMs>0 &&
-      now-SymbolData[index].ATR_LastAttemptMs<5000)
+      now-SymbolData[index].ATR_LastAttemptMs<retryIntervalMs)
       return false;
    SymbolData[index].ATR_LastAttemptMs=now;
 
    string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ?
                  SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
-   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol);
+   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol, index);
    ResetLastError();
    if(!SymbolSelect(symbol,true))
    {
@@ -98,7 +104,7 @@ bool RefreshStableATRCache(const int index, const bool force=false)
    int handle=SymbolData[index].ATR_Handle;
 
    string symbol=(StringLen(SymbolData[index].AnalysisSymbol)>0) ? SymbolData[index].AnalysisSymbol : SymbolData[index].symbol;
-   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol);
+   ENUM_TIMEFRAMES timeframe=GridATRTimeframe(SymbolData[index].BaseSymbol, index);
    datetime closedBar=iTime(symbol,timeframe,1);
    if(closedBar<=0)
       return false;
@@ -132,6 +138,52 @@ bool RefreshStableATRCache(const int index, const bool force=false)
       PrintFormat("ATR cache refreshed: symbol=%s timeframe=%s completed_bar=%s value=%.*f",
          symbol,EnumToString(timeframe),TimeToString(closedBar,TIME_DATE|TIME_MINUTES),
          (int)SymbolInfoInteger(symbol,SYMBOL_DIGITS),value[0]);
+
+   // Also cache higher-timeframe (> M1) ATR on the base/execution symbol when
+   // analyzing on a synthetic/custom symbol so TARGET_PROFIT_ATR can compare both
+   // and select the larger (more profitable) distance.
+   string baseSym = (StringLen(SymbolData[index].BaseSymbol) > 0)
+                    ? SymbolData[index].BaseSymbol
+                    : GetBaseSymbol(symbol);
+   if(timeframe > PERIOD_M1 && baseSym != "" && StringCompare(symbol, baseSym, false) != 0)
+   {
+      if(SymbolData[index].BaseATR_Handle == INVALID_HANDLE)
+      {
+         if(SymbolData[index].BaseATR_LastAttemptMs == 0 ||
+            now < SymbolData[index].BaseATR_LastAttemptMs ||
+            (now - SymbolData[index].BaseATR_LastAttemptMs) >= 5000)
+         {
+            SymbolData[index].BaseATR_LastAttemptMs = now;
+            if(SymbolSelect(baseSym, true))
+            {
+               long baseSync = 0;
+               if(SeriesInfoInteger(baseSym, timeframe, SERIES_SYNCHRONIZED, baseSync) &&
+                  baseSync != 0 && Bars(baseSym, timeframe) >= ATR_Period + 1)
+               {
+                  SymbolData[index].BaseATR_Handle = iATR(baseSym, timeframe, ATR_Period);
+               }
+            }
+         }
+      }
+      if(SymbolData[index].BaseATR_Handle != INVALID_HANDLE)
+      {
+         datetime baseClosedBar = iTime(baseSym, timeframe, 1);
+         if(baseClosedBar > 0 &&
+            (force || !SymbolData[index].BaseATR_ClosedReady ||
+             SymbolData[index].BaseATR_ClosedBarTime != baseClosedBar))
+         {
+            double baseVal[1];
+            if(BarsCalculated(SymbolData[index].BaseATR_Handle) >= ATR_Period + 1 &&
+               CopyBuffer(SymbolData[index].BaseATR_Handle, 0, 1, 1, baseVal) == 1 &&
+               MathIsValidNumber(baseVal[0]) && baseVal[0] > 0.0 && baseVal[0] != EMPTY_VALUE)
+            {
+               SymbolData[index].BaseATR_ClosedValue = baseVal[0];
+               SymbolData[index].BaseATR_ClosedBarTime = baseClosedBar;
+               SymbolData[index].BaseATR_ClosedReady = true;
+            }
+         }
+      }
+   }
    return true;
 }
 
@@ -143,6 +195,22 @@ bool GetStableATR(const int index, double &value)
    if(!MathIsValidNumber(SymbolData[index].ATR_ClosedValue) || SymbolData[index].ATR_ClosedValue<=0.0)
       return false;
    value=SymbolData[index].ATR_ClosedValue;
+   return true;
+}
+
+bool GetTargetProfitATR(const int index, double &value)
+{
+   if(!GetStableATR(index, value))
+      return false;
+   ENUM_TIMEFRAMES tf = GridATRTimeframe(SymbolData[index].BaseSymbol, index);
+   if(tf > PERIOD_M1 &&
+      index >= 0 && index < ArraySize(SymbolData) &&
+      SymbolData[index].BaseATR_ClosedReady &&
+      MathIsValidNumber(SymbolData[index].BaseATR_ClosedValue) &&
+      SymbolData[index].BaseATR_ClosedValue > value)
+   {
+      value = SymbolData[index].BaseATR_ClosedValue;
+   }
    return true;
 }
 
@@ -437,6 +505,18 @@ void SyncSharedSymbolRuntimeToBasketClones(const int sourceIndex)
          SymbolData[i].BoxHigh[j] = SymbolData[sourceIndex].BoxHigh[j];
          SymbolData[i].BoxLow[j] = SymbolData[sourceIndex].BoxLow[j];
         }
+      if(SymbolData[sourceIndex].ATR_ClosedReady)
+        {
+         SymbolData[i].ATR_ClosedReady = true;
+         SymbolData[i].ATR_ClosedValue = SymbolData[sourceIndex].ATR_ClosedValue;
+         SymbolData[i].ATR_ClosedBarTime = SymbolData[sourceIndex].ATR_ClosedBarTime;
+        }
+      if(SymbolData[sourceIndex].BaseATR_ClosedReady)
+        {
+         SymbolData[i].BaseATR_ClosedReady = true;
+         SymbolData[i].BaseATR_ClosedValue = SymbolData[sourceIndex].BaseATR_ClosedValue;
+         SymbolData[i].BaseATR_ClosedBarTime = SymbolData[sourceIndex].BaseATR_ClosedBarTime;
+        }
      }
   }
 
@@ -602,6 +682,12 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].ATR_LastAttemptMs = 0;
    SymbolData[index].ATR_LastWarnMs = 0;
    SymbolData[index].ATR_ClosedReady = false;
+   SymbolData[index].BaseATR_Handle = INVALID_HANDLE;
+   SymbolData[index].BaseATR_ClosedValue = 0.0;
+   SymbolData[index].BaseATR_ClosedBarTime = 0;
+   SymbolData[index].BaseATR_LastAttemptMs = 0;
+   SymbolData[index].BaseATR_LastWarnMs = 0;
+   SymbolData[index].BaseATR_ClosedReady = false;
    SymbolData[index].DailyATR_Handle = INVALID_HANDLE;
    SymbolData[index].DailyATR_ClosedValue = 0.0;
    SymbolData[index].DailyATR_ClosedBarTime = 0;
@@ -629,12 +715,20 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
     bool lightweightCoordinator = (IsParallelCoordinatorMode() || IsParallelWorkerMode());
     if(IsParallelWorkerMode())
     {
-       // The coordinator launches this worker on its assigned custom symbol.
-       // Its chart engine is initialized after SymbolData is ready, inside
-       // Master_OnInit_Runtime, so it reuses this chart instead of opening a copy.
        analysisSymbol = G_RuntimeAssignedChartSymbol;
        if(analysisSymbol == "")
           analysisSymbol = ChartSymbol(0);
+       if(!MBP_IsExternalCustomAnalysisSymbol(analysisSymbol) &&
+          SymbolData[index].DataMode == MBP_DATA_RENKO_V3)
+       {
+          string workerCustom = ResolveSyntheticChartSymbolName(baseSymbol, MBP_DATA_RENKO_V3);
+          if(workerCustom != "" && StringCompare(analysisSymbol, workerCustom, false) != 0 &&
+             !MBP_IsExternalCustomAnalysisSymbol(workerCustom))
+          {
+             analysisSymbol = workerCustom;
+             Worker_EnsureRenkoV3CustomSymbolOnly(baseSymbol, analysisSymbol);
+          }
+       }
     }
     else if(MBP_IsExternalCustomAnalysisSymbol(symbol))
        analysisSymbol = symbol;
@@ -938,9 +1032,7 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    SymbolData[index].AccumulatedCriticalLoss = 0.0; // <--- Initialize New Bank
    SymbolData[index].CurrentRecoveryPortion = 0.0;
    SymbolData[index].RecoveryIteration = 1;
-
-// [Inside InitializeSymbolData]
-   SymbolData[index].RecoveryIteration = 1;
+   SymbolData[index].LastBankReconcileDeal = 0;
 
     if(!lightweightCoordinator)
        InitFilterTracker(index);
@@ -966,21 +1058,66 @@ void DeleteObjectsByPrefix(string prefix)
 }
 
 //+------------------------------------------------------------------+
+//| Check whether an indicator handle is still shared by another     |
+//| active SymbolData slot so releasing it does not break clones.    |
+//+------------------------------------------------------------------+
+bool MBP_IsIndicatorHandleShared(const int handle, const int skipIndex)
+{
+   if(handle == INVALID_HANDLE)
+      return false;
+
+   int count = ArraySize(SymbolData);
+   for(int k = 0; k < count; k++)
+   {
+      if(k == skipIndex || !SymbolData[k].active)
+         continue;
+      if(SymbolData[k].ATR_Handle == handle ||
+         SymbolData[k].BaseATR_Handle == handle ||
+         SymbolData[k].DailyATR_Handle == handle ||
+         SymbolData[k].ADX_Handle == handle ||
+         SymbolData[k].MA_SL_Handle == handle)
+         return true;
+      for(int i = 0; i < 5; i++)
+      {
+         for(int tf = 0; tf < 7; tf++)
+         {
+            if(SymbolData[k].MA_Handles[i][tf] == handle)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+//+------------------------------------------------------------------+
 //| Deinitialize symbol data (Fixed: Native Prefix Deletion)         |
 //+------------------------------------------------------------------+
 void DeinitializeSymbolData(int index)
 {
-   // 1. Release Indicators (Standard Logic)
+   // 1. Release Indicators (skip handles still shared with sibling baskets/clones)
    for(int i = 0; i < 5; i++) {
       for(int tf = 0; tf < 7; tf++) {
-         if(SymbolData[index].MA_Handles[i][tf] != INVALID_HANDLE)
-            IndicatorRelease(SymbolData[index].MA_Handles[i][tf]);
+         int maHandle = SymbolData[index].MA_Handles[i][tf];
+         if(maHandle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(maHandle, index))
+            IndicatorRelease(maHandle);
+         SymbolData[index].MA_Handles[i][tf] = INVALID_HANDLE;
       }
    }
-   if(SymbolData[index].ATR_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].ATR_Handle);
-   if(SymbolData[index].DailyATR_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].DailyATR_Handle);
-   if(SymbolData[index].ADX_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].ADX_Handle);
-   if(SymbolData[index].MA_SL_Handle != INVALID_HANDLE) IndicatorRelease(SymbolData[index].MA_SL_Handle);
+   if(SymbolData[index].ATR_Handle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(SymbolData[index].ATR_Handle, index))
+      IndicatorRelease(SymbolData[index].ATR_Handle);
+   SymbolData[index].ATR_Handle = INVALID_HANDLE;
+   if(SymbolData[index].BaseATR_Handle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(SymbolData[index].BaseATR_Handle, index))
+      IndicatorRelease(SymbolData[index].BaseATR_Handle);
+   SymbolData[index].BaseATR_Handle = INVALID_HANDLE;
+   if(SymbolData[index].DailyATR_Handle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(SymbolData[index].DailyATR_Handle, index))
+      IndicatorRelease(SymbolData[index].DailyATR_Handle);
+   SymbolData[index].DailyATR_Handle = INVALID_HANDLE;
+   if(SymbolData[index].ADX_Handle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(SymbolData[index].ADX_Handle, index))
+      IndicatorRelease(SymbolData[index].ADX_Handle);
+   SymbolData[index].ADX_Handle = INVALID_HANDLE;
+   if(SymbolData[index].MA_SL_Handle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(SymbolData[index].MA_SL_Handle, index))
+      IndicatorRelease(SymbolData[index].MA_SL_Handle);
+   SymbolData[index].MA_SL_Handle = INVALID_HANDLE;
 
    // 2. --- CHART CLEANUP ---
    // We only perform visual cleanup if this index corresponds to the chart symbol
@@ -1506,7 +1643,7 @@ void UpdateBoxLevelsForChart(int symbolIndex,
 {
    string symbol = (sourceSymbol == "") ? SymbolData[symbolIndex].symbol : sourceSymbol;
    if(sourcePeriod == PERIOD_CURRENT)
-      sourcePeriod = (chartID > 0) ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
+      sourcePeriod = (chartID != 0) ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
 
    int historyDepth = BoxLines_History;
    int lookback = (InpEnableShadowMaster && SymbolData[symbolIndex].Dyn_Box_Lookback > 0) ? SymbolData[symbolIndex].Dyn_Box_Lookback : G_Box_Lookback;
@@ -1825,7 +1962,10 @@ void UpdateBoxLevelsForChart(int symbolIndex,
 
 void UpdateBoxLevels(int symbolIndex)
 {
-   UpdateBoxLevelsForChart(symbolIndex, 0, SymbolData[symbolIndex].symbol, (ENUM_TIMEFRAMES)ChartPeriod(0));
+   string visSym = SymbolData[symbolIndex].symbol;
+   ENUM_TIMEFRAMES visPeriod = GetManagedSeriesTimeframe(symbolIndex);
+   long visChartId = MBP_ResolveWorkerVisualChartId(symbolIndex, visSym, visPeriod);
+   UpdateBoxLevelsForChart(symbolIndex, visChartId, visSym, visPeriod);
 }
 
 void RefreshCurrentChartBoxLines(const bool force = false)
@@ -1859,12 +1999,17 @@ void RefreshCurrentChartBoxLines(const bool force = false)
       guideReady=RefreshGridGuide(symbolIndex);
       G_GridGuideDirty=false;
    }
+   string visSym = focusSymbol;
+   ENUM_TIMEFRAMES visPeriod = GetManagedSeriesTimeframe(symbolIndex);
+   long visChartId = MBP_ResolveWorkerVisualChartId(symbolIndex, visSym, visPeriod);
+   if(visChartId < 0)
+      return;
    if(G_IS_DEINIT || !ShowBoxLines)
    {
-      if(force || symbolChanged || G_IS_DEINIT) DeleteBoxObjectsForChart(0);
+      if(force || symbolChanged || G_IS_DEINIT) DeleteBoxObjectsForChart(visChartId);
       return;
    }
-   UpdateBoxLevelsForChart(symbolIndex, 0, focusSymbol, (ENUM_TIMEFRAMES)ChartPeriod(0), force || symbolChanged);
+   UpdateBoxLevelsForChart(symbolIndex, visChartId, visSym, visPeriod, force || symbolChanged);
 }
    
 //+------------------------------------------------------------------+
@@ -2476,12 +2621,15 @@ double GetCurrencyStrength(string currency)
 
 void RefreshIndicator_MA1(int index)
 {
+   if(IsParallelCoordinatorMode())
+      return;
    int activePeriod = GetActiveMAPeriod(index, 0);
    for(int tf = 0; tf < 7; tf++)
    {
        if(!TimeframeEnabled[tf]) continue;
-       if(SymbolData[index].MA_Handles[0][tf] != INVALID_HANDLE)
-          IndicatorRelease(SymbolData[index].MA_Handles[0][tf]);
+       int prevHandle = SymbolData[index].MA_Handles[0][tf];
+       if(prevHandle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(prevHandle, index))
+          IndicatorRelease(prevHandle);
           
        // FIXED: Replaced MODE_SMA with GetMAMethod(MA1_Method)
        SymbolData[index].MA_Handles[0][tf] = iMA(SymbolData[index].symbol, Timeframes[tf], activePeriod, 0, GetMAMethod(MA1_Method), GetMASource(MA1_Source));
@@ -2490,22 +2638,89 @@ void RefreshIndicator_MA1(int index)
 
 void RefreshIndicator_MA2(int index)
 {
+   if(IsParallelCoordinatorMode())
+      return;
    int activePeriod = GetActiveMAPeriod(index, 1);
    for(int tf = 0; tf < 7; tf++)
    {
        if(!TimeframeEnabled[tf]) continue;
-       if(SymbolData[index].MA_Handles[1][tf] != INVALID_HANDLE)
-          IndicatorRelease(SymbolData[index].MA_Handles[1][tf]);
+       int prevHandle = SymbolData[index].MA_Handles[1][tf];
+       if(prevHandle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(prevHandle, index))
+          IndicatorRelease(prevHandle);
           
        // FIXED: Replaced MODE_SMA with GetMAMethod(MA2_Method)
        SymbolData[index].MA_Handles[1][tf] = iMA(SymbolData[index].symbol, Timeframes[tf], activePeriod, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
    }
 }
 
+int MBP_EnsureValidMAHandle(const int symbolIndex, const int maSlot, const int tfIndex, const bool forceRecreate = false)
+{
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData) ||
+      maSlot < 0 || maSlot >= 5 || tfIndex < 0 || tfIndex >= 7)
+      return INVALID_HANDLE;
+
+   int currentHandle = SymbolData[symbolIndex].MA_Handles[maSlot][tfIndex];
+   if(!forceRecreate && currentHandle != INVALID_HANDLE)
+      return currentHandle;
+
+   static ulong s_lastRepairMs[100][5][7];
+   ulong nowMs = GetTickCount64();
+   if(forceRecreate && symbolIndex < 100 &&
+      s_lastRepairMs[symbolIndex][maSlot][tfIndex] > 0 &&
+      nowMs >= s_lastRepairMs[symbolIndex][maSlot][tfIndex] &&
+      (nowMs - s_lastRepairMs[symbolIndex][maSlot][tfIndex]) < 2000)
+      return currentHandle;
+
+   if(symbolIndex < 100)
+      s_lastRepairMs[symbolIndex][maSlot][tfIndex] = nowMs;
+
+   ENUM_MY_MA_METHOD myMethod = (maSlot == 0 ? MA1_Method :
+                                 (maSlot == 1 ? MA2_Method :
+                                  (maSlot == 2 ? MA3_Method :
+                                   (maSlot == 3 ? MA4_Method : MA5_Method))));
+   ENUM_MY_MA_SOURCE mySource = (maSlot == 0 ? MA1_Source :
+                                 (maSlot == 1 ? MA2_Source :
+                                  (maSlot == 2 ? MA3_Source :
+                                   (maSlot == 3 ? MA4_Source : MA5_Source))));
+   int newHandle = iMA(SymbolData[symbolIndex].symbol,
+                       Timeframes[tfIndex],
+                       GetActiveMAPeriod(symbolIndex, maSlot),
+                       0,
+                       GetMAMethod(myMethod),
+                       GetMASource(mySource));
+   if(newHandle != INVALID_HANDLE || forceRecreate)
+      SymbolData[symbolIndex].MA_Handles[maSlot][tfIndex] = newHandle;
+   return SymbolData[symbolIndex].MA_Handles[maSlot][tfIndex];
+}
+
+int MBP_CopyMAValuesWithRepair(const int symbolIndex, const int maSlot, const int tfIndex,
+                               const int shift, const int count, double &outBuffer[])
+{
+   if(shift < 0 || count <= 0)
+      return -1;
+
+   int handle = MBP_EnsureValidMAHandle(symbolIndex, maSlot, tfIndex, false);
+   if(handle == INVALID_HANDLE)
+      return -1;
+
+   ResetLastError();
+   int copied = CopyBuffer(handle, 0, shift, count, outBuffer);
+   if(copied < count && GetLastError() == ERR_INDICATOR_WRONG_HANDLE)
+   {
+      handle = MBP_EnsureValidMAHandle(symbolIndex, maSlot, tfIndex, true);
+      if(handle != INVALID_HANDLE)
+         copied = CopyBuffer(handle, 0, shift, count, outBuffer);
+   }
+   return copied;
+}
+
 void RefreshIndicator_ADX(int index)
 {
-   if(SymbolData[index].ADX_Handle != INVALID_HANDLE)
-      IndicatorRelease(SymbolData[index].ADX_Handle);
+   if(IsParallelCoordinatorMode())
+      return;
+   int prevAdx = SymbolData[index].ADX_Handle;
+   if(prevAdx != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(prevAdx, index))
+      IndicatorRelease(prevAdx);
       
    int activePeriod = (InpEnableShadowMaster && SymbolData[index].Dyn_ADX_Period > 0) ? SymbolData[index].Dyn_ADX_Period : ((G_ADX_Period > 0) ? G_ADX_Period : 14);
       

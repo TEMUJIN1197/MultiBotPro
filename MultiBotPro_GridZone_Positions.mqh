@@ -306,6 +306,10 @@ double ComputeBridgeRiskMoneyFromStop(string execSymbol, ENUM_ORDER_TYPE orderTy
    }
 
    double tickVal = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE);
+   if(tickVal <= 0.0)
+      tickVal = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tickVal <= 0.0)
+      tickVal = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE_PROFIT);
    double tickSize = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_SIZE);
    if(tickSize <= 0.0 || tickVal <= 0.0)
       return 0.0;
@@ -483,6 +487,8 @@ double ComputeBridgeZoneGapSize(const int symbolIndex, const string execSymbol)
 //+------------------------------------------------------------------+
 //| Adopt live EA positions after restart/property change             |
 //+------------------------------------------------------------------+
+void AdoptOpenBasketIdForChartSymbol(const int symbolIndex, const bool adoptPositions = true);
+
 void AdoptExistingPositionsOnStartup(const int symbolIndex)
 {
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
@@ -497,6 +503,7 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
    if(execSymbol == "")
       return;
 
+   AdoptOpenBasketIdForChartSymbol(symbolIndex, false);
    int basketId = BasketRuntimeIdForIndex(symbolIndex);
    int nonStackCount = 0;
    int gridCount = 0;
@@ -521,6 +528,13 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
    bool hasSell = false;
    double adoptedBasketSL = 0.0;
    int positionsWithSL = 0;
+   double zoneBuyVol = 0.0;
+   double zoneSellVol = 0.0;
+   int zonePositionsWithSL = 0;
+   double adoptedZoneBuySL = 0.0;
+   double adoptedZoneSellSL = 0.0;
+   double adoptedZoneBuyTP = 0.0;
+   double adoptedZoneSellTP = 0.0;
 
    for(int i = 0; i < PositionsTotal(); i++)
    {
@@ -542,8 +556,27 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
       double entry = PositionGetDouble(POSITION_PRICE_OPEN);
       double volume = PositionGetDouble(POSITION_VOLUME);
       double positionSL = PositionGetDouble(POSITION_SL);
+      double positionTP = PositionGetDouble(POSITION_TP);
       datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      if(RiskMode == RISK_MODE_ZONE_RECOVERY && (isZoneTrade || isStack))
+      {
+         if(type == POSITION_TYPE_BUY) zoneBuyVol += volume;
+         else zoneSellVol += volume;
+         if(positionSL > 0.0 || positionTP > 0.0)
+         {
+            zonePositionsWithSL++;
+            if(type == POSITION_TYPE_BUY && positionSL > 0.0)
+               adoptedZoneBuySL = (adoptedZoneBuySL <= 0.0) ? positionSL : MathMax(adoptedZoneBuySL, positionSL);
+            else if(type == POSITION_TYPE_SELL && positionSL > 0.0)
+               adoptedZoneSellSL = (adoptedZoneSellSL <= 0.0) ? positionSL : MathMin(adoptedZoneSellSL, positionSL);
+            if(type == POSITION_TYPE_BUY && positionTP > 0.0)
+               adoptedZoneBuyTP = positionTP;
+            else if(type == POSITION_TYPE_SELL && positionTP > 0.0)
+               adoptedZoneSellTP = positionTP;
+         }
+      }
 
       if(isStack)
       {
@@ -656,6 +689,11 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
       SymbolData[symbolIndex].PreviousBasketSL = adoptedPhase2 ? adoptedBasketSL : 0.0;
       SymbolData[symbolIndex].GridInTrailing = adoptedPhase2 && UseTrailing;
       SymbolData[symbolIndex].GridInStacking = adoptedPhase2 && StackMode && UseTrailing;
+      if(adoptedPhase2 && adoptedStackCount > 0)
+      {
+         SymbolData[symbolIndex].GridStack.ProfitMoveCounter = MathMax(StackStart, adoptedStackCount);
+         SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = SymbolData[symbolIndex].GridStack.ProfitMoveCounter;
+      }
 
       ArrayInitialize(SymbolData[symbolIndex].GridEntries, 0.0);
       if(newestType == POSITION_TYPE_BUY && worstBuyEntry > 0.0)
@@ -684,9 +722,11 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
       basketState.GridStackLevels = adoptedStackCount;
       basketState.LastStackLot = newestStackVolume;
       basketState.LastStackMult = SymbolData[symbolIndex].LastStackMult;
+      basketState.RawNextStackLot = SymbolData[symbolIndex].RawNextStackLot;
       basketState.LastStackEntryPrice = newestStackEntry;
       basketState.GridInTrailing = SymbolData[symbolIndex].GridInTrailing;
       basketState.GridInStacking = SymbolData[symbolIndex].GridInStacking;
+      basketState.GridStack = SymbolData[symbolIndex].GridStack;
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print(execSymbol, " Startup adopted grid basket: trades=", gridCount,
@@ -722,7 +762,13 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
          }
       }
 
-      SymbolData[symbolIndex].ZoneActive = true;
+      bool zoneWinBuy = (zoneBuyVol >= zoneSellVol);
+      double adoptedZoneSL = zoneWinBuy
+                             ? (adoptedZoneBuySL > 0.0 ? adoptedZoneBuySL : adoptedZoneSellTP)
+                             : (adoptedZoneSellSL > 0.0 ? adoptedZoneSellSL : adoptedZoneBuyTP);
+      bool adoptedZonePhase2 = (zonePositionsWithSL > 0 && adoptedZoneSL > 0.0);
+
+      SymbolData[symbolIndex].ZoneActive = !adoptedZonePhase2;
       SymbolData[symbolIndex].ZoneResolved = false;
       SymbolData[symbolIndex].ZoneSeqCount = MathMax(zoneCount, nonStackCount);
       SymbolData[symbolIndex].ZoneTopPrice = top;
@@ -735,31 +781,48 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
       SymbolData[symbolIndex].LastStackMult = (SymbolData[symbolIndex].GridBasketBaseLot > 0.0 ? newestStackVolume / SymbolData[symbolIndex].GridBasketBaseLot : 1.0);
       SymbolData[symbolIndex].LastStackEntryPrice = newestStackEntry;
       SymbolData[symbolIndex].GridTargetProfit = GetDynamicProfitTarget(symbolIndex);
-      SymbolData[symbolIndex].GridPhase1Active = true;
-      SymbolData[symbolIndex].GridPhase2Active = false;
-      SymbolData[symbolIndex].GridTargetReached = false;
-      SymbolData[symbolIndex].GridTPHit = false;
-      SymbolData[symbolIndex].GridTPHitPrice = 0.0;
+      SymbolData[symbolIndex].GridPhase1Active = !adoptedZonePhase2;
+      SymbolData[symbolIndex].GridPhase2Active = adoptedZonePhase2;
+      SymbolData[symbolIndex].GridTargetReached = adoptedZonePhase2;
+      SymbolData[symbolIndex].GridTPHit = adoptedZonePhase2;
+      SymbolData[symbolIndex].GridTPHitPrice = adoptedZonePhase2 ? adoptedZoneSL : 0.0;
+      SymbolData[symbolIndex].GridBasketStopLoss = adoptedZonePhase2 ? adoptedZoneSL : 0.0;
+      SymbolData[symbolIndex].PreviousBasketSL = adoptedZonePhase2 ? adoptedZoneSL : 0.0;
+      SymbolData[symbolIndex].GridInTrailing = adoptedZonePhase2 && UseTrailing;
+      SymbolData[symbolIndex].GridInStacking = adoptedZonePhase2 && StackMode && UseTrailing;
+      if(adoptedZonePhase2 && adoptedStackCount > 0)
+      {
+         SymbolData[symbolIndex].GridStack.ProfitMoveCounter = MathMax(StackStart, adoptedStackCount);
+         SymbolData[symbolIndex].GridStack.LastOpenedProfitMove = SymbolData[symbolIndex].GridStack.ProfitMoveCounter;
+      }
 
-      basketState.ZoneActive = true;
+      basketState.ZoneActive = SymbolData[symbolIndex].ZoneActive;
       basketState.ZoneResolved = false;
       basketState.ZoneSeqCount = SymbolData[symbolIndex].ZoneSeqCount;
       basketState.ZoneTopPrice = top;
       basketState.ZoneBottomPrice = bottom;
-      basketState.GridPhase1Active = true;
-      basketState.GridPhase2Active = false;
-      basketState.GridTargetReached = false;
+      basketState.GridPhase1Active = SymbolData[symbolIndex].GridPhase1Active;
+      basketState.GridPhase2Active = SymbolData[symbolIndex].GridPhase2Active;
+      basketState.GridTargetReached = SymbolData[symbolIndex].GridTargetReached;
       basketState.GridTargetProfit = SymbolData[symbolIndex].GridTargetProfit;
       basketState.GridBasketBaseLot = SymbolData[symbolIndex].GridBasketBaseLot;
       basketState.GridStackLevels = adoptedStackCount;
       basketState.LastStackLot = newestStackVolume;
       basketState.LastStackMult = SymbolData[symbolIndex].LastStackMult;
+      basketState.RawNextStackLot = SymbolData[symbolIndex].RawNextStackLot;
       basketState.LastStackEntryPrice = newestStackEntry;
-      basketState.GridTPHit = false;
-      basketState.GridTPHitPrice = 0.0;
+      basketState.GridTPHit = SymbolData[symbolIndex].GridTPHit;
+      basketState.GridTPHitPrice = SymbolData[symbolIndex].GridTPHitPrice;
+      basketState.GridBasketStopLoss = SymbolData[symbolIndex].GridBasketStopLoss;
+      basketState.GridInTrailing = SymbolData[symbolIndex].GridInTrailing;
+      basketState.GridInStacking = SymbolData[symbolIndex].GridInStacking;
+      basketState.GridStack = SymbolData[symbolIndex].GridStack;
 
-      DrawGridLine(BasketScopedObjectName(symbolIndex, "ZoneTop_", execSymbol), top, clrGreen);
-      DrawGridLine(BasketScopedObjectName(symbolIndex, "ZoneBot_", execSymbol), bottom, clrRed);
+      if(!adoptedZonePhase2)
+      {
+         DrawGridLine(BasketScopedObjectName(symbolIndex, "ZoneTop_", execSymbol), top, clrGreen);
+         DrawGridLine(BasketScopedObjectName(symbolIndex, "ZoneBot_", execSymbol), bottom, clrRed);
+      }
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print(execSymbol, " Startup adopted zone basket: trades=", SymbolData[symbolIndex].ZoneSeqCount,
@@ -795,6 +858,25 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
             SymbolData[symbolIndex].MasterType == POSITION_TYPE_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL,
             SymbolData[symbolIndex].MasterEntry,
             SymbolData[symbolIndex].MasterSL);
+         double adoptPt = SymbolInfoDouble(execSymbol, SYMBOL_POINT);
+         if(adoptPt <= 0.0) adoptPt = _Point;
+         bool slInProfit = (SymbolData[symbolIndex].MasterSL > 0.0) &&
+                           (SymbolData[symbolIndex].MasterType == POSITION_TYPE_BUY
+                            ? (SymbolData[symbolIndex].MasterSL > SymbolData[symbolIndex].MasterEntry + adoptPt)
+                            : (SymbolData[symbolIndex].MasterSL < SymbolData[symbolIndex].MasterEntry - adoptPt));
+         if(LockTrail == LOCK_TRAIL_TP_HIT && SymbolData[symbolIndex].InitialTP > 0.0 &&
+            SymbolData[symbolIndex].MasterSL > 0.0 &&
+            (SymbolData[symbolIndex].MasterType == POSITION_TYPE_BUY
+             ? (SymbolData[symbolIndex].MasterSL >= SymbolData[symbolIndex].InitialTP - adoptPt)
+             : (SymbolData[symbolIndex].MasterSL <= SymbolData[symbolIndex].InitialTP + adoptPt)))
+         {
+            SymbolData[symbolIndex].TPActivated = true;
+         }
+         if(adoptedStackCount > 0 || slInProfit)
+         {
+            SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter = MathMax(adoptedStackCount, slInProfit ? 1 : 0);
+            SymbolData[symbolIndex].NonGridStack.LastOpenedProfitMove = SymbolData[symbolIndex].NonGridStack.ProfitMoveCounter;
+         }
          break;
       }
    }
@@ -1441,16 +1523,19 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
    // NEW: NORMAL MODE RECOVERY LOGIC (UPDATED)
    // -----------------------------------------------------------------------
    // Only applies if: Normal Mode + Recovery Enabled + We have Debt + TP is set
-   if(RiskMode == RISK_MODE_NONE && UsePruningRecovery && SymbolData[symbolIndex].AccumulatedPruningLoss > 0 && tp > 0)
+   int ownerIdx = MBP_BankOwnerIndex(symbolIndex);
+   double ownerPruneDebt = (ownerIdx >= 0) ? SymbolData[ownerIdx].AccumulatedPruningLoss : 0.0;
+   int ownerRecovIter = (ownerIdx >= 0) ? MathMax(1, SymbolData[ownerIdx].RecoveryIteration) : 1;
+   if(RiskMode == RISK_MODE_NONE && UsePruningRecovery && ownerPruneDebt > 0 && tp > 0)
    {
       // A. Calculate Debt Portion to Recover
       // Formula: Base Percentage * Iteration Multiplier
-      double mult = SymbolData[symbolIndex].RecoveryIteration;
+      double mult = ownerRecovIter;
       double pct  = PruningRecovPercent * mult;
       if(pct > 100.0) pct = 100.0; // Cap at 100%
 
       // Target amount ($) to earn back on this specific trade
-      double recoveryTarget = SymbolData[symbolIndex].AccumulatedPruningLoss * (pct / 100.0);
+      double recoveryTarget = ownerPruneDebt * (pct / 100.0);
 
       // Ignore insignificant amounts
       if(recoveryTarget < 0.01) recoveryTarget = 0;
@@ -1474,11 +1559,7 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
                 // C. Calculate Exact Extra Volume Needed
                 double extraLot = recoveryTarget / profitPerLot;
 
-                // Safety Cap: Prevent lot from exploding on tight TPs.
-                // Cap extra lot at 200% of the base calculated lot.
-                //if(extraLot > totalLotSize * 2.0) extraLot = totalLotSize * 2.0;
-
-                if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " [Recovery Math] Debt: $", DoubleToString(SymbolData[symbolIndex].AccumulatedPruningLoss, 2),
+                if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(execSymbol, " [Recovery Math] Debt: $", DoubleToString(ownerPruneDebt, 2),
                       " | Target: $", DoubleToString(recoveryTarget, 2),
                       " | Profit/Lot: $", DoubleToString(profitPerLot, 2),
                       " | Adding Lot: ", DoubleToString(extraLot, 2));
@@ -1545,10 +1626,18 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
          // We use the updated CloseLargestOppositePosition which returns double (loss amount)
          double rescueLoss = CloseLargestOppositePosition(symbolIndex, oppType);
 
-         if(rescueLoss > 0)
+         if(UsePruningRecovery && rescueLoss > 0)
            {
-            // Bank this loss immediately into the Critical Bank
-            SymbolData[symbolIndex].AccumulatedCriticalLoss += rescueLoss;
+            // Bank this loss immediately into the Critical Bank (primary owner + clones)
+            int rescueOwner = MBP_BankOwnerIndex(symbolIndex);
+            if(rescueOwner < 0) rescueOwner = symbolIndex;
+            SymbolData[rescueOwner].AccumulatedCriticalLoss = MBP_NormalizeBankAmount(SymbolData[rescueOwner].AccumulatedCriticalLoss + rescueLoss);
+            SymbolData[rescueOwner].RecoveryIteration = 1;
+            MBP_SyncBanksToSameBaseClones(rescueOwner);
+            AppendDebtLedgerEvent(execSymbol, "CRITICAL_ADD", rescueLoss,
+                                  SymbolData[rescueOwner].AccumulatedPruningLoss,
+                                  SymbolData[rescueOwner].AccumulatedCriticalLoss);
+            SaveBankState(rescueOwner);
             if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("💥 Rescue loss captured: $", DoubleToString(rescueLoss, 2), " added to the critical bank.");
            }
 
@@ -1575,7 +1664,6 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
         {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("🧹 Closing remaining trades and resetting sequence logic.");
          CloseAllGridPositions(symbolIndex, "Insufficient Margin - Sequence Failed");
-         ResetGridTracking(symbolIndex);
         }
       return;
      }
@@ -1798,10 +1886,14 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
          // We update the tracking logic only once per "logical" trade.
          if(i == 0)
            {
+            if((SymbolData[symbolIndex].GridLevels == 0 && SymbolData[symbolIndex].PositionCount == 0) ||
+               SymbolData[symbolIndex].BasketInitialEntry <= 0.0)
+              {
+               SymbolData[symbolIndex].BasketDirection = (orderType == ORDER_TYPE_BUY) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+              }
             if(InpEnableMultiBaskets && SymbolData[symbolIndex].BasketInitialEntry <= 0.0)
               {
                SymbolData[symbolIndex].BasketInitialEntry = refPrice;
-               SymbolData[symbolIndex].BasketDirection = (orderType == ORDER_TYPE_BUY) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
                SymbolData[symbolIndex].BasketActive = true;
               }
             // A. GRID MODE UPDATE (Standard)
@@ -1873,6 +1965,7 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
                      basketState.GridPhase1Active = true;
                      basketState.GridPhase2Active = false;
                     }
+                  MBP_ExecuteGridPruningIfNeeded(symbolIndex);
                  }
               }
 
@@ -1997,9 +2090,10 @@ void ClosePosition(int symbolIndex, ulong ticket, string reason)
 //+------------------------------------------------------------------+
 //| Update position tracking (FIXED: Preserves Ticket for Reconcile) |
 //+------------------------------------------------------------------+
-void AdoptOpenBasketIdForChartSymbol(const int symbolIndex)
+void AdoptOpenBasketIdForChartSymbol(const int symbolIndex, const bool adoptPositions = true)
 {
    if(!InpEnableMultiBaskets || symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData) ||
+      !SymbolData[symbolIndex].IsPrimaryBasket ||
       SymbolData[symbolIndex].BasketActive || SymbolData[symbolIndex].BasketInitialEntry > 0.0)
       return;
 
@@ -2026,6 +2120,24 @@ void AdoptOpenBasketIdForChartSymbol(const int symbolIndex)
       if(basketId < 1) basketId = 1;
       if(basketId == SymbolData[symbolIndex].BasketId)
          currentIdFound = true;
+
+      bool ownedByOtherSlot = false;
+      for(int k = 0; k < ArraySize(SymbolData); k++)
+      {
+         if(k == symbolIndex) continue;
+         string slotBase = GetManagedBaseSymbol(k);
+         if(slotBase == "") slotBase = GetBaseSymbol(SymbolData[k].symbol);
+         if(slotBase != baseSymbol) continue;
+         if(SymbolData[k].BasketId == basketId &&
+            (SymbolData[k].BasketActive || SymbolData[k].PositionCount > 0 ||
+             SymbolData[k].GridLevels > 0 || SymbolData[k].GridPhase1Active ||
+             SymbolData[k].GridPhase2Active))
+         {
+            ownedByOtherSlot = true;
+            break;
+         }
+      }
+      if(ownedByOtherSlot) continue;
 
       bool seen = false;
       for(int i = 0; i < ArraySize(seenIds); i++)
@@ -2065,6 +2177,8 @@ void AdoptOpenBasketIdForChartSymbol(const int symbolIndex)
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print("[Basket] Reattached ", baseSymbol, " chart to live basket B#", adoptedId,
                " after timeframe/runtime reinitialization (previous local id B#", previousId, ").");
+      if(adoptPositions)
+         AdoptExistingPositionsOnStartup(symbolIndex);
    }
 }
 
@@ -2144,7 +2258,7 @@ void UpdatePositionTracking(int symbolIndex)
    else if(RiskMode == RISK_MODE_ZONE_RECOVERY)
      {
       SymbolData[symbolIndex].ZoneSeqCount = liveZoneCount;
-      if(liveZoneCount > 0)
+      if(liveZoneCount > 0 && !SymbolData[symbolIndex].GridPhase2Active)
          SymbolData[symbolIndex].ZoneActive = true;
      }
 

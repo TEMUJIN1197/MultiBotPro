@@ -361,6 +361,21 @@ public:
    long PublishedBricks() const { return m_publisher.Committed(); }
    datetime PublishedTime() const { return m_publisher.CommittedTime(); }
    string LastPublishFailure() const { return m_last_failure; }
+   bool IsSyncCoreActive() const { return (m_dll <= 0); }
+
+   bool PushLiveQuote(const MqlTick &tick, const long size_ticks)
+   {
+      if(m_dll > 0 || tick.bid <= 0.0 || tick.time_msc <= 0 || size_ticks <= 0)
+         return false;
+      if(tick.time_msc < m_last_tick_msc)
+         return true;
+      const int ordinal = (tick.time_msc == m_last_tick_msc) ? (m_ticks_at_last_msc + 1) : 1;
+      if(!PushTick(tick, size_ticks))
+         return false;
+      m_last_tick_msc = tick.time_msc;
+      m_ticks_at_last_msc = ordinal;
+      return true;
+   }
 
    bool IsSynchronized()
    {
