@@ -758,3 +758,42 @@
 - `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,398,912` bytes | SHA256 `66E08C76484468EE60AC306E500D5EF816262C6329426A604FC329F416E460E6`
 - `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
 - `Output\Synaptix_Prime_Setup.exe`: `54,956,022` bytes | SHA256 `7DB16F51D00093673EB70C72DB4997C9BCCE6ECF04F0CA5F01CDE6BF03DF8DD4`
+
+---
+
+## Batch 16 (2026-12-18): Master Panel Governor Freeze Fix, Multi-Basket (`B#2`+) Startup Adoption & Master/Slave Equity Accuracy
+
+### Backup & Revert
+- Backup folder: `backups\pre_panel_freeze_multibasket_adopt_20261218\`
+- Manifest: `backups\pre_panel_freeze_multibasket_adopt_20261218\manifest_sha256.txt` (`MultiBotPro.mq5`, `MultiBotPro_Coordinator.mqh`, `MultiBotPro_GridZone_Positions.mqh`, `MultiBotPro_SlaveRuntime.mqh`)
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_panel_freeze_multibasket_adopt_20261218\revert.ps1` (AST-validated cleanly)
+
+### Findings Fixed
+1. **Master Panel Frozen Under `GOV:ORANGE`/`RED` Until Chart Click:** `CCoordinator::ProcessCycle()` and `Master_OnTimer()` gated all `UpdateDashboard()` updates on `MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG)`, which returns `false` unconditionally whenever pressure is `ORANGE` or `RED` (or chart degraded / `ECO`). Only a click setting `G_ForceDashboardRefresh = true` refreshed the panel once.
+2. **Multi-Basket (`B#2`+) Startup Adoption Gap:** On restart/timeframe/input changes with 2+ concurrent open baskets on a symbol (`InpEnableMultiBaskets = true`), `AdoptExistingPositionsOnStartup()` only populated the primary slot and skipped secondary `CreateBasketClone()` slots; deferred Zone Recovery adoption also needed an automatic retry once ATR became available.
+3. **Master/Slave Equity & P&L Drift on Slave Panel:**
+   - `ProcessBridgeRequests()` could be starved under `GOV:ORANGE`/`RED`, triggering Slave's 15 s cache expiry (`cacheHoldSec`).
+   - `_MasterStartEq`, `_MasterDayEq`, `_MasterDayOfYear`, `_MasterResetID`, `_SlaveStartEq`, `_SlaveStartBal`, and `_SlaveResetID` GlobalVariables were not scoped to `ACCOUNT_LOGIN`, carrying old account baselines across account switches.
+   - Deposits/withdrawals (`DEAL_TYPE_BALANCE`/`CREDIT`/`CORRECTION`) distorted `ACCOUNT_EQUITY - StartEquity` P&L deltas.
+   - Delayed Master reset acks (>15 s) could double-rebaseline `g_SlaveStartEquity`.
+
+### Changes Implemented
+1. **Master Panel Refresh Floor ([MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), [MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Added guaranteed `2000ms` UI refresh floor for `ManageDashboardUi()` / `UpdateDashboard(0)` (and immediate `G_ForceDashboardRefresh` bypass) while keeping heavy `BoxLines` / `VisualOverlay` chart redraws under `MBP_PRIO_P4_VISUAL_DIAG` budget gating.
+2. **Multi-Basket Startup Re-Adoption & Zone Retry ([MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh), [MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Added `AdoptAllMultiBasketsOnStartup(primaryIndex)` scanning all live `B#N` baskets per symbol, sorting ascending, reattaching the primary slot to the lowest live basket, and spawning/reusing `CreateBasketClone()` slots for every remaining live basket (`B#2`+).
+   - Replaced startup `AdoptExistingPositionsOnStartup(i)` calls in `Master_OnInit_Runtime()` with `AdoptAllMultiBasketsOnStartup(i)`.
+   - Added automatic deferred Zone Recovery adoption retry inside `UpdatePositionTracking()` once `ComputeBridgeZoneGapSize() > 0.0`.
+3. **Master/Slave Equity Sync & Baseline Integrity ([MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), [MultiBotPro.mq5](MultiBotPro.mq5), [MultiBotPro_SlaveRuntime.mqh](MultiBotPro_SlaveRuntime.mqh)):**
+   - Added guaranteed `3000ms` Master `ProcessBridgeRequests()` floor in `CCoordinator::ProcessCycle()` and increased Slave `cacheHoldSec` from `15` s to `30` s and reset-ack window from `15` s to `60` s.
+   - Added `MBP_MasterAccountGVKey()` and `Slave_AccountGVKey()` scoping all Master and Slave start-equity / daily-equity / reset-ID GlobalVariables by `ACCOUNT_LOGIN`.
+   - Updated `Master_OnTradeTransaction()` and `Slave_OnTradeTransaction()` to adjust start/daily baselines automatically on `DEAL_TYPE_BALANCE`, `DEAL_TYPE_CREDIT`, and `DEAL_TYPE_CORRECTION` deals.
+
+### Verification & Final Artifact Hashes
+- MQL5 compile (`compile_batch16_20261218.log`): `Result: 0 errors, 0 warnings, 145312 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`, `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh` = `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (70.594 sec)`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,402,818` bytes | SHA256 `FFEBF50FAF7FB536D3B20D3AFE557A76712BB187F2BB044A9F7EA0E4C1057CC5`
+- `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `54,957,334` bytes | SHA256 `7AD5ACA3E33A6137337FEC01703EA4009662B4DE919B35E2FA561A880F1F72DB`

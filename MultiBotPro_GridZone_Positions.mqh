@@ -488,6 +488,7 @@ double ComputeBridgeZoneGapSize(const int symbolIndex, const string execSymbol)
 //| Adopt live EA positions after restart/property change             |
 //+------------------------------------------------------------------+
 void AdoptOpenBasketIdForChartSymbol(const int symbolIndex, const bool adoptPositions = true);
+void AdoptAllMultiBasketsOnStartup(const int primaryIndex);
 
 void AdoptExistingPositionsOnStartup(const int symbolIndex)
 {
@@ -882,6 +883,143 @@ void AdoptExistingPositionsOnStartup(const int symbolIndex)
    }
 
    MirrorSymbolToBasketState(symbolIndex, basketState);
+}
+
+void AdoptAllMultiBasketsOnStartup(const int primaryIndex)
+{
+   if(primaryIndex < 0 || primaryIndex >= ArraySize(SymbolData))
+      return;
+   if(!SymbolData[primaryIndex].active || IsParallelCoordinatorMode())
+      return;
+   if(!InpEnableMultiBaskets || !SymbolData[primaryIndex].IsPrimaryBasket)
+   {
+      AdoptExistingPositionsOnStartup(primaryIndex);
+      return;
+   }
+
+   string execSymbol = GetBaseSymbol(SymbolData[primaryIndex].symbol);
+   if(execSymbol == "")
+      execSymbol = SymbolData[primaryIndex].symbol;
+   if(execSymbol == "")
+   {
+      AdoptExistingPositionsOnStartup(primaryIndex);
+      return;
+   }
+
+   int liveIds[];
+   datetime oldestTimes[];
+   ENUM_ORDER_TYPE basketDirs[];
+   ArrayResize(liveIds, 0);
+   ArrayResize(oldestTimes, 0);
+   ArrayResize(basketDirs, 0);
+
+   for(int p = 0; p < PositionsTotal(); p++)
+   {
+      ulong ticket = PositionGetTicket(p);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != execSymbol)
+         continue;
+      if(!IsAnyBotTrade((long)PositionGetInteger(POSITION_MAGIC)))
+         continue;
+
+      int bid = ExtractBasketId(PositionGetString(POSITION_COMMENT));
+      if(bid < 1)
+         bid = 1;
+
+      datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
+      ENUM_ORDER_TYPE dir = ((ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+                            ? ORDER_TYPE_BUY
+                            : ORDER_TYPE_SELL;
+
+      int foundIdx = -1;
+      for(int k = 0; k < ArraySize(liveIds); k++)
+      {
+         if(liveIds[k] == bid)
+         {
+            foundIdx = k;
+            break;
+         }
+      }
+
+      if(foundIdx < 0)
+      {
+         int n = ArraySize(liveIds);
+         ArrayResize(liveIds, n + 1, 8);
+         ArrayResize(oldestTimes, n + 1, 8);
+         ArrayResize(basketDirs, n + 1, 8);
+         liveIds[n] = bid;
+         oldestTimes[n] = openTime;
+         basketDirs[n] = dir;
+      }
+      else if(openTime > 0 && (oldestTimes[foundIdx] == 0 || openTime < oldestTimes[foundIdx]))
+      {
+         oldestTimes[foundIdx] = openTime;
+         basketDirs[foundIdx] = dir;
+      }
+   }
+
+   int liveCount = ArraySize(liveIds);
+   if(liveCount <= 0)
+   {
+      AdoptExistingPositionsOnStartup(primaryIndex);
+      return;
+   }
+
+   for(int i = 0; i < liveCount - 1; i++)
+   {
+      for(int j = i + 1; j < liveCount; j++)
+      {
+         if(liveIds[j] < liveIds[i])
+         {
+            int tmpId = liveIds[i];
+            liveIds[i] = liveIds[j];
+            liveIds[j] = tmpId;
+
+            datetime tmpTime = oldestTimes[i];
+            oldestTimes[i] = oldestTimes[j];
+            oldestTimes[j] = tmpTime;
+
+            ENUM_ORDER_TYPE tmpDir = basketDirs[i];
+            basketDirs[i] = basketDirs[j];
+            basketDirs[j] = tmpDir;
+         }
+      }
+   }
+
+   SymbolData[primaryIndex].BasketId = liveIds[0];
+   AdoptExistingPositionsOnStartup(primaryIndex);
+
+   for(int b = 1; b < liveCount; b++)
+   {
+      int targetSlot = -1;
+      for(int k = 0; k < ArraySize(SymbolData); k++)
+      {
+         if(!BasketSymbolMatchesIndex(k, execSymbol))
+            continue;
+         if(SymbolData[k].BasketId == liveIds[b])
+         {
+            targetSlot = k;
+            break;
+         }
+      }
+
+      if(targetSlot >= 0)
+      {
+         AdoptExistingPositionsOnStartup(targetSlot);
+         continue;
+      }
+
+      int cloneIdx = CreateBasketClone(primaryIndex, basketDirs[b]);
+      if(cloneIdx >= 0)
+      {
+         SymbolData[cloneIdx].BasketId = liveIds[b];
+         AdoptExistingPositionsOnStartup(cloneIdx);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print("[Basket] Startup restored secondary basket ", execSymbol,
+                  " B#", liveIds[b], " -> slot ", cloneIdx);
+      }
+   }
 }
 
 bool ResolveEffectiveBridgeRisk(const int symbolIndex,
@@ -2259,7 +2397,14 @@ void UpdatePositionTracking(int symbolIndex)
      {
       SymbolData[symbolIndex].ZoneSeqCount = liveZoneCount;
       if(liveZoneCount > 0 && !SymbolData[symbolIndex].GridPhase2Active)
+      {
          SymbolData[symbolIndex].ZoneActive = true;
+         if((SymbolData[symbolIndex].ZoneTopPrice <= 0.0 || SymbolData[symbolIndex].ZoneBottomPrice <= 0.0) &&
+            ComputeBridgeZoneGapSize(symbolIndex, trackingSymbol) > 0.0)
+         {
+            AdoptExistingPositionsOnStartup(symbolIndex);
+         }
+      }
      }
 
    bool hasLiveSequence = false;

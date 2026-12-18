@@ -535,6 +535,7 @@ void MasterCheckDailyEquityRollover();
 void MasterConsumeSlaveCounterResetRequests();
 void MasterApplyCounterResetFromSlave(const string requestId);
 uint MasterCounterResetRequestHash(const string requestId);
+string MBP_MasterAccountGVKey(const string suffix);
 bool IsSlaveModeSelected();
 void SaveFastChartSwitchDashboardState();
 void RestoreFastChartSwitchDashboardState();
@@ -6156,10 +6157,10 @@ void FinishAsyncControlJob()
       InitReferenceEquity(true);
       IsPaused = true;
       CurrentResetID = (long)MathMax((double)(CurrentResetID + 1), (double)TimeGMT() + 1.0);
-      GlobalVariableSet(InpHedgeChannel + "_MasterResetID", (double)CurrentResetID);
-      GlobalVariableSet(InpHedgeChannel + "_MasterStartEq", MasterStartEquity);
-      GlobalVariableSet(InpHedgeChannel + "_MasterDayEq", m_day_start_equity);
-      GlobalVariableSet(InpHedgeChannel + "_MasterDayOfYear", m_current_day_of_year);
+      GlobalVariableSet(MBP_MasterAccountGVKey("MasterResetID"), (double)CurrentResetID);
+      GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
+      GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
+      GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
 
       if(IsParallelCoordinatorMode())
       {
@@ -6806,7 +6807,7 @@ int Master_OnInit()
       }
 
     ResetSystemSnapshot();
-    string masterResetKey = InpHedgeChannel + "_MasterResetID";
+    string masterResetKey = MBP_MasterAccountGVKey("MasterResetID");
     if(GlobalVariableCheck(masterResetKey))
        CurrentResetID = (long)GlobalVariableGet(masterResetKey);
     else
@@ -7037,7 +7038,7 @@ int Master_OnInit()
       for(int i = 0; i < TradingSymbolsCount; i++)
       {
          if(SymbolData[i].active)
-            AdoptExistingPositionsOnStartup(i);
+            AdoptAllMultiBasketsOnStartup(i);
       }
 
       ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
@@ -7100,7 +7101,7 @@ int Master_OnInit()
    if(!IsParallelCoordinatorMode())
    {
       for(int i = 0; i < TradingSymbolsCount; i++)
-         AdoptExistingPositionsOnStartup(i);
+         AdoptAllMultiBasketsOnStartup(i);
    }
 
 // 8. Chart/UI preparation
@@ -7197,13 +7198,14 @@ int Master_OnInit()
 // We reset the array to 0. This signals OnTimer to open the charts.
    ArrayResize(MyChartIDs, 0);
    
-   // --- PERSISTENT MASTER EQUITY (Survives Property Changes) ---
+   // --- PERSISTENT MASTER EQUITY (Survives Property Changes, Scoped to Login) ---
    MasterStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-   if(GlobalVariableCheck(InpHedgeChannel+"_MasterStartEq")) {
-       double savedEq = GlobalVariableGet(InpHedgeChannel+"_MasterStartEq");
+   string masterStartEqKey = MBP_MasterAccountGVKey("MasterStartEq");
+   if(GlobalVariableCheck(masterStartEqKey)) {
+       double savedEq = GlobalVariableGet(masterStartEqKey);
        if(savedEq > 0) MasterStartEquity = savedEq;
    }
-   GlobalVariableSet(InpHedgeChannel+"_MasterStartEq", MasterStartEquity);
+   GlobalVariableSet(masterStartEqKey, MasterStartEquity);
 
    // --- ALIGN STARTUP TO 5 PM NY TRADING DAY ---
    datetime gmtTimeInit = TimeGMT();
@@ -7215,16 +7217,18 @@ int Master_OnInit()
    
    m_current_day_of_year = dt_session_init.day_of_year;
    m_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   string masterDayEqKey = MBP_MasterAccountGVKey("MasterDayEq");
+   string masterDayOfYearKey = MBP_MasterAccountGVKey("MasterDayOfYear");
    
-   if(GlobalVariableCheck(InpHedgeChannel+"_MasterDayEq") && GlobalVariableCheck(InpHedgeChannel+"_MasterDayOfYear")) {
-       int savedDay = (int)GlobalVariableGet(InpHedgeChannel+"_MasterDayOfYear");
+   if(GlobalVariableCheck(masterDayEqKey) && GlobalVariableCheck(masterDayOfYearKey)) {
+       int savedDay = (int)GlobalVariableGet(masterDayOfYearKey);
        if(savedDay == m_current_day_of_year) {
-           double savedDayEq = GlobalVariableGet(InpHedgeChannel+"_MasterDayEq");
+           double savedDayEq = GlobalVariableGet(masterDayEqKey);
            if(savedDayEq > 0) m_day_start_equity = savedDayEq;
        }
    }
-   GlobalVariableSet(InpHedgeChannel+"_MasterDayEq", m_day_start_equity);
-   GlobalVariableSet(InpHedgeChannel+"_MasterDayOfYear", m_current_day_of_year);
+   GlobalVariableSet(masterDayEqKey, m_day_start_equity);
+   GlobalVariableSet(masterDayOfYearKey, m_current_day_of_year);
          if (InpMasterRiskMode == RISK_TRAILING) {
           double base = (InpStartingBalance > 0) ? InpStartingBalance : MasterStartEquity;
           EffectiveMasterRisk = base * (InpTrailPercent / 100.0);
@@ -7984,12 +7988,23 @@ void Master_OnTimer()
       MasterPumpTimerServices();
       MasterEvaluatePendingRenkoEntriesOnTimer();
 
-      if(!terminalUiBusy && !MBP_Gov_IsSlaveExecLeaseActive() &&
-         !MBP_Gov_IsCurrentChartDegraded() && MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG))
+      static ulong lastWorkerDashMs = 0;
+      ulong workerDashNowMs = GetTickCount64();
+      bool p4VisualAllowed = (!MBP_Gov_IsSlaveExecLeaseActive() &&
+                              !MBP_Gov_IsCurrentChartDegraded() &&
+                              MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG));
+      if(DashboardEnabledForThisChart() && !DashboardCollapsed && !IsDragging && !G_DashboardDragArmed &&
+         (G_ForceDashboardRefresh ||
+          (!terminalUiBusy &&
+           (p4VisualAllowed || lastWorkerDashMs == 0 || workerDashNowMs < lastWorkerDashMs ||
+            (workerDashNowMs - lastWorkerDashMs) >= 2000))))
       {
-         if(DashboardEnabledForThisChart() && !DashboardCollapsed && !IsDragging && !G_DashboardDragArmed)
-            UpdateDashboard(0);
+         lastWorkerDashMs = workerDashNowMs;
+         UpdateDashboard(0);
+      }
 
+      if(!terminalUiBusy && p4VisualAllowed)
+      {
          if(G_WorkerDeferredInitialVisuals)
          {
             bool workerRenkoFeedReady = true;
@@ -8065,8 +8080,8 @@ void MasterCheckDailyEquityRollover()
    DailyGlobalLoss = 0.0;
    LastGlobalDailyReset = TimeCurrent();
    SmartHedge_ResetDailyBaselines();
-   GlobalVariableSet(InpHedgeChannel + "_MasterDayEq", m_day_start_equity);
-   GlobalVariableSet(InpHedgeChannel + "_MasterDayOfYear", m_current_day_of_year);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
       PrintFormat("[Bridge] Daily 5 PM NY session rollover: day_of_year=%d day_start_equity=%.2f",
                   m_current_day_of_year, m_day_start_equity);
@@ -8092,10 +8107,10 @@ void MasterApplyCounterResetFromSlave(const string requestId)
    SmartHedge_RebaselineAllBaselines();
    InitReferenceEquity(true);
    CurrentResetID = (long)MathMax((double)(CurrentResetID + 1), (double)TimeGMT() + 1.0);
-   GlobalVariableSet(InpHedgeChannel + "_MasterResetID", (double)CurrentResetID);
-   GlobalVariableSet(InpHedgeChannel + "_MasterStartEq", MasterStartEquity);
-   GlobalVariableSet(InpHedgeChannel + "_MasterDayEq", m_day_start_equity);
-   GlobalVariableSet(InpHedgeChannel + "_MasterDayOfYear", m_current_day_of_year);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterResetID"), (double)CurrentResetID);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
+   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
    GlobalVariableSet(requestKey, (double)requestHash);
    if(InpMasterRiskMode == RISK_TRAILING)
    {
@@ -8599,6 +8614,29 @@ if(G_Cache_IsHardBlock)
 void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
 {
    InvalidatePositionTrackingSnapshots();
+   if(!IsParallelWorkerMode() && trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0 && HistoryDealSelect(trans.deal))
+   {
+      static ulong s_lastMasterBalanceDeal = 0;
+      ENUM_DEAL_TYPE dealType = (ENUM_DEAL_TYPE)HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+      if((dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT || dealType == DEAL_TYPE_CORRECTION) &&
+         trans.deal != s_lastMasterBalanceDeal)
+      {
+         s_lastMasterBalanceDeal = trans.deal;
+         double balanceDelta = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
+         if(MathAbs(balanceDelta) > 0.0)
+         {
+            MasterStartEquity += balanceDelta;
+            m_day_start_equity += balanceDelta;
+            GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
+            GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
+            MasterPublishBridgeState(true);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("[Bridge] Master balance deal adjusted baselines: delta=%.2f startEq=%.2f dayEq=%.2f",
+                           balanceDelta, MasterStartEquity, m_day_start_equity);
+         }
+         return;
+      }
+   }
    if(IsParallelCoordinatorMode())
    {
       // The coordinator owns portfolio-level risk accounting; record each
@@ -9808,6 +9846,14 @@ void MasterProcessBridgeFeedback()
    {
       ProcessBridgeFeedbackFileBatch(feedbackFile, 4);
    }
+}
+
+string MBP_MasterAccountGVKey(const string suffix)
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login > 0)
+      return StringFormat("%s_%I64d_%s", InpHedgeChannel, login, suffix);
+   return InpHedgeChannel + "_" + suffix;
 }
 
 void MasterPublishBridgeState(const bool forcePublish = false)

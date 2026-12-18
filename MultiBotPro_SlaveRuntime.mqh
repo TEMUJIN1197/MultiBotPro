@@ -60,6 +60,14 @@ struct SlaveConfig {
    int magic;
 };
 
+string Slave_AccountGVKey(const string channel, const string suffix)
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login > 0)
+      return StringFormat("%s_%I64d_%s", channel, login, suffix);
+   return channel + "_" + suffix;
+}
+
 void BuildSlaveConfigSnapshot(SlaveConfig &cfg) {
    cfg.channel = Slave_InpChannelName;
    cfg.magic = (int)Slave_InpSlaveMagic;
@@ -178,24 +186,27 @@ int Slave_OnInit()
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Slave SQLite schema init failed. Using file fallback where available.");
    }
 
-   if(GlobalVariableCheck(cfg.channel + "_SlaveStartEq"))
+   string slaveStartEqKey = Slave_AccountGVKey(cfg.channel, "SlaveStartEq");
+   if(GlobalVariableCheck(slaveStartEqKey))
    {
-      double savedEq = GlobalVariableGet(cfg.channel + "_SlaveStartEq");
+      double savedEq = GlobalVariableGet(slaveStartEqKey);
       if(savedEq > 0 && savedEq < 100000000)
          g_SlaveStartEquity = savedEq;
    }
-   GlobalVariableSet(cfg.channel + "_SlaveStartEq", g_SlaveStartEquity);
+   GlobalVariableSet(slaveStartEqKey, g_SlaveStartEquity);
 
-   if(GlobalVariableCheck(cfg.channel + "_SlaveStartBal"))
+   string slaveStartBalKey = Slave_AccountGVKey(cfg.channel, "SlaveStartBal");
+   if(GlobalVariableCheck(slaveStartBalKey))
    {
-      double savedBal = GlobalVariableGet(cfg.channel + "_SlaveStartBal");
+      double savedBal = GlobalVariableGet(slaveStartBalKey);
       if(savedBal > 0 && savedBal < 100000000)
          g_SlaveStartBalance = savedBal;
    }
-   GlobalVariableSet(cfg.channel + "_SlaveStartBal", g_SlaveStartBalance);
+   GlobalVariableSet(slaveStartBalKey, g_SlaveStartBalance);
 
-   if(GlobalVariableCheck(cfg.channel + "_SlaveResetID"))
-      g_SlaveLocalResetID = (ulong)GlobalVariableGet(cfg.channel + "_SlaveResetID");
+   string slaveResetIdKey = Slave_AccountGVKey(cfg.channel, "SlaveResetID");
+   if(GlobalVariableCheck(slaveResetIdKey))
+      g_SlaveLocalResetID = (ulong)GlobalVariableGet(slaveResetIdKey);
 
    Slave_LoadMap();
 
@@ -278,9 +289,9 @@ void Slave_OnTimer()
          if(sent)
          {
             g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-            GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
             g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-            GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
+            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
             g_SlaveResetPendingAck = true;
             g_SlaveResetPendingAtMs = nowMs;
             forceStateWrite = true;
@@ -335,9 +346,9 @@ void Slave_OnTimer()
    if(stateLoaded && state.reset_id > g_SlaveLocalResetID)
    {
       g_SlaveLocalResetID = state.reset_id;
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveResetID", (double)g_SlaveLocalResetID);
+      GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveResetID"), (double)g_SlaveLocalResetID);
       ulong ackNowMs = GetTickCount64();
-      if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 15000)
+      if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 60000)
       {
          g_SlaveResetPendingAck = false;
       }
@@ -345,9 +356,9 @@ void Slave_OnTimer()
       {
          g_SlaveResetPendingAck = false;
          g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-         GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+         GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
          g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-         GlobalVariableSet(Slave_InpChannelName + "_SlaveStartBal", g_SlaveStartBalance);
+         GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
          forceStateWrite = true;
       }
    }
@@ -385,7 +396,30 @@ void Slave_OnTick()
 //+------------------------------------------------------------------+
 void Slave_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRequest& request, const MqlTradeResult& result)
 {
-   if (!g_SlaveInitialized || BotSystemMode == BOT_MODE_MASTER) return;
+   if(!g_SlaveInitialized || BotSystemMode == BOT_MODE_MASTER)
+      return;
+
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0 && HistoryDealSelect(trans.deal))
+   {
+      static ulong s_lastSlaveBalanceDeal = 0;
+      ENUM_DEAL_TYPE dealType = (ENUM_DEAL_TYPE)HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+      if((dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT || dealType == DEAL_TYPE_CORRECTION) &&
+         trans.deal != s_lastSlaveBalanceDeal)
+      {
+         s_lastSlaveBalanceDeal = trans.deal;
+         double balanceDelta = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
+         if(MathAbs(balanceDelta) > 0.0)
+         {
+            g_SlaveStartEquity += balanceDelta;
+            g_SlaveStartBalance += balanceDelta;
+            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
+            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("[Bridge] Slave balance deal adjusted baselines: delta=%.2f startEq=%.2f startBal=%.2f",
+                           balanceDelta, g_SlaveStartEquity, g_SlaveStartBalance);
+         }
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -439,7 +473,7 @@ double Slave_GetLivePnL()
    if(g_SlaveStartEquity <= 0.0 && eq > 0.0)
    {
       g_SlaveStartEquity = eq;
-      GlobalVariableSet(Slave_InpChannelName + "_SlaveStartEq", g_SlaveStartEquity);
+      GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
    }
    return (eq - g_SlaveStartEquity);
 }
@@ -891,7 +925,7 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
 
    if(g_SlaveHasCachedMasterState && Slave_IsReasonableHeartbeat(g_SlaveCachedMasterState.last_heartbeat))
    {
-      const ulong cacheHoldSec = 15;
+      const ulong cacheHoldSec = 30;
       ulong now = (ulong)TimeGMT();
       if(now >= g_SlaveCachedMasterState.last_heartbeat && (now - g_SlaveCachedMasterState.last_heartbeat) <= cacheHoldSec)
       {

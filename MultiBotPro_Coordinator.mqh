@@ -105,10 +105,24 @@ public:
 
       bool uiPriority = MasterIsUiPriorityWindowActive();
 
-      // Dashboard UI management (P4 Visuals: scaled and gated by Resource Governor frame budget)
-      uint dashboardCadenceMs = MBP_Gov_ScaleIntervalMs(uiPriority ? 150 : 500, MBP_PRIO_P4_VISUAL_DIAG);
-      if((G_ForceDashboardRefresh || MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG)) &&
-         ShouldRun(m_lastDashboardUiMs, timerNowMs, dashboardCadenceMs))
+      // Dashboard UI management (P4 Visuals: scaled by Governor, with guaranteed 2s floor on Master/Coordinator)
+      uint dashboardCadenceMs = uiPriority
+                                ? 150
+                                : MathMin((uint)2000, MBP_Gov_ScaleIntervalMs(500, MBP_PRIO_P4_VISUAL_DIAG));
+      bool runDashboardUi = false;
+      if(G_ForceDashboardRefresh)
+      {
+         m_lastDashboardUiMs = timerNowMs;
+         runDashboardUi = true;
+      }
+      else if((MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG) ||
+               (!workerMode && !IsDragging && !G_DashboardDragArmed)) &&
+              ShouldRun(m_lastDashboardUiMs, timerNowMs, dashboardCadenceMs))
+      {
+         runDashboardUi = true;
+      }
+
+      if(runDashboardUi)
       {
          ulong s0 = GetTickCount64();
          ManageDashboardUi(workerMode);
@@ -146,11 +160,16 @@ public:
          dWorkers = GetTickCount64() - s0;
       }
 
-      // Bridge processing (P3 IPC sync).
-      uint bridgeCadenceMs = MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC);
-      if(MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
-         ShouldRun(m_lastBridgeProcessMs, timerNowMs, bridgeCadenceMs))
+      // Bridge processing (P3 IPC sync, with guaranteed 3s publish floor so Slave equity/PnL stays fresh under GOV:RED).
+      uint bridgeCadenceMs = MathMin((uint)2000, MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC));
+      bool bridgeFloorDue = (!workerMode &&
+                             (m_lastBridgeProcessMs == 0 || timerNowMs < m_lastBridgeProcessMs ||
+                              (timerNowMs - m_lastBridgeProcessMs) >= 3000));
+      if(bridgeFloorDue ||
+         (MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
+          ShouldRun(m_lastBridgeProcessMs, timerNowMs, bridgeCadenceMs)))
       {
+         m_lastBridgeProcessMs = timerNowMs;
          ulong s0 = GetTickCount64();
          ProcessBridgeRequests();
          dBridge = GetTickCount64() - s0;
