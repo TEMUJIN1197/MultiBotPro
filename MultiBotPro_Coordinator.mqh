@@ -196,7 +196,7 @@ public:
          HandleTesterMode(workerMode, coordinatorMode);
 
       ulong totalMs = GetTickCount64() - t0;
-      if(coordinatorMode && totalMs >= 500)
+      if(coordinatorMode && totalMs >= 500 && MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
          PrintFormat("[Perf] Coordinator OnTimer slow=%I64ums (dash=%I64u sync=%I64u workers=%I64u bridge=%I64u maint=%I64u)",
                      totalMs, dDash, dSync, dWorkers, dBridge, dMaint);
    }

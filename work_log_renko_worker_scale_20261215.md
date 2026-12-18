@@ -797,3 +797,35 @@
 - `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,402,818` bytes | SHA256 `FFEBF50FAF7FB536D3B20D3AFE557A76712BB187F2BB044A9F7EA0E4C1057CC5`
 - `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
 - `Output\Synaptix_Prime_Setup.exe`: `54,957,334` bytes | SHA256 `7AD5ACA3E33A6137337FEC01703EA4009662B4DE919B35E2FA561A880F1F72DB`
+
+---
+
+## Batch 17 (2026-12-18): Renko V3 Tick Volumes, Complete Print Categorization, `<= 60`-Char Input Labels & Custom-Chart MTF Toggle
+
+### Backup & Revert
+- Backup folder: `backups\pre_vol_logs_inputs_mtf_20261218\`
+- Manifest: `backups\pre_vol_logs_inputs_mtf_20261218\manifest_sha256.txt` (11 modified files)
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_vol_logs_inputs_mtf_20261218\revert.ps1` (AST-validated cleanly)
+
+### Changes Implemented
+1. **Renko V3 Real & Estimated Tick Volumes ([MultiBotPro_RenkoV3Publisher.mqh](MultiBotPro_RenkoV3Publisher.mqh), [MultiBotPro_RenkoV3Feed.mqh](MultiBotPro_RenkoV3Feed.mqh), [MultiBotPro_RenkoV3Engine.mqh](MultiBotPro_RenkoV3Engine.mqh)):**
+   - Replaced hardcoded `tick_volume = 1` in `PublishPreview()`, `Publish()`, and `Load()` restore without modifying locked `MultiBotPro_RenkoV3Core.mqh` or `accel.dll` brick logic.
+   - Live forming bricks count incoming source ticks (`NoteLiveTick()` / `EstimateBrickTickVolumeSingle()`) via `CopyTicksRange()` for `<= 60 s` spans or `CopyRates(PERIOD_M1)` fallback; historical/catch-up batches use a single `CopyRates(PERIOD_M1)` range and proportional two-pointer `O(count + nM1)` distribution across overlapping M1 bars.
+2. **100% Log-Tier & Diagnostic Categorization ([MultiBotPro_AIBridge.mqh](MultiBotPro_AIBridge.mqh), [MultiBotPro_PythonBridge.mqh](MultiBotPro_PythonBridge.mqh), [MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), [MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh), [MultiBotPro_Risk.mqh](MultiBotPro_Risk.mqh), [MultiBotPro_RenkoV3Engine.mqh](MultiBotPro_RenkoV3Engine.mqh), [MultiBotPro_Indicators.mqh](MultiBotPro_Indicators.mqh)):**
+   - Guarded every remaining unguarded `Print`/`PrintFormat` statement under `MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL / IMPORTANT / DEBUG)`.
+   - Moved `PrintDebugValues()` in [MultiBotPro_Indicators.mqh](MultiBotPro_Indicators.mqh) under `InpLogEntrySignalDiagnostics`.
+3. **Custom-Chart Multi-Timeframe Alignment Toggle ([MultiBotPro.mq5](MultiBotPro.mq5), [MultiBotPro_Indicators.mqh](MultiBotPro_Indicators.mqh), [MultiBotPro_TradeEntry.mqh](MultiBotPro_TradeEntry.mqh)):**
+   - Added `InpCustomChartUseBaseMTF = false` at the top of `DIV_TIMEFRAMES`.
+   - Added `MBP_IsCustomAnalysisSlot()`, `MBP_IsSignalTimeframeActiveForSlot()`, `MBP_GetSignalSymbolForTF()`, and `MBP_GetSignalShiftForTF()`: when `OFF`, custom-symbol slots evaluate signals strictly on the custom chart (`tf=0`); when `ON`, custom-symbol `tf=0` acts as M1 and higher selected timeframes (`tf>0`) evaluate against the base broker symbol (`shift=0`).
+4. **Intuitive User-Facing Inputs (`<= 60` Chars) ([MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Rewrote all `376` `input` descriptions (including adding missing labels for all Renko V3 inputs) plus `input group` and `sinput` dividers to clear, concise descriptions strictly `<= 60` characters (`MissingCommentCount=0`, `Over60Count=0`) without changing any variable name, type, or default value.
+
+### Verification & Final Artifact Hashes
+- Input audit: `TotalInputs=376 MissingCommentCount=0 Over60Count=0`
+- MQL5 compile (`compile_batch17_20261218.log`): `Result: 0 errors, 0 warnings, 123930 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`)
+- Repo check (`scripts\check.ps1`): `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Forbidden files untouched (`MultiBotPro_RenkoV3Core.mqh` = `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`, `MultiBotWorker\MultiBotWorker.cpp` = `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`, `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh` = `0633ACE98FD771CB5E185B0DEFB74F58DDCA4C9F85A18992E57BD61D1B02F3CB`)
+- Full build & packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (38.640 sec)`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,411,586` bytes | SHA256 `DE89503574B1A041B15F9DF177FBD93564B731D74FE0DD0C83CDDADD31E4E034`
+- `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `54,959,533` bytes | SHA256 `B4B9416928931BE3FB97CB115CD114DD879B0037D91E8CAECB2973229E88F536`

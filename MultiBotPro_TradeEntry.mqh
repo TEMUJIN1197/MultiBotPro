@@ -81,7 +81,7 @@ void LogEntrySignalSnapshot(const int symbolIndex,
    bool aiMaMode = (InpEnableShadowMaster && SymbolData[symbolIndex].LastShadowUpdate > 0);
    for(int tf=0; tf<7; tf++)
    {
-      if(!TimeframeEnabled[tf]) continue;
+      if(!MBP_IsSignalTimeframeActiveForSlot(symbolIndex, tf)) continue;
       double values[5];
       double previous[5];
       bool ready = true;
@@ -91,8 +91,7 @@ void LogEntrySignalSnapshot(const int symbolIndex,
       for(int ma=0; ma<requiredMAs; ma++)
       {
          double copied[2];
-         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
-                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         const int shift = MBP_GetSignalShiftForTF(symbolIndex, tf);
          if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, ma, tf, shift, 2, copied) < 2)
          {
             ready = false;
@@ -127,6 +126,8 @@ void LogEntrySignalSnapshot(const int symbolIndex,
 
       string tfName = EnumToString(Timeframes[tf]);
       StringReplace(tfName,"PERIOD_","");
+      if(MBP_IsCustomAnalysisSlot(symbolIndex))
+         tfName = (tf == 0) ? (tfName + "(custom)") : (tfName + "(base)");
       string tfValues = "";
       for(int ma=0; ma<requiredMAs; ma++)
       {
@@ -553,15 +554,14 @@ bool CheckMABuySignal(int symbolIndex)
    int requiredMAs = aiActive ? 2 : 5;
    for(int tf = 0; tf < 7; tf++)
      {
-      if(!TimeframeEnabled[tf])
+      if(!MBP_IsSignalTimeframeActiveForSlot(symbolIndex, tf))
          continue;
 
       double maValues[5];
       for(int i = 0; i < requiredMAs; i++)
         {
          double ma[1];
-         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
-                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         const int shift = MBP_GetSignalShiftForTF(symbolIndex, tf);
          if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, i, tf, shift, 1, ma) < 1)
            {
             return false;
@@ -603,15 +603,14 @@ bool CheckMASellSignal(int symbolIndex)
    int requiredMAs = aiActive ? 2 : 5;
    for(int tf = 0; tf < 7; tf++)
      {
-      if(!TimeframeEnabled[tf])
+      if(!MBP_IsSignalTimeframeActiveForSlot(symbolIndex, tf))
          continue;
 
       double maValues[5];
       for(int i = 0; i < requiredMAs; i++)
         {
          double ma[1];
-         const int shift = SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3
-                           ? MBP_RenkoV3CompletedShift(symbol, Timeframes[tf]) : 0;
+         const int shift = MBP_GetSignalShiftForTF(symbolIndex, tf);
          if(shift < 0 || MBP_CopyMAValuesWithRepair(symbolIndex, i, tf, shift, 1, ma) < 1)
            {
             return false;
@@ -1067,8 +1066,20 @@ void UpdateFilterStats(int symbolIndex)
    // 4. CHECK HIGHER TIMEFRAME BLOCK
    ENUM_TIMEFRAMES filterTF = GetFilterTimeframe();
    string symbol = SymbolData[symbolIndex].symbol;
-   double currentBlockHigh = GetBoxLevelAtBar(symbolIndex, filterTF, 1, true);
-   double currentBlockLow  = GetBoxLevelAtBar(symbolIndex, filterTF, 1, false);
+   string filterSym = symbol;
+   if(MBP_IsCustomAnalysisSlot(symbolIndex))
+     {
+      if(!InpCustomChartUseBaseMTF)
+         filterTF = PERIOD_M1;
+      else if(filterTF != PERIOD_M1)
+        {
+         string baseSym = GetManagedBaseSymbol(symbolIndex);
+         if(baseSym != "")
+            filterSym = baseSym;
+        }
+     }
+   double currentBlockHigh = GetBoxLevelAtBar(symbolIndex, filterTF, 1, true, filterSym);
+   double currentBlockLow  = GetBoxLevelAtBar(symbolIndex, filterTF, 1, false, filterSym);
 
    if(currentBlockHigh != FilterTracker[symbolIndex].LastBlockHigh ||
       currentBlockLow != FilterTracker[symbolIndex].LastBlockLow)

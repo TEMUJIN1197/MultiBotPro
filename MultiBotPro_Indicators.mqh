@@ -651,6 +651,65 @@ void ProcessDeferredBoxHistoryWarmup()
      }
   }
 
+bool MBP_IsCustomAnalysisSlot(const int symbolIndex)
+  {
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
+      return false;
+
+   string analysisSym = (SymbolData[symbolIndex].AnalysisSymbol != "")
+                        ? SymbolData[symbolIndex].AnalysisSymbol
+                        : SymbolData[symbolIndex].symbol;
+   string baseSym = (SymbolData[symbolIndex].BaseSymbol != "")
+                    ? SymbolData[symbolIndex].BaseSymbol
+                    : GetBaseSymbol(analysisSym);
+   if(analysisSym == "")
+      return false;
+   if(baseSym != "" && StringCompare(analysisSym, baseSym, false) != 0)
+      return true;
+   if(MBP_IsExternalCustomAnalysisSymbol(analysisSym))
+      return true;
+   if(SymbolData[symbolIndex].DataMode != MBP_DATA_LIVE)
+      return true;
+   return (SymbolInfoInteger(analysisSym, SYMBOL_CUSTOM) != 0);
+  }
+
+bool MBP_IsSignalTimeframeActiveForSlot(const int symbolIndex, const int tfIndex)
+  {
+   if(tfIndex < 0 || tfIndex >= 7)
+      return false;
+   if(!MBP_IsCustomAnalysisSlot(symbolIndex))
+      return TimeframeEnabled[tfIndex];
+   if(!InpCustomChartUseBaseMTF)
+      return (tfIndex == 0);
+   return (tfIndex == 0 || TimeframeEnabled[tfIndex]);
+  }
+
+string MBP_GetSignalSymbolForTF(const int symbolIndex, const int tfIndex)
+  {
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
+      return "";
+   if(MBP_IsCustomAnalysisSlot(symbolIndex) && InpCustomChartUseBaseMTF && tfIndex > 0)
+     {
+      string baseSym = GetManagedBaseSymbol(symbolIndex);
+      if(baseSym == "")
+         baseSym = GetBaseSymbol(SymbolData[symbolIndex].symbol);
+      if(baseSym != "")
+         return baseSym;
+     }
+   return SymbolData[symbolIndex].symbol;
+  }
+
+int MBP_GetSignalShiftForTF(const int symbolIndex, const int tfIndex)
+  {
+   if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData) || tfIndex < 0 || tfIndex >= 7)
+      return -1;
+   if(tfIndex == 0 && SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3)
+      return MBP_RenkoV3CompletedShift(SymbolData[symbolIndex].symbol, PERIOD_M1);
+   if(!MBP_IsCustomAnalysisSlot(symbolIndex) && SymbolData[symbolIndex].DataMode == MBP_DATA_RENKO_V3)
+      return MBP_RenkoV3CompletedShift(SymbolData[symbolIndex].symbol, Timeframes[tfIndex]);
+   return 0;
+  }
+
 //+------------------------------------------------------------------+
 //| Initialize symbol data (FIXED: Force Data Load & Valid Handles)  |
 //+------------------------------------------------------------------+
@@ -768,7 +827,7 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
        // enabled signal handles against AnalysisSymbol during startup so the
        // first Renko brick is evaluated from the selected chart feed instead
        // of building five handles per timeframe inside the first signal tick.
-       if((!lightweightCoordinator || IsParallelWorkerMode()) && TimeframeEnabled[tf])
+       if((!lightweightCoordinator || IsParallelWorkerMode()) && MBP_IsSignalTimeframeActiveForSlot(index, tf))
          {
          // Safely resolve the active periods (Use AI if valid, else use Inputs, else hard-fallback to 14/21)
          int activeMA1 = GetActiveMAPeriod(index, 0);
@@ -776,20 +835,22 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
          int activeMA3 = GetActiveMAPeriod(index, 2);
          int activeMA4 = GetActiveMAPeriod(index, 3);
          int activeMA5 = GetActiveMAPeriod(index, 4);
+         string tfSym = MBP_GetSignalSymbolForTF(index, tf);
+         if(tfSym == "") tfSym = analysisSymbol;
 
-         // Create Handles using the analysisSymbol
-         SymbolData[index].MA_Handles[0][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA1, 0, GetMAMethod(MA1_Method), GetMASource(MA1_Source));
-         SymbolData[index].MA_Handles[1][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA2, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
-         SymbolData[index].MA_Handles[2][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA3, 0, GetMAMethod(MA3_Method), GetMASource(MA3_Source));
-         SymbolData[index].MA_Handles[3][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA4, 0, GetMAMethod(MA4_Method), GetMASource(MA4_Source));
-         SymbolData[index].MA_Handles[4][tf] = iMA(analysisSymbol, Timeframes[tf], activeMA5, 0, GetMAMethod(MA5_Method), GetMASource(MA5_Source));
+         // Create Handles using custom chart for M1 (tf=0) and base/analysis symbol per MTF mode
+         SymbolData[index].MA_Handles[0][tf] = iMA(tfSym, Timeframes[tf], activeMA1, 0, GetMAMethod(MA1_Method), GetMASource(MA1_Source));
+         SymbolData[index].MA_Handles[1][tf] = iMA(tfSym, Timeframes[tf], activeMA2, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
+         SymbolData[index].MA_Handles[2][tf] = iMA(tfSym, Timeframes[tf], activeMA3, 0, GetMAMethod(MA3_Method), GetMASource(MA3_Source));
+         SymbolData[index].MA_Handles[3][tf] = iMA(tfSym, Timeframes[tf], activeMA4, 0, GetMAMethod(MA4_Method), GetMASource(MA4_Source));
+         SymbolData[index].MA_Handles[4][tf] = iMA(tfSym, Timeframes[tf], activeMA5, 0, GetMAMethod(MA5_Method), GetMASource(MA5_Source));
          
          // Check for INVALID_HANDLE (Critical Fix)
          for(int k=0; k<5; k++)
            {
             if(SymbolData[index].MA_Handles[k][tf] == INVALID_HANDLE)
               {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Warning: Failed to create MA handle for ", analysisSymbol, " TF index ", tf);
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("Warning: Failed to create MA handle for ", tfSym, " TF index ", tf);
               }
            }
         }
@@ -2128,9 +2189,9 @@ void BackfillBoxHistory(int symbolIndex)
 //+------------------------------------------------------------------+
 //| Helper: Calculate Safe Box Level for a specific past bar         |
 //+------------------------------------------------------------------+
-double GetBoxLevelAtBar(int symbolIndex, ENUM_TIMEFRAMES tf, int barIndex, bool isHigh)
+double GetBoxLevelAtBar(int symbolIndex, ENUM_TIMEFRAMES tf, int barIndex, bool isHigh, const string overrideSymbol = "")
 {
-   string symbol = SymbolData[symbolIndex].symbol;
+   string symbol = (overrideSymbol != "" ? overrideSymbol : SymbolData[symbolIndex].symbol);
    if(tf == PERIOD_CURRENT)
       tf = GetManagedSeriesTimeframe(symbolIndex);
    
@@ -2146,8 +2207,9 @@ double GetBoxLevelAtBar(int symbolIndex, ENUM_TIMEFRAMES tf, int barIndex, bool 
    if(barIndex + limit >= totalBars) limit = totalBars - barIndex - 1;
    if(limit <= 0) return 0;
 
-   // Check if we can use Smart Getters (Only works on Current Timeframe)
-   bool useSmart = (tf == GetManagedSeriesTimeframe(symbolIndex));
+   // Check if we can use Smart Getters (Only works on Current Timeframe of the primary analysis symbol)
+   bool useSmart = ((overrideSymbol == "" || overrideSymbol == SymbolData[symbolIndex].symbol) &&
+                    tf == GetManagedSeriesTimeframe(symbolIndex));
 
    for(int k = barIndex; k < barIndex + limit; k++)
    {
@@ -2229,7 +2291,7 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
 
    for(int i = 0; i < 7; i++)
      {
-      if(!TimeframeEnabled[i])
+      if(!MBP_IsSignalTimeframeActiveForSlot(symbolIndex, i))
          continue;
 
       // Stop if we have checked the required number of lowest timeframes
@@ -2237,6 +2299,8 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
          break;
 
       ENUM_TIMEFRAMES tf = Timeframes[i];
+      string tfSym = MBP_GetSignalSymbolForTF(symbolIndex, i);
+      if(tfSym == "") tfSym = symbol;
 
       // We need 3 distinct COMPLETED levels:
       // levels[0] = The most recent completed segment
@@ -2251,7 +2315,7 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
 
       for(int k = 1; k < 500; k++)
         {
-         double val = GetBoxLevelAtBar(symbolIndex, tf, k, (type == ORDER_TYPE_BUY));
+         double val = GetBoxLevelAtBar(symbolIndex, tf, k, (type == ORDER_TYPE_BUY), tfSym);
 
          // Logic: We are looking for distinct steps.
          // If this is the first one found, store it.
@@ -2302,7 +2366,7 @@ bool CheckBoxTrend(int symbolIndex, ENUM_ORDER_TYPE type)
       // advance a custom-chart breakout gate by itself.
       if(BoxTrend_ReqBreakout && tfsChecked == 0) // tfsChecked=0 is the lowest selected TF
         {
-         double currentPrice = iClose(symbol, tf, 0);
+         double currentPrice = iClose(tfSym, tf, 0);
          if(currentPrice <= 0.0)
             return false;
 
@@ -2457,7 +2521,7 @@ void PrintDebugValues(int symbolIndex)
 // We loop through timeframes to see which ones are working
    for(int tf = 0; tf < 7; tf++)
      {
-      if(!TimeframeEnabled[tf])
+      if(!MBP_IsSignalTimeframeActiveForSlot(symbolIndex, tf))
          continue;
 
       string tfName = EnumToString(Timeframes[tf]);
@@ -2500,7 +2564,7 @@ void PrintDebugValues(int symbolIndex)
       debugOutput += "| ATR(closed): unavailable";
      }
 
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(debugOutput);
+   if(InpLogEntrySignalDiagnostics) Print(debugOutput);
   }
 
 //+------------------------------------------------------------------+
@@ -2626,13 +2690,15 @@ void RefreshIndicator_MA1(int index)
    int activePeriod = GetActiveMAPeriod(index, 0);
    for(int tf = 0; tf < 7; tf++)
    {
-       if(!TimeframeEnabled[tf]) continue;
+       if(!MBP_IsSignalTimeframeActiveForSlot(index, tf)) continue;
        int prevHandle = SymbolData[index].MA_Handles[0][tf];
        if(prevHandle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(prevHandle, index))
           IndicatorRelease(prevHandle);
           
+       string tfSym = MBP_GetSignalSymbolForTF(index, tf);
+       if(tfSym == "") tfSym = SymbolData[index].symbol;
        // FIXED: Replaced MODE_SMA with GetMAMethod(MA1_Method)
-       SymbolData[index].MA_Handles[0][tf] = iMA(SymbolData[index].symbol, Timeframes[tf], activePeriod, 0, GetMAMethod(MA1_Method), GetMASource(MA1_Source));
+       SymbolData[index].MA_Handles[0][tf] = iMA(tfSym, Timeframes[tf], activePeriod, 0, GetMAMethod(MA1_Method), GetMASource(MA1_Source));
    }
 }
 
@@ -2643,13 +2709,15 @@ void RefreshIndicator_MA2(int index)
    int activePeriod = GetActiveMAPeriod(index, 1);
    for(int tf = 0; tf < 7; tf++)
    {
-       if(!TimeframeEnabled[tf]) continue;
+       if(!MBP_IsSignalTimeframeActiveForSlot(index, tf)) continue;
        int prevHandle = SymbolData[index].MA_Handles[1][tf];
        if(prevHandle != INVALID_HANDLE && !MBP_IsIndicatorHandleShared(prevHandle, index))
           IndicatorRelease(prevHandle);
           
+       string tfSym = MBP_GetSignalSymbolForTF(index, tf);
+       if(tfSym == "") tfSym = SymbolData[index].symbol;
        // FIXED: Replaced MODE_SMA with GetMAMethod(MA2_Method)
-       SymbolData[index].MA_Handles[1][tf] = iMA(SymbolData[index].symbol, Timeframes[tf], activePeriod, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
+       SymbolData[index].MA_Handles[1][tf] = iMA(tfSym, Timeframes[tf], activePeriod, 0, GetMAMethod(MA2_Method), GetMASource(MA2_Source));
    }
 }
 
@@ -2682,7 +2750,10 @@ int MBP_EnsureValidMAHandle(const int symbolIndex, const int maSlot, const int t
                                  (maSlot == 1 ? MA2_Source :
                                   (maSlot == 2 ? MA3_Source :
                                    (maSlot == 3 ? MA4_Source : MA5_Source))));
-   int newHandle = iMA(SymbolData[symbolIndex].symbol,
+   string tfSym = MBP_GetSignalSymbolForTF(symbolIndex, tfIndex);
+   if(tfSym == "")
+      tfSym = SymbolData[symbolIndex].symbol;
+   int newHandle = iMA(tfSym,
                        Timeframes[tfIndex],
                        GetActiveMAPeriod(symbolIndex, maSlot),
                        0,

@@ -51,6 +51,7 @@ private:
    long m_last_tick_msc;
    long m_last_published_quote_msc;
    int m_ticks_at_last_msc;
+   string m_source;
    string m_journal;
    string m_last_failure;
 
@@ -60,9 +61,17 @@ public:
                    m_draining(false), m_minute_index(0), m_minute_time(0),
                    m_last_minute(0),
                    m_last_tick_msc(0), m_last_published_quote_msc(0),
-                   m_ticks_at_last_msc(0) {}
+                   m_ticks_at_last_msc(0), m_source("") {}
 
    ~CRenkoV3Feed() { ReleaseDll(); }
+
+   void SetSourceSymbol(const string source_symbol)
+   {
+      m_source = source_symbol;
+      m_publisher.SetSourceSymbol(source_symbol);
+   }
+
+   void NoteLiveTick() { m_publisher.NoteLiveTick(); }
 
    void ReleaseDll()
    {
@@ -119,6 +128,7 @@ public:
       m_last_published_quote_msc = 0;
       m_dll = MBP_RenkoV3Create(0,0,0,0,0,0,1,wicks ? 1 : 0);
       m_publisher.Bind(owned_symbol, tick_size, display_origin, 0);
+      m_publisher.SetSourceSymbol(m_source);
    }
 
    // Once accepted, a quote remains the caller's current item until drained.
@@ -539,7 +549,7 @@ public:
          restore_rate[0].high = last.high * tick_size;
          restore_rate[0].low = last.low * tick_size;
          restore_rate[0].close = last.close * tick_size;
-         restore_rate[0].tick_volume = 1;
+         restore_rate[0].tick_volume = m_publisher.EstimateBrickTickVolumeSingle(m_source, last.started_msc, last.completed_msc);
          if(CustomRatesUpdate(owned_symbol, restore_rate, 1) != 1)
             return false;
       }
@@ -587,6 +597,7 @@ public:
       m_engineSeeded = true;
       m_last_minute = last_minute;
       m_publisher.Bind(owned_symbol, tick_size, display_origin, state.sequence);
+      m_publisher.SetSourceSymbol(m_source);
       return true;
    }
 

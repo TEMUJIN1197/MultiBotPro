@@ -38,7 +38,8 @@ double CalculateGridStartLotFromRisk(string execSymbol, int symbolIndex, double 
          profitPerLot = ComputeBridgeRiskMoneyFromStop(execSymbol, orderType, entryPrice, next, 1.0);
       if(profitPerLot <= 0 || !MathIsValidNumber(profitPerLot))
       {
-         PrintFormat("Grid start deferred for %s: entry=%g next=%g loss/lot=%g", execSymbol, entryPrice, next, profitPerLot);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("Grid start deferred for %s: entry=%g next=%g loss/lot=%g", execSymbol, entryPrice, next, profitPerLot);
          return 0.0;
       }
 
@@ -57,8 +58,9 @@ double CalculateGridStartLotFromRisk(string execSymbol, int symbolIndex, double 
          if(MaxLotSizePerTrade>0) maximum=MathMin(maximum,MaxLotSizePerTrade);
          double volume=FixedMoneyGridVolume(riskAmt,profitPerLot,minimum,maximum,
                                             SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_STEP));
-         PrintFormat("Grid start sizing %s: entry=%g next=%g distance=%g GridRiskMoney=%g %s loss/lot=%g broker_step=%g lots=%g projected loss=%g",
-                        execSymbol,entryPrice,next,distance,riskAmt,AccountInfoString(ACCOUNT_CURRENCY),profitPerLot,SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_STEP),volume,volume*profitPerLot);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+            PrintFormat("Grid start sizing %s: entry=%g next=%g distance=%g GridRiskMoney=%g %s loss/lot=%g broker_step=%g lots=%g projected loss=%g",
+                           execSymbol,entryPrice,next,distance,riskAmt,AccountInfoString(ACCOUNT_CURRENCY),profitPerLot,SymbolInfoDouble(execSymbol,SYMBOL_VOLUME_STEP),volume,volume*profitPerLot);
          return volume;
       }
       if(riskAmt > 0.0)
@@ -351,10 +353,11 @@ double CalculateAggressiveGridLot(int symbolIndex, ENUM_ORDER_TYPE type, double 
       return 0;
    finalRecoveryDist=MathMax(finalRecoveryDist,minPriceDistance);
    if(maxPriceDistance>0.0) finalRecoveryDist=MathMin(finalRecoveryDist,maxPriceDistance);
-   PrintFormat("Grid recovery %s: base=%g unit=%s base_ATR=%g source=%s recovery_multiplier=%g level=%d cap_D1_ATR_Period=%d cap_D1_ATR=%g cap_multiple=%g cap_price_distance=%g effective_distance=%g",
-               execSymbol,GridAggressiveRecovDist,EnumToString(GridAggressiveDistType),atr,source,
-               GridAggressiveRecovMult,levelIndex,MaxGridDistanceATRPeriod,dailyAtr,
-               MaxGridDistanceDailyATR,maxPriceDistance,finalRecoveryDist);
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+      PrintFormat("Grid recovery %s: base=%g unit=%s base_ATR=%g source=%s recovery_multiplier=%g level=%d cap_D1_ATR_Period=%d cap_D1_ATR=%g cap_multiple=%g cap_price_distance=%g effective_distance=%g",
+                  execSymbol,GridAggressiveRecovDist,EnumToString(GridAggressiveDistType),atr,source,
+                  GridAggressiveRecovMult,levelIndex,MaxGridDistanceATRPeriod,dailyAtr,
+                  MaxGridDistanceDailyATR,maxPriceDistance,finalRecoveryDist);
 
 // 3. DETERMINE TARGET PRICE (Retracement Point)
 // ----------------------------------------------------------------

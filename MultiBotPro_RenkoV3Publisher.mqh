@@ -24,6 +24,109 @@ private:
    double   m_last_preview_close;
    double   m_last_custom_bid;
    double   m_last_custom_ask;
+   string   m_source;
+   long     m_live_seq;
+   long     m_live_tick_count;
+   long     m_last_preview_tick_vol;
+
+   void ComputeBatchTickVolumes(const SRenkoV3Brick &bricks[], const int count, long &outVols[])
+   {
+      if(count <= 0)
+         return;
+      ArrayResize(outVols, count);
+      for(int i = 0; i < count; ++i)
+         outVols[i] = 1;
+
+      if(count == 1 && bricks[0].sequence == m_live_seq && m_live_tick_count > 1)
+      {
+         outVols[0] = m_live_tick_count;
+         m_live_tick_count = 0;
+         return;
+      }
+
+      if(m_source == "")
+         return;
+
+      if(count == 1 && bricks[0].completed_msc > 0 && bricks[0].started_msc > 0 &&
+         (bricks[0].completed_msc - bricks[0].started_msc) <= 60000)
+      {
+         outVols[0] = EstimateBrickTickVolumeSingle(m_source, bricks[0].started_msc, bricks[0].completed_msc);
+         if(m_live_seq > 0 && bricks[0].sequence >= m_live_seq)
+            m_live_tick_count = 0;
+         return;
+      }
+
+      datetime minMin = 0;
+      datetime maxMin = 0;
+      for(int i = 0; i < count; ++i)
+      {
+         long sMsc = bricks[i].started_msc;
+         long eMsc = (bricks[i].completed_msc > 0) ? bricks[i].completed_msc : bricks[i].started_msc;
+         if(sMsc <= 0) continue;
+         if(eMsc < sMsc) eMsc = sMsc;
+         datetime sMin = (datetime)(sMsc / 1000); sMin -= (sMin % 60);
+         datetime eMin = (datetime)(eMsc / 1000); eMin -= (eMin % 60);
+         if(minMin == 0 || sMin < minMin) minMin = sMin;
+         if(maxMin == 0 || eMin > maxMin) maxMin = eMin;
+      }
+      if(minMin <= 0 || maxMin < minMin)
+         return;
+
+      MqlRates m1[];
+      int nM1 = CopyRates(m_source, PERIOD_M1, minMin, maxMin, m1);
+      if(nM1 <= 0)
+         return;
+
+      int overlapCount[];
+      ArrayResize(overlapCount, nM1);
+      ArrayInitialize(overlapCount, 0);
+      int bStart[], bEnd[];
+      ArrayResize(bStart, count);
+      ArrayResize(bEnd, count);
+
+      int mPtr = 0;
+      for(int i = 0; i < count; ++i)
+      {
+         bStart[i] = -1;
+         bEnd[i] = -1;
+         long sMsc = bricks[i].started_msc;
+         long eMsc = (bricks[i].completed_msc > 0) ? bricks[i].completed_msc : bricks[i].started_msc;
+         if(sMsc <= 0) continue;
+         if(eMsc < sMsc) eMsc = sMsc;
+         datetime sMin = (datetime)(sMsc / 1000); sMin -= (sMin % 60);
+         datetime eMin = (datetime)(eMsc / 1000); eMin -= (eMin % 60);
+
+         while(mPtr > 0 && m1[mPtr].time > sMin)
+            --mPtr;
+         while(mPtr < nM1 && m1[mPtr].time < sMin)
+            ++mPtr;
+         if(mPtr >= nM1 || m1[mPtr].time > eMin)
+            continue;
+
+         int sIdx = mPtr;
+         int eIdx = mPtr;
+         while(eIdx + 1 < nM1 && m1[eIdx + 1].time <= eMin)
+            ++eIdx;
+
+         bStart[i] = sIdx;
+         bEnd[i] = eIdx;
+         for(int m = sIdx; m <= eIdx; ++m)
+            overlapCount[m]++;
+      }
+
+      for(int i = 0; i < count; ++i)
+      {
+         if(bStart[i] < 0 || bEnd[i] < bStart[i])
+            continue;
+         double v = 0.0;
+         for(int m = bStart[i]; m <= bEnd[i]; ++m)
+            v += (double)MathMax((long)1, m1[m].tick_volume) / (double)MathMax(1, overlapCount[m]);
+         outVols[i] = MathMax((long)1, (long)MathRound(v));
+      }
+
+      if(m_live_seq > 0 && bricks[count - 1].sequence >= m_live_seq)
+         m_live_tick_count = 0;
+   }
 
    datetime BrickTime(const SRenkoV3Brick &brick, const datetime previous) const
    {
@@ -45,7 +148,42 @@ public:
                          m_has_preview_rate(false), m_last_preview_time(0),
                          m_last_preview_open(0.0), m_last_preview_high(0.0),
                          m_last_preview_low(0.0), m_last_preview_close(0.0),
-                         m_last_custom_bid(0.0), m_last_custom_ask(0.0) {}
+                         m_last_custom_bid(0.0), m_last_custom_ask(0.0),
+                         m_source(""), m_live_seq(0), m_live_tick_count(0),
+                         m_last_preview_tick_vol(0) {}
+
+   void SetSourceSymbol(const string source_symbol) { m_source = source_symbol; }
+
+   void NoteLiveTick()
+   {
+      if(m_live_seq > 0 && m_live_tick_count < 100000000)
+         m_live_tick_count++;
+   }
+
+   long EstimateBrickTickVolumeSingle(const string source_symbol, const long started_msc, const long ended_msc) const
+   {
+      if(source_symbol == "" || started_msc <= 0 || ended_msc < started_msc)
+         return 1;
+      if((ended_msc - started_msc) <= 60000)
+      {
+         MqlTick ticks[];
+         int n = CopyTicksRange(source_symbol, ticks, COPY_TICKS_ALL, (ulong)started_msc, (ulong)ended_msc);
+         if(n > 0)
+            return (long)n;
+      }
+      datetime t0 = (datetime)(started_msc / 1000);
+      t0 -= (t0 % 60);
+      datetime t1 = (datetime)(ended_msc / 1000);
+      t1 -= (t1 % 60);
+      MqlRates m1[];
+      int nm1 = CopyRates(source_symbol, PERIOD_M1, t0, t1, m1);
+      if(nm1 <= 0)
+         return 1;
+      long sum = 0;
+      for(int k = 0; k < nm1; ++k)
+         sum += MathMax((long)1, m1[k].tick_volume);
+      return MathMax((long)1, sum);
+   }
 
    void Bind(const string owned_symbol, const double tick_size,
              const datetime display_origin, const long committed)
@@ -64,6 +202,9 @@ public:
       m_last_preview_close = 0.0;
       m_last_custom_bid = 0.0;
       m_last_custom_ask = 0.0;
+      m_live_seq = 0;
+      m_live_tick_count = 0;
+      m_last_preview_tick_vol = 0;
    }
 
    string LastFailure() const { return m_last_failure; }
@@ -95,11 +236,16 @@ public:
                                        quote.time_msc, m_last_quote_msc);
          return false;
       }
+      if(brick.sequence != m_live_seq)
+      {
+         m_live_seq = brick.sequence;
+         m_live_tick_count = EstimateBrickTickVolumeSingle(m_source, brick.started_msc, quote.time_msc);
+      }
       rate[0].open = brick.open * m_tick_size;
       rate[0].close = brick.close * m_tick_size;
       rate[0].high = brick.high * m_tick_size;
       rate[0].low = brick.low * m_tick_size;
-      rate[0].tick_volume = 1;
+      rate[0].tick_volume = MathMax((long)1, m_live_tick_count);
 
       const double live_bid = brick.close * m_tick_size;
       const double source_spread = MathMax(0.0, quote.ask - quote.bid);
@@ -114,7 +260,8 @@ public:
                                 rate[0].time != m_last_preview_time ||
                                 live_bid != m_last_custom_bid ||
                                 live_ask != m_last_custom_ask);
-      if(preview && !rateChanged && !tickChanged)
+      const bool volChanged = (preview && (!m_has_preview_rate || rate[0].tick_volume != m_last_preview_tick_vol));
+      if(preview && !rateChanged && !tickChanged && !volChanged)
       {
          m_last_quote_msc = quote.time_msc;
          return true;
@@ -125,7 +272,7 @@ public:
       // ticks first can make MT5 briefly synthesize a neighboring live bar
       // before the Renko rate replaces it, leaving a thin visual seam beside
       // the completed brick.
-      if(preview)
+      if(preview && (rateChanged || volChanged))
       {
          ResetLastError();
          int updated = CustomRatesUpdate(m_symbol, rate, 1);
@@ -141,6 +288,7 @@ public:
          m_last_preview_high = rate[0].high;
          m_last_preview_low = rate[0].low;
          m_last_preview_close = rate[0].close;
+         m_last_preview_tick_vol = rate[0].tick_volume;
       }
 
       // Follow the Renko V3 reference: keep custom ticks on the forming brick's
@@ -209,6 +357,8 @@ public:
          m_last_failure = StringFormat("could not allocate %d rate records", count);
          return false;
       }
+      long batchVols[];
+      ComputeBatchTickVolumes(bricks, count, batchVols);
       for(int i = 0; i < count; ++i)
       {
          if(bricks[i].sequence != m_committed + i + 1)
@@ -223,7 +373,7 @@ public:
          m_rates[i].close = bricks[i].close * m_tick_size;
          m_rates[i].high = bricks[i].high * m_tick_size;
          m_rates[i].low = bricks[i].low * m_tick_size;
-         m_rates[i].tick_volume = 1;
+         m_rates[i].tick_volume = (i < ArraySize(batchVols) && batchVols[i] > 0) ? batchVols[i] : 1;
       }
       datetime prior = m_rates[count-1].time;
       ResetLastError();

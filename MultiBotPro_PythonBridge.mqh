@@ -65,11 +65,13 @@ public:
 
       if(exePath == "" || !MBP_NativeFileExists(exePath))
       {
-         Print("ShadowMaster launch skipped: executable not found at ", exePath);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("ShadowMaster launch skipped: executable not found at ", exePath);
          return false;
       }
 
-      Print("Starting standalone ShadowMaster Artificial Intelligence engine...");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("Starting standalone ShadowMaster Artificial Intelligence engine...");
       string args = "\"" + runtime_config_path + "\"";
       int result = ShellExecuteW(0, "open", exePath, args, workingDir, 0);
       if(result <= 32)
@@ -87,7 +89,8 @@ public:
             hint = " (file/path not found)";
          else if(result == 31)
             hint = " (no associated application)";
-         Print("ShadowMaster launch FAILED. ShellExecuteW returned ", result, hint);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("ShadowMaster launch FAILED. ShellExecuteW returned ", result, hint);
          return false;
       }
       return true;

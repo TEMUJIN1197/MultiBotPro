@@ -399,7 +399,7 @@ double ComputeBridgeGridDistance(const int symbolIndex,const string execSymbol,
    if(currentGridDist < minPriceDist)
       currentGridDist = minPriceDist;
 
-   if(audit)
+   if(audit && MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
    {
       bool aggressive=GridStrategy==GRID_STRAT_AGGRESSIVE;
       PrintFormat("Grid spacing %s: strategy=%s %s=%g unit=%s base_ATR_Period=%d base_tf=%s base_ATR=%g source=%s raw_distance=%g point=%g min_points=%g cap_D1_ATR_Period=%d cap_D1_ATR=%g cap_multiple=%g cap_price_distance=%g effective_distance=%g",

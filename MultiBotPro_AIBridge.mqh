@@ -69,8 +69,15 @@ public:
       int status=MBP_ShadowLaunchStatus(launchThread,false);
       if(status==-1) return;
       launchThread=0;
-      if(status!=0) PrintFormat("ShadowMaster launch failed: Windows error %d",status);
-      else Print("ShadowMaster process created.");
+      if(status!=0)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            PrintFormat("ShadowMaster launch failed: Windows error %d",status);
+      }
+      else if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      {
+         Print("ShadowMaster process created.");
+      }
 #endif
    }
    ~CAIBridge()
@@ -118,7 +125,8 @@ public:
       PollLaunch();
       if(launchThread!=0) return true;
       launchThread=MBP_StartShadowMasterW(exePath,runtime_config_path,workingDir);
-      if(launchThread==0) Print("Could not queue ShadowMaster launch.");
+      if(launchThread==0 && MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         Print("Could not queue ShadowMaster launch.");
       return launchThread!=0;
 #else
       string target = exePath;

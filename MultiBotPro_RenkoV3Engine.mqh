@@ -59,7 +59,8 @@ private:
       if(m_last_diagnostic != 0 && now - m_last_diagnostic < 30000)
          return;
       m_last_diagnostic = now;
-      Print("[Renko V3] ", symbol, " waiting: ", reason, " (error ", error_code, ")");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[Renko V3] ", symbol, " waiting: ", reason, " (error ", error_code, ")");
    }
 
    void ReleaseProducerLock()
@@ -133,6 +134,7 @@ public:
       if(!preserve_ready || rebuild || !FileIsExist(journal))
          GlobalVariableDel(MBP_RenkoV3ReadyKey(output));
       m_feed.SetJournal(journal);
+      m_feed.SetSourceSymbol(source);
       m_preview = preview;
       const datetime first_minute = history_start - history_start % 60;
       datetime latest = 0;
@@ -247,6 +249,7 @@ public:
          quote.bid == m_last_pumped_bid &&
          quote.ask == m_last_pumped_ask)
          return true;
+      m_feed.NoteLiveTick();
 
       const ulong now = GetTickCount64();
       if(quote.bid != m_last_pumped_bid)
@@ -435,7 +438,7 @@ public:
          return;
       if(!m_use_minutes)
          m_feed.SwitchToSyncLiveCore();
-      if(m_ready && !was_ready && m_announced_sequence == 0)
+      if(m_ready && !was_ready && m_announced_sequence == 0 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print("[Renko V3] Feed ready: ", m_source, " -> ", m_output,
                ", completed bricks=", m_feed.PublishedBricks(), ", warmup_ms=", GetTickCount64()-m_started_ms);
       if(m_ready && sequence != m_announced_sequence)
