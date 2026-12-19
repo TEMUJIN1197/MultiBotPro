@@ -417,7 +417,7 @@ void CheckZoneRecovery(int symbolIndex)
    // ---------------------------------------------------------
    if(IsBridgeRuntimeEnabled())
    {
-      string stopVar = InpHedgeChannel + "_STOP_FLAG";
+      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
       // Prevent opening a new Hedge leg if the bridge is blocked
       if(GlobalVariableCheck(stopVar))
       {

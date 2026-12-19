@@ -1,4 +1,4 @@
-﻿//+------------------------------------------------------------------+
+//+------------------------------------------------------------------+
 //|                                          MultiBotPro_RiskEngine.mqh |
 //|                               Copyright 2025, Expert Advisor Pro |
 //|                              Risk Management & Equity Enforcement |
@@ -109,7 +109,6 @@ public:
       {
          m_systemState.SetCurrentDayOfYear(todayDayOfYear);
          m_systemState.SetDayStartEquity(AccountInfoDouble(ACCOUNT_EQUITY));
-         m_systemState.SetDailyStopHit(false);
          m_systemState.SetDailyStopHit(false);
          return true;
       }

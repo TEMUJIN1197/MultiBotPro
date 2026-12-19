@@ -294,6 +294,25 @@ void ResolveDashboardStatus(const int symbolIndex, string &statusStr, color &sta
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
       return;
 
+   if(m_total_stop_hit)
+   {
+      statusStr = "Total Stop";
+      statColor = clrOrangeRed;
+      return;
+   }
+   if(m_daily_stop_hit)
+   {
+      statusStr = "Daily Stop";
+      statColor = clrRed;
+      return;
+   }
+   if(IsParallelWorkerMode() && IsHedgeStopFlagActive())
+   {
+      statusStr = "Limit Stop";
+      statColor = clrRed;
+      return;
+   }
+
    if(IsPaused)
    {
       statusStr = "Paused";

@@ -136,9 +136,20 @@ public:
                                  (GetTickCount() < G_MasterUiPriorityUntilMs));
 
       // Keep active UI interactions (clicks, collapse, scale, settings, drags) top-priority
-      // without starving worker spawning when passive panels (Manual/List) stay open.
+      // without starving worker spawning or bridge equity publishing on its floor.
       if(uiInteractionBurst)
+      {
+         uint configuredBridgeMsBurst = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
+         uint bridgeFloorMsBurst = MathMax(configuredBridgeMsBurst, (uint)2000);
+         if(!workerMode && !IsDragging && !G_DashboardDragArmed && !MasterHasPendingTradeControlJob() &&
+            (m_lastBridgeProcessMs == 0 || timerNowMs < m_lastBridgeProcessMs ||
+             (timerNowMs - m_lastBridgeProcessMs) >= bridgeFloorMsBurst))
+         {
+            m_lastBridgeProcessMs = timerNowMs;
+            ProcessBridgeRequests();
+         }
          return;
+      }
 
       // Sync system state with current account after urgent UI control work (P3).
       uint syncCadenceMs = MBP_Gov_ScaleIntervalMs(500, MBP_PRIO_P3_IPC_SYNC);
@@ -160,11 +171,13 @@ public:
          dWorkers = GetTickCount64() - s0;
       }
 
-      // Bridge processing (P3 IPC sync, with guaranteed 3s publish floor so Slave equity/PnL stays fresh under GOV:RED).
-      uint bridgeCadenceMs = MathMin((uint)2000, MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC));
+      // Bridge processing (P3 IPC sync, respects InpV3_HeartbeatIntervalMs with guaranteed floor so Slave equity/PnL stays fresh under GOV:RED).
+      uint configuredBridgeMs = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
+      uint bridgeFloorMs = MathMax(configuredBridgeMs, (uint)2000);
+      uint bridgeCadenceMs = MathMin(bridgeFloorMs, MBP_Gov_ScaleIntervalMs(configuredBridgeMs, MBP_PRIO_P3_IPC_SYNC));
       bool bridgeFloorDue = (!workerMode &&
                              (m_lastBridgeProcessMs == 0 || timerNowMs < m_lastBridgeProcessMs ||
-                              (timerNowMs - m_lastBridgeProcessMs) >= 3000));
+                              (timerNowMs - m_lastBridgeProcessMs) >= bridgeFloorMs));
       if(bridgeFloorDue ||
          (MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
           ShouldRun(m_lastBridgeProcessMs, timerNowMs, bridgeCadenceMs)))
@@ -284,8 +297,22 @@ private:
    {
       if(!m_riskEngine) return;
 
-      m_riskEngine.UpdateHighWaterMark();
-      m_riskEngine.CheckAndResetDailyMetrics();
+      if(IsBridgeRuntimeEnabled() && !IsParallelWorkerMode())
+      {
+         m_systemState.SetDayStartEquity(m_day_start_equity);
+         m_systemState.SetMasterStartEquity(MasterStartEquity);
+         m_systemState.SetHighWaterMark(g_HighWaterMark);
+         m_systemState.SetTrailingStopLevel(g_TrailingStopLevel);
+         m_systemState.SetEffectiveMasterRisk(EffectiveMasterRisk);
+         m_systemState.SetDailyStopHit(m_daily_stop_hit);
+         m_systemState.SetTotalStopHit(m_total_stop_hit);
+         m_systemState.SetCurrentDayOfYear(m_current_day_of_year);
+      }
+      else
+      {
+         m_riskEngine.UpdateHighWaterMark();
+         m_riskEngine.CheckAndResetDailyMetrics();
+      }
       double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
       m_systemState.SetCacheIsTradingTime(IsTradingTime());
 

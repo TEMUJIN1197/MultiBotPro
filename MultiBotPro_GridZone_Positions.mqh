@@ -158,7 +158,7 @@ void ManageAllPositionsOnTick(int symbolIndex)
 void ResetBridgePendingRequest()
 {
    if(G_BridgePending.requestId != 0)
-      ReleaseBridgeChannelLock(InpHedgeChannel, G_BridgePending.requestId);
+      ReleaseBridgeChannelLock(MBP_GetPrimaryBridgeChannel(), G_BridgePending.requestId);
 
    G_BridgePending.active = false;
    G_BridgePending.approved = false;
@@ -173,6 +173,16 @@ void ResetBridgePendingRequest()
    G_BridgePending.proposalFile = "";
    G_BridgePending.replyFile = "";
    G_BridgePending.requestId = 0;
+   G_BridgePending.channelCount = 0;
+   for(int c = 0; c < MBP_MAX_BRIDGE_CHANNELS; c++)
+   {
+      G_BridgePending.channels[c] = "";
+      G_BridgePending.proposalFiles[c] = "";
+      G_BridgePending.replyFiles[c] = "";
+      G_BridgePending.channelUsesSqlite[c] = false;
+      G_BridgePending.channelReplyState[c] = 0;
+      G_BridgePending.channelReplyNote[c] = "";
+   }
 }
 
 string GetBridgeChannelLockFile(const string channel)
@@ -1195,16 +1205,17 @@ bool QueueBridgeProposalAsync(int symbolIndex,
                prop.sl_dist_points,
                prop.risk_money);
 
-   string proposalFile = GetProposalFile(InpHedgeChannel);
-   string replyFile    = GetReplyFile(InpHedgeChannel);
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   string bridgeChannels[];
+   int chCount = MBP_ParseMasterBridgeChannels(bridgeChannels);
    string requestId    = StringFormat("%I64d", prop.time_msc);
-   bool sqliteEnabled  = V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath);
+   bool sqliteCfgEnabled = V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath);
 
-   if(!TryAcquireBridgeChannelLock(InpHedgeChannel, prop.time_msc))
+   if(!TryAcquireBridgeChannelLock(primaryCh, prop.time_msc))
    {
       long activeRequestId = 0;
       datetime activeUntil = 0;
-      IsBridgeChannelLockActive(InpHedgeChannel, activeRequestId, activeUntil);
+      IsBridgeChannelLockActive(primaryCh, activeRequestId, activeUntil);
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Bridge proposal suppressed: channel lock active for %s (req=%I64d until=%s)",
                   execSymbol,
                   activeRequestId,
@@ -1212,40 +1223,97 @@ bool QueueBridgeProposalAsync(int symbolIndex,
       return true;
    }
 
-   if(FileIsExist(replyFile, FILE_COMMON))
-      FileDelete(replyFile, FILE_COMMON);
-   if(FileIsExist(proposalFile, FILE_COMMON))
-      FileDelete(proposalFile, FILE_COMMON);
-
-   if(sqliteEnabled)
+   for(int c = 0; c < MBP_MAX_BRIDGE_CHANNELS; c++)
    {
-      if(!V3_InsertProposalRow(InpV3_SQLitePath, InpHedgeChannel, requestId, prop))
-      {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Could not write the async proposal to SQLite. Falling back to the file bridge.");
-         sqliteEnabled = false;
-      }
-      else
-      {
-         V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_enqueued", V3_BuildProposalPayload(prop));
-      }
+      G_BridgePending.channels[c] = "";
+      G_BridgePending.proposalFiles[c] = "";
+      G_BridgePending.replyFiles[c] = "";
+      G_BridgePending.channelUsesSqlite[c] = false;
+      G_BridgePending.channelReplyState[c] = 0;
+      G_BridgePending.channelReplyNote[c] = "";
    }
 
-   if(!sqliteEnabled)
+   string payloadJson = V3_BuildProposalPayload(prop);
+   bool allQueued = true;
+   for(int c = 0; c < chCount; c++)
    {
+      string ch = bridgeChannels[c];
+      string proposalFile = GetProposalFile(ch);
+      string replyFile    = GetReplyFile(ch);
       if(FileIsExist(replyFile, FILE_COMMON))
          FileDelete(replyFile, FILE_COMMON);
+      if(FileIsExist(proposalFile, FILE_COMMON))
+         FileDelete(proposalFile, FILE_COMMON);
 
-      int h = FileOpen(proposalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-      if(h == INVALID_HANDLE)
+      bool useSqlite = sqliteCfgEnabled;
+      if(useSqlite)
       {
-         ReleaseBridgeChannelLock(InpHedgeChannel, prop.time_msc);
-         return false;
+         if(!V3_InsertProposalRow(InpV3_SQLitePath, ch, requestId, prop))
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Could not write async proposal to SQLite [", ch, "]. Falling back to file bridge.");
+            useSqlite = false;
+         }
+         else
+         {
+            V3_InsertEventRow(InpV3_SQLitePath, ch, "proposal_enqueued", payloadJson);
+         }
       }
 
-      FileWriteStruct(h, prop);
-      FileClose(h);
+      if(!useSqlite)
+      {
+         string tmpProp = proposalFile + ".tmp";
+         int h = FileOpen(tmpProp, FILE_WRITE|FILE_BIN|FILE_COMMON);
+         bool wrote = false;
+         if(h != INVALID_HANDLE)
+         {
+            uint wr = FileWriteStruct(h, prop);
+            FileFlush(h);
+            FileClose(h);
+            if(wr > 0 && FileMove(tmpProp, FILE_COMMON, proposalFile, FILE_COMMON | FILE_REWRITE))
+               wrote = true;
+            else if(FileIsExist(tmpProp, FILE_COMMON))
+               FileDelete(tmpProp, FILE_COMMON);
+         }
+         if(!wrote)
+         {
+            int hf = FileOpenRobust(proposalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+            if(hf != INVALID_HANDLE)
+            {
+               wrote = (FileWriteStruct(hf, prop) > 0);
+               FileClose(hf);
+            }
+         }
+         if(!wrote)
+         {
+            allQueued = false;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+               Print("⚠️ Failed to queue async proposal for channel [", ch, "]; rolling back.");
+            break;
+         }
+      }
+
+      G_BridgePending.channels[c] = ch;
+      G_BridgePending.proposalFiles[c] = proposalFile;
+      G_BridgePending.replyFiles[c] = replyFile;
+      G_BridgePending.channelUsesSqlite[c] = useSqlite;
+      G_BridgePending.channelReplyState[c] = 0;
+      G_BridgePending.channelReplyNote[c] = "";
    }
 
+   if(!allQueued)
+   {
+      for(int c = 0; c < chCount; c++)
+      {
+         if(G_BridgePending.proposalFiles[c] != "" && FileIsExist(G_BridgePending.proposalFiles[c], FILE_COMMON))
+            FileDelete(G_BridgePending.proposalFiles[c], FILE_COMMON);
+         if(G_BridgePending.replyFiles[c] != "" && FileIsExist(G_BridgePending.replyFiles[c], FILE_COMMON))
+            FileDelete(G_BridgePending.replyFiles[c], FILE_COMMON);
+      }
+      ReleaseBridgeChannelLock(primaryCh, prop.time_msc);
+      return false;
+   }
+
+   G_BridgePending.channelCount = chCount;
    G_BridgePending.active = true;
    G_BridgePending.approved = false;
    G_BridgePending.symbolIndex = symbolIndex;
@@ -1260,11 +1328,11 @@ bool QueueBridgeProposalAsync(int symbolIndex,
    G_BridgePending.approvedAt = 0;
    G_BridgePending.lastExecAttemptMs = 0;
    G_BridgePending.executionAttempts = 0;
-   G_BridgePending.proposalFile = proposalFile;
-   G_BridgePending.replyFile = replyFile;
+   G_BridgePending.proposalFile = G_BridgePending.proposalFiles[0];
+   G_BridgePending.replyFile = G_BridgePending.replyFiles[0];
    G_BridgePending.requestId = prop.time_msc;
 
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake queued: req=%I64d symbol=%s lots=%.2f", G_BridgePending.requestId, execSymbol, totalLot);
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake queued: req=%I64d symbol=%s lots=%.2f channels=%d", G_BridgePending.requestId, execSymbol, totalLot, chCount);
    return true;
 }
 
@@ -1274,117 +1342,191 @@ void ProcessBridgePendingRequest()
       return;
 
    bool sqliteEnabled = V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath);
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
    string requestId = StringFormat("%I64d", G_BridgePending.requestId);
-
-   if(G_BridgePending.active)
+   int chCount = G_BridgePending.channelCount;
+   if(chCount <= 0 && (G_BridgePending.active || G_BridgePending.approved))
    {
-      if(TimeCurrent() > G_BridgePending.expiresAt)
+      chCount = 1;
+      G_BridgePending.channelCount = 1;
+      G_BridgePending.channels[0] = primaryCh;
+      G_BridgePending.proposalFiles[0] = G_BridgePending.proposalFile;
+      G_BridgePending.replyFiles[0] = G_BridgePending.replyFile;
+      G_BridgePending.channelUsesSqlite[0] = sqliteEnabled;
+   }
+
+   if((G_BridgePending.active || G_BridgePending.approved) &&
+      (m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive()))
+   {
+      for(int c = 0; c < chCount; c++)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake timed out: req=%I64d", G_BridgePending.requestId);
-         if(sqliteEnabled)
+         string ch = G_BridgePending.channels[c];
+         if(G_BridgePending.channelUsesSqlite[c])
          {
             long proposalRowId = -1;
             string pendingRequestId = "";
             BridgeProposal pendingProp;
             ZeroMemory(pendingProp);
-            if(V3_SelectPendingProposalRow(InpV3_SQLitePath, InpHedgeChannel, proposalRowId, pendingRequestId, pendingProp) && pendingRequestId == requestId)
-               V3_UpdateProposalState(InpV3_SQLitePath, proposalRowId, "TIMEOUT", InpHedgeChannel);
-            V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_timeout", V3_BuildReplyPayload("timeout"));
+            if(V3_SelectPendingProposalRow(InpV3_SQLitePath, ch, proposalRowId, pendingRequestId, pendingProp) && pendingRequestId == requestId)
+               V3_UpdateProposalState(InpV3_SQLitePath, proposalRowId, "CANCELLED", ch);
+            V3_InsertEventRow(InpV3_SQLitePath, ch, "proposal_cancelled", V3_BuildReplyPayload("master_stop_active"));
          }
-         else
+         if(G_BridgePending.proposalFiles[c] != "" && FileIsExist(G_BridgePending.proposalFiles[c], FILE_COMMON))
+            FileDelete(G_BridgePending.proposalFiles[c], FILE_COMMON);
+         if(G_BridgePending.replyFiles[c] != "" && FileIsExist(G_BridgePending.replyFiles[c], FILE_COMMON))
+            FileDelete(G_BridgePending.replyFiles[c], FILE_COMMON);
+      }
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("🛡️ Async handshake aborted due to active Master stop: req=%I64d", G_BridgePending.requestId);
+      ResetBridgePendingRequest();
+      return;
+   }
+
+   if(G_BridgePending.active)
+   {
+      if(TimeCurrent() > G_BridgePending.expiresAt)
+      {
+         string timedOutChannels = "";
+         for(int c = 0; c < chCount; c++)
          {
-            if(G_BridgePending.proposalFile != "") FileDelete(G_BridgePending.proposalFile, FILE_COMMON);
-            if(G_BridgePending.replyFile != "") FileDelete(G_BridgePending.replyFile, FILE_COMMON);
+            string ch = G_BridgePending.channels[c];
+            if(G_BridgePending.channelReplyState[c] == 0)
+            {
+               if(timedOutChannels != "") timedOutChannels += ",";
+               timedOutChannels += ch;
+            }
+            if(G_BridgePending.channelUsesSqlite[c])
+            {
+               long proposalRowId = -1;
+               string pendingRequestId = "";
+               BridgeProposal pendingProp;
+               ZeroMemory(pendingProp);
+               if(V3_SelectPendingProposalRow(InpV3_SQLitePath, ch, proposalRowId, pendingRequestId, pendingProp) && pendingRequestId == requestId)
+                  V3_UpdateProposalState(InpV3_SQLitePath, proposalRowId, "TIMEOUT", ch);
+               V3_InsertEventRow(InpV3_SQLitePath, ch, "proposal_timeout", V3_BuildReplyPayload("timeout"));
+            }
+            if(G_BridgePending.proposalFiles[c] != "" && FileIsExist(G_BridgePending.proposalFiles[c], FILE_COMMON))
+               FileDelete(G_BridgePending.proposalFiles[c], FILE_COMMON);
+            if(G_BridgePending.replyFiles[c] != "" && FileIsExist(G_BridgePending.replyFiles[c], FILE_COMMON))
+               FileDelete(G_BridgePending.replyFiles[c], FILE_COMMON);
          }
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("🛡️ Async handshake timed out: req=%I64d waiting=[%s]", G_BridgePending.requestId, timedOutChannels);
          ResetBridgePendingRequest();
          return;
       }
 
-      if(sqliteEnabled)
+      int approvedCount = 0;
+      for(int c = 0; c < chCount; c++)
       {
-         long replyRowId = -1;
+         if(G_BridgePending.channelReplyState[c] == 1)
+         {
+            approvedCount++;
+            continue;
+         }
+         string ch = G_BridgePending.channels[c];
+         bool gotReply = false;
          int replyAction = -1;
          string payloadJson = "";
-         if(V3_SelectReplyRow(InpV3_SQLitePath, InpHedgeChannel, requestId, replyRowId, replyAction, payloadJson))
-         {
-            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, InpHedgeChannel);
 
-           if(replyAction == 1)
-           {
-              G_BridgePending.active = false;
-              G_BridgePending.approved = true;
-               G_BridgePending.approvedAt = TimeCurrent();
-               G_BridgePending.lastExecAttemptMs = 0;
-               G_BridgePending.executionAttempts = 0;
-               V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_approved", payloadJson);
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake approved: req=%I64d", G_BridgePending.requestId);
-           }
-           else
-           {
-               string denialNote = V3_ExtractJSONValue(payloadJson, "note");
-               if(denialNote == "")
-                  denialNote = "denied";
-               int cooldownMinutes = (InpV3_PauseCooldownMinutes > 0) ? InpV3_PauseCooldownMinutes : 2;
-               string deniedSymbol = "";
-               if(G_BridgePending.symbolIndex >= 0 && G_BridgePending.symbolIndex < ArraySize(SymbolData))
-               {
-                  deniedSymbol = GetManagedBaseSymbol(G_BridgePending.symbolIndex);
-                  if(deniedSymbol == "")
-                     deniedSymbol = GetBaseSymbol(SymbolData[G_BridgePending.symbolIndex].symbol);
-               }
-               if((denialNote == "lot_calc_failed" || denialNote == "symbol_limit") && deniedSymbol != "")
-               {
-                  SetSymbolHedgeCooldown(deniedSymbol, cooldownMinutes);
-                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
-                     PrintFormat("⚠️ Async handshake denied: req=%I64d symbol=%s reason=%s (cooldown scoped to %s for %dm)",
-                                 G_BridgePending.requestId, deniedSymbol, denialNote, deniedSymbol, cooldownMinutes);
-               }
-               else
-               {
-                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async handshake denied: req=%I64d reason=%s", G_BridgePending.requestId, denialNote);
-                  double resumeAt = (double)(TimeCurrent() + (cooldownMinutes * 60));
-                  GlobalVariableSet(InpHedgeChannel + "_COOLDOWN_TIMER", resumeAt);
-                  GlobalVariableSet(InpHedgeChannel + "_PAUSE_FLAG", 1.0);
-               }
-               V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_denied", payloadJson);
-               ResetBridgePendingRequest();
+         if(G_BridgePending.channelUsesSqlite[c])
+         {
+            long replyRowId = -1;
+            if(V3_SelectReplyRow(InpV3_SQLitePath, ch, requestId, replyRowId, replyAction, payloadJson))
+            {
+               V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, ch);
+               gotReply = true;
             }
          }
-         return;
-      }
-
-      if(FileIsExist(G_BridgePending.replyFile, FILE_COMMON))
-      {
-         int hr = FileOpen(G_BridgePending.replyFile, FILE_READ|FILE_BIN|FILE_COMMON);
-         if(hr != INVALID_HANDLE)
+         else if(G_BridgePending.replyFiles[c] != "" && FileIsExist(G_BridgePending.replyFiles[c], FILE_COMMON))
          {
-            BridgeReply reply;
-            ZeroMemory(reply);
-            FileReadStruct(hr, reply);
-            FileClose(hr);
-
-            FileDelete(G_BridgePending.replyFile, FILE_COMMON);
-            if(G_BridgePending.proposalFile != "") FileDelete(G_BridgePending.proposalFile, FILE_COMMON);
-
-            if(reply.action == 1)
+            int hr = FileOpen(G_BridgePending.replyFiles[c], FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+            if(hr != INVALID_HANDLE)
             {
-               G_BridgePending.active = false;
-               G_BridgePending.approved = true;
-               G_BridgePending.approvedAt = TimeCurrent();
-               G_BridgePending.lastExecAttemptMs = 0;
-               G_BridgePending.executionAttempts = 0;
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake approved: req=%I64d", G_BridgePending.requestId);
+               BridgeReply reply;
+               ZeroMemory(reply);
+               if(FileSize(hr) >= (ulong)sizeof(BridgeReply) && FileReadStruct(hr, reply) > 0)
+               {
+                  replyAction = reply.action;
+                  gotReply = true;
+               }
+               FileClose(hr);
+               if(gotReply)
+               {
+                  FileDelete(G_BridgePending.replyFiles[c], FILE_COMMON);
+                  if(G_BridgePending.proposalFiles[c] != "" && FileIsExist(G_BridgePending.proposalFiles[c], FILE_COMMON))
+                     FileDelete(G_BridgePending.proposalFiles[c], FILE_COMMON);
+               }
+            }
+         }
+
+         if(!gotReply)
+            continue;
+
+         if(replyAction == 1)
+         {
+            G_BridgePending.channelReplyState[c] = 1;
+            G_BridgePending.channelReplyNote[c] = "approved";
+            approvedCount++;
+            if(G_BridgePending.channelUsesSqlite[c])
+               V3_InsertEventRow(InpV3_SQLitePath, ch, "proposal_approved", payloadJson);
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("🛡️ Async handshake approved [%s]: req=%I64d (%d/%d)", ch, G_BridgePending.requestId, approvedCount, chCount);
+         }
+         else
+         {
+            string denialNote = (payloadJson != "") ? V3_ExtractJSONValue(payloadJson, "note") : "denied";
+            if(denialNote == "")
+               denialNote = "denied";
+            G_BridgePending.channelReplyState[c] = -1;
+            G_BridgePending.channelReplyNote[c] = denialNote;
+
+            int cooldownMinutes = (InpV3_PauseCooldownMinutes > 0) ? InpV3_PauseCooldownMinutes : 2;
+            string deniedSymbol = "";
+            if(G_BridgePending.symbolIndex >= 0 && G_BridgePending.symbolIndex < ArraySize(SymbolData))
+            {
+               deniedSymbol = GetManagedBaseSymbol(G_BridgePending.symbolIndex);
+               if(deniedSymbol == "")
+                  deniedSymbol = GetBaseSymbol(SymbolData[G_BridgePending.symbolIndex].symbol);
+            }
+            if((denialNote == "lot_calc_failed" || denialNote == "symbol_limit") && deniedSymbol != "")
+            {
+               SetSymbolHedgeCooldown(deniedSymbol, cooldownMinutes);
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                  PrintFormat("⚠️ Async handshake denied [%s]: req=%I64d symbol=%s reason=%s (cooldown scoped to %s for %dm)",
+                              ch, G_BridgePending.requestId, deniedSymbol, denialNote, deniedSymbol, cooldownMinutes);
             }
             else
             {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async handshake denied: req=%I64d", G_BridgePending.requestId);
-               int cooldownMinutes = (InpV3_PauseCooldownMinutes > 0) ? InpV3_PauseCooldownMinutes : 2;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                  PrintFormat("⚠️ Async handshake denied [%s]: req=%I64d reason=%s", ch, G_BridgePending.requestId, denialNote);
                double resumeAt = (double)(TimeCurrent() + (cooldownMinutes * 60));
-               GlobalVariableSet(InpHedgeChannel + "_COOLDOWN_TIMER", resumeAt);
-               GlobalVariableSet(InpHedgeChannel + "_PAUSE_FLAG", 1.0);
-               ResetBridgePendingRequest();
+               GlobalVariableSet(primaryCh + "_COOLDOWN_TIMER", resumeAt);
+               GlobalVariableSet(primaryCh + "_PAUSE_FLAG", 1.0);
             }
+            for(int rc = 0; rc < chCount; rc++)
+            {
+               if(G_BridgePending.proposalFiles[rc] != "" && FileIsExist(G_BridgePending.proposalFiles[rc], FILE_COMMON))
+                  FileDelete(G_BridgePending.proposalFiles[rc], FILE_COMMON);
+               if(G_BridgePending.replyFiles[rc] != "" && FileIsExist(G_BridgePending.replyFiles[rc], FILE_COMMON))
+                  FileDelete(G_BridgePending.replyFiles[rc], FILE_COMMON);
+            }
+            if(G_BridgePending.channelUsesSqlite[c])
+               V3_InsertEventRow(InpV3_SQLitePath, ch, "proposal_denied", payloadJson);
+            ResetBridgePendingRequest();
+            return;
          }
+      }
+
+      if(approvedCount >= chCount)
+      {
+         G_BridgePending.active = false;
+         G_BridgePending.approved = true;
+         G_BridgePending.approvedAt = TimeCurrent();
+         G_BridgePending.lastExecAttemptMs = 0;
+         G_BridgePending.executionAttempts = 0;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("🛡️ Async handshake fully approved (%d/%d channels): req=%I64d", approvedCount, chCount, G_BridgePending.requestId);
       }
       return;
    }
@@ -1405,7 +1547,7 @@ void ProcessBridgePendingRequest()
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async execution expired: req=%I64d", G_BridgePending.requestId);
       if(sqliteEnabled)
-         V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_exec_expired", V3_BuildReplyPayload("execution_timeout"));
+         V3_InsertEventRow(InpV3_SQLitePath, primaryCh, "proposal_exec_expired", V3_BuildReplyPayload("execution_timeout"));
       ResetBridgePendingRequest();
       return;
    }
@@ -1425,7 +1567,7 @@ void ProcessBridgePendingRequest()
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat("🛡️ Async handshake executed: req=%I64d", G_BridgePending.requestId);
       if(sqliteEnabled)
-         V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_executed", V3_BuildReplyPayload("executed"));
+         V3_InsertEventRow(InpV3_SQLitePath, primaryCh, "proposal_executed", V3_BuildReplyPayload("executed"));
       ResetBridgePendingRequest();
       return;
    }
@@ -1434,7 +1576,7 @@ void ProcessBridgePendingRequest()
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat("⚠️ Async execution failed after retries: req=%I64d", G_BridgePending.requestId);
       if(sqliteEnabled)
-         V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "proposal_exec_failed", V3_BuildReplyPayload("retry_limit"));
+         V3_InsertEventRow(InpV3_SQLitePath, primaryCh, "proposal_exec_failed", V3_BuildReplyPayload("retry_limit"));
       ResetBridgePendingRequest();
    }
 }
@@ -1492,7 +1634,8 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
    {
       long activeRequestId = 0;
       datetime activeUntil = 0;
-      if(IsBridgeChannelLockActive(InpHedgeChannel, activeRequestId, activeUntil))
+      string primaryCh = MBP_GetPrimaryBridgeChannel();
+      if(IsBridgeChannelLockActive(primaryCh, activeRequestId, activeUntil))
       {
          static ulong lastBridgeLockLog = 0;
          ulong nowMs = GetTickCount();
@@ -1517,7 +1660,7 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
    // This breaks the "Rogue Trade" loop by checking the flag BEFORE the handshake.
    if(IsBridgeRuntimeEnabled())
    {
-       string stopVar = InpHedgeChannel + "_STOP_FLAG";
+       string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
        if(GlobalVariableCheck(stopVar))
        {
            if(GlobalVariableGet(stopVar) > 0.1)
@@ -1897,56 +2040,89 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
             " sl_pts=", DoubleToString(prop.sl_dist_points, 1),
             " risk=$", DoubleToString(prop.risk_money, 2));
 
-      string proposalFile = GetProposalFile(InpHedgeChannel);
-      string replyFile    = GetReplyFile(InpHedgeChannel);
+      string bChannels[];
+      int bChCount = MBP_ParseMasterBridgeChannels(bChannels);
+      string propFiles[];
+      string repFiles[];
+      int chStates[];
+      ArrayResize(propFiles, bChCount);
+      ArrayResize(repFiles, bChCount);
+      ArrayResize(chStates, bChCount);
+      ArrayInitialize(chStates, 0);
 
-      if(FileIsExist(replyFile, FILE_COMMON)) FileDelete(replyFile, FILE_COMMON);
-
-      int h = FileOpen(proposalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-      if(h != INVALID_HANDLE)
+      for(int bc = 0; bc < bChCount; bc++)
       {
-         FileWriteStruct(h, prop);
-         FileClose(h);
-      }
-      else
-      {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Failed to write the handshake proposal. Trade entry aborted.");
-         return;
+         propFiles[bc] = GetProposalFile(bChannels[bc]);
+         repFiles[bc]  = GetReplyFile(bChannels[bc]);
+         if(FileIsExist(repFiles[bc], FILE_COMMON)) FileDelete(repFiles[bc], FILE_COMMON);
+         int h = FileOpenRobust(propFiles[bc], FILE_WRITE|FILE_BIN|FILE_COMMON);
+         if(h != INVALID_HANDLE)
+         {
+            FileWriteStruct(h, prop);
+            FileClose(h);
+         }
+         else
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Failed to write handshake proposal [", bChannels[bc], "]. Trade entry aborted.");
+            for(int rc = 0; rc < bc; rc++)
+               if(FileIsExist(propFiles[rc], FILE_COMMON)) FileDelete(propFiles[rc], FILE_COMMON);
+            return;
+         }
       }
 
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("🛡️ Handshake sent. Lots: ", DoubleToString(totalLotSize, 2), " | waiting for slave approval.");
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("🛡️ Handshake sent (", bChCount, " channel(s)). Lots: ", DoubleToString(totalLotSize, 2), " | waiting for slave approval.");
 
       bool confirmed = false;
+      bool denied = false;
       int timeoutMs = (InpV3_HandshakeTimeoutMs > 0) ? InpV3_HandshakeTimeoutMs : 3000;
       ulong deadlineMs = GetTickCount64() + (ulong)timeoutMs;
 
-      while(GetTickCount64() < deadlineMs)
+      while(GetTickCount64() < deadlineMs && !denied)
       {
-         if(FileIsExist(replyFile, FILE_COMMON))
+         int approvedCnt = 0;
+         for(int bc = 0; bc < bChCount; bc++)
          {
-            int hr = FileOpen(replyFile, FILE_READ|FILE_BIN|FILE_COMMON);
-            if(hr != INVALID_HANDLE)
+            if(chStates[bc] == 1)
             {
-               BridgeReply reply;
-               ZeroMemory(reply);
-               FileReadStruct(hr, reply);
-               FileClose(hr);
-
-               if(reply.action == 1)
+               approvedCnt++;
+               continue;
+            }
+            if(FileIsExist(repFiles[bc], FILE_COMMON))
+            {
+               int hr = FileOpen(repFiles[bc], FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+               if(hr != INVALID_HANDLE)
                {
-                  confirmed = true;
-                  if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("🛡️ Handshake confirmed by the slave. Executing trade.");
-               }
-               else
-               {
-                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Handshake denied by the slave. Trade entry aborted.");
-               }
+                  BridgeReply reply;
+                  ZeroMemory(reply);
+                  FileReadStruct(hr, reply);
+                  FileClose(hr);
+                  FileDelete(repFiles[bc], FILE_COMMON);
+                  FileDelete(propFiles[bc], FILE_COMMON);
 
-               FileDelete(replyFile, FILE_COMMON);
-               FileDelete(proposalFile, FILE_COMMON);
-               break;
+                  if(reply.action == 1)
+                  {
+                     chStates[bc] = 1;
+                     approvedCnt++;
+                  }
+                  else
+                  {
+                     chStates[bc] = -1;
+                     denied = true;
+                     if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Handshake denied by slave [", bChannels[bc], "]. Trade entry aborted.");
+                     break;
+                  }
+               }
             }
          }
+
+         if(approvedCnt >= bChCount)
+         {
+            confirmed = true;
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("🛡️ Handshake confirmed by all ", bChCount, " slave(s). Executing trade.");
+            break;
+         }
+         if(denied)
+            break;
 
          if(MBP_ShouldAllowBlockingTradeWait("bridge_handshake"))
             Sleep(5);
@@ -1954,10 +2130,15 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
             break;
       }
 
+      for(int bc = 0; bc < bChCount; bc++)
+      {
+         if(FileIsExist(propFiles[bc], FILE_COMMON)) FileDelete(propFiles[bc], FILE_COMMON);
+         if(FileIsExist(repFiles[bc], FILE_COMMON)) FileDelete(repFiles[bc], FILE_COMMON);
+      }
+
       if(!confirmed)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("⚠️ Handshake timed out or rejected. Slave did not confirm.");
-         FileDelete(proposalFile, FILE_COMMON);
+         if(!denied && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("⚠️ Handshake timed out or rejected. Slave(s) did not confirm.");
          return;
       }
    }

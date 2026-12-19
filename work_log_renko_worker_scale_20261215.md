@@ -829,3 +829,93 @@
 - `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,411,586` bytes | SHA256 `DE89503574B1A041B15F9DF177FBD93564B731D74FE0DD0C83CDDADD31E4E034`
 - `SynaptixGovernor\SynaptixGovernor.dll` == `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
 - `Output\Synaptix_Prime_Setup.exe`: `54,959,533` bytes | SHA256 `B4B9416928931BE3FB97CB115CD114DD879B0037D91E8CAECB2973229E88F536`
+
+
+---
+
+## Batch 18 (2026-12-19): Worker Self-Close Charts, Multi-Slave Channels, Durable Equity Baselines, Bug Audit & Multi-Renko Stuck Chart Fixes
+
+### Backup & Revert
+- Backup folder: `backups\pre_worker_close_multislave_renko_fix_20261219\` (20 backed-up source files)
+- Manifest: `backups\pre_worker_close_multislave_renko_fix_20261219\manifest_sha256.txt`
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_worker_close_multislave_renko_fix_20261219\revert.ps1`
+
+### Changes Implemented
+1. **Worker Chart Self-Close on Coordinator Removal ([MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Added `MBP_IsCoordinatorShutdownActiveForWorker()` and updated `MBP_WorkerShouldStopForMissingCoordinator()` to clean up status/heartbeat files (including stale `PreAdoption` template) and call `ExpertRemove()`.
+   - Updated `Master_OnDeinit()` so workers close their own chart via `ChartClose(ChartID())` at the end of deinit (skipping hot reloads and `REASON_CHARTCLOSE`/`REASON_CLOSE`), while Coordinator publishes the shutdown GV, removes the alive heartbeat, and lets active workers self-close in parallel (closing only idle unassigned worker charts directly).
+   - Tightened `PreAdoption` template saving to external custom symbols only.
+2. **Multi-Slave Comma-Separated Bridge Channels & 16-Slot SQLite Pool ([hedgeBridge.mqh](hedgeBridge.mqh), [MultiBotPro_HedgeBridge.mqh](MultiBotPro_HedgeBridge.mqh), [MultiBotPro_Defines.mqh](MultiBotPro_Defines.mqh), [MultiBotPro.mq5](MultiBotPro.mq5), [MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh), [MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh), [MultiBotPro_GridZone_Recovery.mqh](MultiBotPro_GridZone_Recovery.mqh), [MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh), [MultiBotPro_Indicators.mqh](MultiBotPro_Indicators.mqh), [MultiBotPro_Scheduler.mqh](MultiBotPro_Scheduler.mqh)):**
+   - Expanded SQLite bridge handle pool to `V3_MAX_CACHED_BRIDGE_DBS = 16` with `V3_InitBridgeDbPool()` and round-robin eviction; kept `hedgeBridge.mqh` and `MultiBotPro_HedgeBridge.mqh` byte-for-byte identical.
+   - Added `MBP_MAX_BRIDGE_CHANNELS = 16`, `MBP_ParseMasterBridgeChannels()`, and multi-channel arrays on `SBridgePendingRequest` so `InpHedgeChannel` accepts comma-separated unique channel IDs (e.g., `HEDGE_A,HEDGE_B`).
+   - Updated `QueueBridgeProposalAsync()`, `ProcessBridgePendingRequest()`, `OpenTrade()`, direct stack handshake, `WipeAllTerminalGlobalVariables()`, and idle SQLite maintenance to operate across all parsed channels.
+   - Added independent per-Slave `Slave_InpTargetGain` (`0=Master Default`) and wired `Slave_InpEnableLateStageSingleSymbolLock` and `Slave_FailsafeTimeoutSeconds` in [MultiBotPro_SlaveRuntime.mqh](MultiBotPro_SlaveRuntime.mqh).
+3. **Durable Per-Channel Master & Slave Equity Baselines ([MultiBotPro.mq5](MultiBotPro.mq5), [MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), [MultiBotPro_SlaveRuntime.mqh](MultiBotPro_SlaveRuntime.mqh)):**
+   - Added `SMbpEquityBaseline` persisted atomically (`.tmp` + `FileMove`) per channel and account/server hash, with `DEAL_TYPE_BALANCE`/`CREDIT`/`CORRECTION` catch-up reconciliation so `current equity - initial equity` remains accurate across Master reinstalls, setting changes, and update-frequency changes until Reset Counters is pressed.
+   - Replaced fresh-boot `reset_id = TimeGMT()` with `reset_id = 0` to prevent spurious Slave resets when reinstalling Master.
+   - Hardened `MasterPublishBridgeState()` (respects `InpV3_HeartbeatIntervalMs`, zero-equity guard, atomic file fallback, immediate publish on init/deals, not blocked by passive `G_MasterUiPriorityUntilMs`) and `Slave_LoadLatestMasterState()` (shared read, size check, zero-equity guard, equal-heartbeat tie-break preferring `reset_id`, stale-status reporting while keeping last cached panel values).
+4. **Multi-Renko Stuck Chart Root-Cause Fixes ([MultiBotPro_RenkoV3Engine.mqh](MultiBotPro_RenkoV3Engine.mqh), [MultiBotPro_RenkoV3Reader.mqh](MultiBotPro_RenkoV3Reader.mqh), [MultiBotPro_RenkoV3Feed.mqh](MultiBotPro_RenkoV3Feed.mqh), [MultiBotPro_RenkoV3Sizing.mqh](MultiBotPro_RenkoV3Sizing.mqh), [MultiBotPro_RenkoV3Publisher.mqh](MultiBotPro_RenkoV3Publisher.mqh), [MultiBotPro_ChartFactory.mqh](MultiBotPro_ChartFactory.mqh), [MultiBotPro_MasterRuntime.mqh](MultiBotPro_MasterRuntime.mqh)):**
+   - Pumped ready Renko feeds on cadence *before* bounded warmup bursts in both `MasterPumpRenkoV3LiveFeeds()` and `MasterPumpWorkerRenkoV3Feeds()` so warming symbols cannot starve live charts.
+   - Fixed `ProcessLiveTick()` no longer returning early on identical quotes (ensuring deferred previews, ready heartbeats, and checkpoints continue), tolerated `<= 5000ms` backwards tick jitter, added `SymbolSelect(source, true)` recovery, fast-forwarded empty `0`-tick windows (up to 8 windows / 5ms bound), added `40`-consecutive-error breakout in `PumpTicks`, removed brittle `ordinal != expected` rejection in `PushRecordedTick`/`PushRecordedTickBatch`, preserved prior valid ATR across D1 rollover blips, and wired `m_chart_id` + `ChartRedraw(m_chart_id)` on brick/preview updates.
+5. **Bug Audit Notes:**
+   - Removed duplicate `SetDailyStopHit(false)` in [MultiBotPro_RiskEngine.mqh](MultiBotPro_RiskEngine.mqh).
+   - Confirmed [MultiBotPro_GridZone_Analysis.mqh](MultiBotPro_GridZone_Analysis.mqh) line `1793` (`stack spacing wait`) is already guarded inside `if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT) && ...)` at line `1783` (no edit required).
+   - **Audit observation (unchanged):** In [MultiBotPro.mq5](MultiBotPro.mq5), `m_daily_stop_hit` and `m_total_stop_hit` are initialized/reset/published but never assigned `true`; `InpMasterTargetProfit`, `InpMasterDailyLoss`, and `InpMasterDailyProfit` are currently published into `HedgeState` / displayed rather than enforcing hard auto-close stops inside Master.
+
+### Verification & Final Artifact Hashes
+- Input audit (`MultiBotPro.mq5`, `input` declarations): `TotalInputs=377 MissingCommentCount=0 Over60Count=0`
+- MQL5 compile (`compile_batch18_20261219.log`): `Result: 0 errors, 0 warnings, 179571 ms elapsed, cpu='X64 Regular'`
+- Repo check (`scripts\check.ps1`): `Bridge includes are synchronized.` / `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Locked files untouched:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh`: `4432E105A43CDD6CD823CA0F257CE507155E11CA1E8818EAAB8E9B0D8C6438DE`
+- Packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (35.797 sec)`, `Installer build complete`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,448,134` bytes | SHA256 `E929C2C1A3B8765CE918335E6C85CA4A8503F03B3740074D48107521AE19E4A6`
+- `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `54,998,288` bytes | SHA256 `7335C73378FC8713CD5DDE0D4F9260972AE85C6177B23EDBD9D3204083C6889F`
+
+
+---
+
+## Batch 19 (2026-12-19): Enforce Master Auto-Close Risk Stops & Trailing High-Water Mark
+
+### Backup & Revert
+- Backup folder: `backups\pre_master_autoclose_stops_20261219\` (7 backed-up source files)
+- Manifest: `backups\pre_master_autoclose_stops_20261219\manifest_sha256.txt`
+- Revert command: `powershell -ExecutionPolicy Bypass -File backups\pre_master_autoclose_stops_20261219\revert.ps1` (AST-validated cleanly: `0` parse errors)
+
+### Changes Implemented
+1. **Multi-Channel Stop-Flag Helper ([MultiBotPro_Helpers.mqh](MultiBotPro_Helpers.mqh)):**
+   - Added `IsHedgeStopFlagActive()` checking `<ch>_STOP_FLAG` across all comma-separated channels in `InpHedgeChannel` and updated `IsHedgeBlocked()` to use it.
+2. **Master Auto-Close Threshold Enforcement & Persisted State ([MultiBotPro.mq5](MultiBotPro.mq5)):**
+   - Enforced all 5 thresholds under `DIV_HEDGE_MAIN` (`0` disables each respective stop):
+     - `InpMasterDailyLoss`: sets `m_daily_stop_hit` when `dailyPnL <= -InpMasterDailyLoss`.
+     - `InpMasterDailyProfit`: sets `m_daily_stop_hit` when `dailyPnL >= InpMasterDailyProfit`.
+     - `InpMasterTargetProfit`: sets `m_total_stop_hit` when `totalPnL >= InpMasterTargetProfit`.
+     - Static `InpMasterRisk` (`RISK_STATIC`): sets `m_total_stop_hit` when `totalPnL <= -InpMasterRisk`.
+     - Trailing `InpTrailPercent` + `InpTrailBase` (`RISK_TRAILING`): tracks `g_HighWaterMark` (`TRAIL_BALANCE`, `TRAIL_EQUITY`, or `TRAIL_MAX_BAL_EQ`, persisted in `SMbpEquityBaseline.high_water_mark` without changing struct layout and adjusted for balance/credit/correction deals), sets `g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk`, and triggers `m_total_stop_hit` when `g_HighWaterMark - currentEquity >= EffectiveMasterRisk`.
+   - Added `Master_SyncStopFlagGVs()`, `Master_SavePersistedStopState()`, `Master_LoadPersistedStopState()`, `Master_UpdateTrailingHighWaterMark()`, `Master_ClosePositionsForRiskStop()`, and `Master_EnforceRiskStopThresholds()`.
+   - Wired enforcement into both `Master_OnTimer()` (250 ms cadence, active even when the Coordinator chart has no ticks or during passive UI priority) and `Master_OnTick()`.
+   - Closing uses `CloseAllGridPositions(i, reason)` + `CloseAllGlobalPositions(reason)` + immediate `FlushBridgeSignalQueue()`, clears banks & resets tracking once flat, skips blocking waits on `"Limit Hit"` reasons, and retries with `15 s` backoff on market-closed/disabled/connection retcodes or `1 s` otherwise.
+   - `Daily Stop` auto-clears at the 5 PM NY session rollover; `Total Stop` persists across restarts until cleared by `Master Reset` (or single-channel Slave reset).
+   - Fixed `Master_OnTradeTransaction()` so `DEAL_ENTRY_IN` closes rogue entries opened during an active stop while `DEAL_ENTRY_OUT`/`DEAL_ENTRY_OUT_BY` continue emitting Slave close signals.
+3. **Handshake, OR Reversal, Coordinator Sync & Status Display ([MultiBotPro_GridZone_Positions.mqh](MultiBotPro_GridZone_Positions.mqh), [MultiBotPro_TradeEntry.mqh](MultiBotPro_TradeEntry.mqh), [MultiBotPro_Coordinator.mqh](MultiBotPro_Coordinator.mqh), [MultiBotPro_Dashboard.mqh](MultiBotPro_Dashboard.mqh), [MultiBotPro_SlaveRuntime.mqh](MultiBotPro_SlaveRuntime.mqh)):**
+   - Aborts pending/approved async bridge handshakes when a Master stop activates (marking SQLite rows `CANCELLED` and cleaning common files).
+   - Added `IsHedgeBlocked()` / `IsSymbolHedgeBlocked()` guard to `CheckORReversalSignals()`.
+   - Synced `CCoordinator::SyncAccountState()` from Master's authoritative stop/HWM/day-start values in Master mode (leaving Standalone `CRiskEngine` behavior unchanged).
+   - Displayed `Total Stop` / `Daily Stop` / `Limit Stop` on Master/Worker dashboards and `Total Stop` / `Daily Stop` on Slave status bar.
+   - Added `IsHedgeStopFlagActive()` / stop-flag checks to `IsDashboardEligibleToSearch()`, and logged a reminder when resuming while a Master stop remains active.
+
+### Verification & Final Artifact Hashes
+- MQL5 compile (`compile_batch19_20261219.log`): `Result: 0 errors, 0 warnings, 118824 ms elapsed, cpu='X64 Regular'` (`NewerSourcesCount=0`, `NewUnguardedPrints=0`)
+- Repo check (`scripts\check.ps1`): `Bridge includes are synchronized.` / `CHECK COMPLETE: 0 warning(s), 0 error(s).`
+- Input audit (`MultiBotPro.mq5`): `TotalInputs=377 MissingCommentCount=0 Over60Count=0`
+- Locked files untouched:
+  - `MultiBotPro_RenkoV3Core.mqh`: `EBFA2D82EC55FF4E24DFA2975404B4C7BE26EABEBFA549D8E25610B85AB17E41`
+  - `MultiBotWorker\MultiBotWorker.cpp`: `EA29A191B10653C343F0F0DBFF981BFB54AFD689CE2CD02085948EBFA7A9D0CD`
+  - `hedgeBridge.mqh` == `MultiBotPro_HedgeBridge.mqh`: `4432E105A43CDD6CD823CA0F257CE507155E11CA1E8818EAAB8E9B0D8C6438DE`
+- Packaging (`scripts\build.ps1 -SkipMql -SkipDll`): `ShadowMaster runtime OK`, `Successful compile (37.110 sec)`, `Installer build complete`
+- `MultiBotPro.ex5` == `PackageStage\E\SynaptixPrime.ex5`: `1,461,160` bytes | SHA256 `9ECB9C1E862F5D774370A39E0C7886F79D831173310F5F56382B8FEA36F27716`
+- `SynaptixGovernor.dll` == `PackageStage\L\SynaptixGovernor.dll`: `690,833` bytes | SHA256 `D67240C4E3C6657DA23C46E2DFDA57BB26A97499B4EBFDF1E45B807AE1BA0523`
+- `Output\Synaptix_Prime_Setup.exe`: `55,013,782` bytes | SHA256 `DA2A5B19BCA05D8D9CAD15204DCF63F3D4DC5ABA87DA398A26D591FCC7632B26`

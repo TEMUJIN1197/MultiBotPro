@@ -38,6 +38,7 @@ private:
    double m_tick_size;
    bool m_wicks;
    bool m_failed;
+   bool m_journaled_pending;
    int m_pending;
    long m_pending_price;
    long m_pending_time;
@@ -56,7 +57,7 @@ private:
    string m_last_failure;
 
 public:
-   CRenkoV3Feed() : m_dll(0), m_lastDrainFull(false), m_engineSeeded(false), m_tick_size(0), m_wicks(false), m_failed(false), m_pending(0),
+   CRenkoV3Feed() : m_dll(0), m_lastDrainFull(false), m_engineSeeded(false), m_tick_size(0), m_wicks(false), m_failed(false), m_journaled_pending(false), m_pending(0),
                    m_pending_price(0), m_pending_time(0), m_pending_size(0),
                    m_draining(false), m_minute_index(0), m_minute_time(0),
                    m_last_minute(0),
@@ -70,6 +71,10 @@ public:
       m_source = source_symbol;
       m_publisher.SetSourceSymbol(source_symbol);
    }
+
+   void SetChartId(const long chart_id) { m_publisher.SetChartId(chart_id); }
+
+   bool HasPendingDrain() const { return (m_pending > 0 || m_lastDrainFull || m_draining); }
 
    void NoteLiveTick() { m_publisher.NoteLiveTick(); }
 
@@ -117,6 +122,7 @@ public:
       m_wicks = wicks;
       m_engineSeeded = false;
       m_failed = false;
+      m_journaled_pending = false;
       m_pending = 0;
       m_draining = false;
       m_lastDrainFull = false;
@@ -138,10 +144,14 @@ public:
       if(m_pending > 0)
       {
          m_failed = true;
-         if(m_journal != "" && !MBP_WriteRenkoV3Bricks(m_journal, m_batch, m_pending))
+         if(!m_journaled_pending && m_journal != "")
          {
-            m_last_failure = "brick journal write failed";
-            return false;
+            if(!MBP_WriteRenkoV3Bricks(m_journal, m_batch, m_pending))
+            {
+               m_last_failure = "brick journal write failed";
+               return false;
+            }
+            m_journaled_pending = true;
          }
          if(!m_publisher.Publish(m_batch, m_pending))
          {
@@ -149,6 +159,7 @@ public:
             return false;
          }
          m_failed = false;
+         m_journaled_pending = false;
          m_pending = 0;
          m_last_failure = "";
       }
@@ -184,10 +195,14 @@ public:
       if(m_pending == 0)
          return true;
       m_failed = true;
-      if(m_journal != "" && !MBP_WriteRenkoV3Bricks(m_journal, m_batch, m_pending))
+      if(!m_journaled_pending && m_journal != "")
       {
-         m_last_failure = "brick journal write failed";
-         return false;
+         if(!MBP_WriteRenkoV3Bricks(m_journal, m_batch, m_pending))
+         {
+            m_last_failure = "brick journal write failed";
+            return false;
+         }
+         m_journaled_pending = true;
       }
       if(!m_publisher.Publish(m_batch, m_pending))
       {
@@ -195,6 +210,7 @@ public:
          return false;
       }
       m_failed = false;
+      m_journaled_pending = false;
       m_pending = 0;
       m_last_failure = "";
       return true;
@@ -415,8 +431,7 @@ public:
       if(tick.time_msc < m_last_tick_msc ||
          (tick.time_msc == m_last_tick_msc && ordinal <= m_ticks_at_last_msc))
          return true;
-      const int expected = tick.time_msc == m_last_tick_msc ? m_ticks_at_last_msc + 1 : 1;
-      if(ordinal != expected || !PushTick(tick, size_ticks))
+      if(!PushTick(tick, size_ticks))
          return false;
       m_last_tick_msc = tick.time_msc;
       m_ticks_at_last_msc = ordinal;
@@ -456,8 +471,7 @@ public:
          if(tick.time_msc < candidateMsc ||
             (tick.time_msc == candidateMsc && ordinal <= candidateOrdinal))
             continue;
-         const int expected = (tick.time_msc == candidateMsc) ? candidateOrdinal + 1 : 1;
-         if(ordinal != expected || sizes[i] <= 0)
+         if(sizes[i] <= 0)
             return false;
 
          candidateMsc = tick.time_msc;

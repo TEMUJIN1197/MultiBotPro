@@ -522,7 +522,7 @@ void SyncSharedSymbolRuntimeToBasketClones(const int sourceIndex)
 
 string GetBoxHistoryCacheFileName()
   {
-   return StringFormat("MBP_BoxCache_%d_%s_%I64d.bin", MagicNumber, InpHedgeChannel, ChartID());
+   return StringFormat("MBP_BoxCache_%d_%s_%I64d.bin", MagicNumber, MBP_SanitizeRuntimeToken(MBP_GetPrimaryBridgeChannel()), ChartID());
   }
 
 bool SaveBoxHistoryCache()

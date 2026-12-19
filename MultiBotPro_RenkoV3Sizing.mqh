@@ -239,7 +239,37 @@ public:
          double atr[1];
          if(CopyBuffer(m_atr, 0, current + 1, 1, atr) != 1 || atr[0] <= 0 ||
             atr[0] == EMPTY_VALUE || !MathIsValidNumber(atr[0]))
-            return 0;
+         {
+            // Keep live Renko updates flowing during D1 bar rollover if we already
+            // have a valid prior ATR (do not advance m_cached_closed_bar so the
+            // new D1 ATR is picked up as soon as the buffer is ready).
+            if(m_cached_ticks > 0 && event_time >= m_cached_time)
+               return m_cached_ticks;
+
+            // During historical warmup, early bars can predate the first calculated
+            // ATR value; fall forward to the earliest valid calculated bar so warmup
+            // never deadlocks on a symbol with shorter history.
+            int calc = BarsCalculated(m_atr);
+            if(calc > 0 && current + 1 >= calc)
+            {
+               bool found = false;
+               for(int sh = calc - 1; sh >= 1 && sh >= calc - 5; --sh)
+               {
+                  if(CopyBuffer(m_atr, 0, sh, 1, atr) == 1 && atr[0] > 0 &&
+                     atr[0] != EMPTY_VALUE && MathIsValidNumber(atr[0]))
+                  {
+                     found = true;
+                     break;
+                  }
+               }
+               if(!found)
+                  return 0;
+            }
+            else
+            {
+               return 0;
+            }
+         }
          m_cached_ticks = (long)MathMax(1, MathRound(atr[0] * m_value / (100 * m_tick)));
          m_cached_closed_bar = closed_bar;
       }

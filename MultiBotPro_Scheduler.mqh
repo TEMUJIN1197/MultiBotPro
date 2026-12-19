@@ -103,7 +103,7 @@ void MBP_Gov_Init()
       return;
 
 #ifdef MBP_COMPILE_GOV_DLL
-   string tag = MBP_TerminalInstanceToken() + "_" + MBP_SanitizeRuntimeToken(InpHedgeChannel);
+   string tag = MBP_TerminalInstanceToken() + "_" + MBP_SanitizeRuntimeToken(MBP_GetPrimaryBridgeChannel());
    string jsonPath = (IsParallelWorkerMode() || IsSlaveModeSelected())
                      ? ""
                      : (TerminalInfoString(TERMINAL_DATA_PATH) + "\\MQL5\\Files\\governor_state.json");
@@ -626,26 +626,32 @@ void MBP_Gov_RunIdleSqliteMaintenance()
       return;
    s_lastMaintMs = nowMs;
 
-   string dbNames[2];
-   dbNames[0] = V3_GetBridgeDatabaseFileName(InpV3_SQLitePath, InpHedgeChannel);
-   dbNames[1] = V3_GetDbFileName(InpV3_SQLitePath);
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   string runtimeDb = V3_GetDbFileName(InpV3_SQLitePath);
 
-   for(int i = 0; i < 2; i++)
+   for(int c = 0; c < chCount; c++)
    {
-      if(dbNames[i] == "")
+      string bridgeDb = V3_GetBridgeDatabaseFileName(InpV3_SQLitePath, channels[c]);
+      if(bridgeDb == "")
          continue;
-      if(i == 1 && dbNames[1] == dbNames[0])
-         continue;
-
-      int db = DatabaseOpen(dbNames[i], DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON);
+      int db = DatabaseOpen(bridgeDb, DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON);
       if(db != INVALID_HANDLE)
       {
          DatabaseExecute(db, "PRAGMA busy_timeout=50;");
-         if(i == 0)
-         {
-            DatabaseExecute(db, "DELETE FROM state_slave WHERE id NOT IN (SELECT id FROM state_slave ORDER BY id DESC LIMIT 50);");
-            DatabaseExecute(db, "DELETE FROM state_master WHERE id NOT IN (SELECT id FROM state_master ORDER BY id DESC LIMIT 50);");
-         }
+         DatabaseExecute(db, "DELETE FROM state_slave WHERE id NOT IN (SELECT id FROM state_slave ORDER BY id DESC LIMIT 50);");
+         DatabaseExecute(db, "DELETE FROM state_master WHERE id NOT IN (SELECT id FROM state_master ORDER BY id DESC LIMIT 50);");
+         DatabaseExecute(db, "PRAGMA wal_checkpoint(PASSIVE);");
+         DatabaseClose(db);
+      }
+   }
+
+   if(runtimeDb != "")
+   {
+      int db = DatabaseOpen(runtimeDb, DATABASE_OPEN_READWRITE | DATABASE_OPEN_COMMON);
+      if(db != INVALID_HANDLE)
+      {
+         DatabaseExecute(db, "PRAGMA busy_timeout=50;");
          DatabaseExecute(db, "PRAGMA wal_checkpoint(PASSIVE);");
          DatabaseClose(db);
       }

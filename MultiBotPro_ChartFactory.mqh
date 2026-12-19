@@ -32,6 +32,7 @@ private:
       const datetime now = TimeCurrent();
       const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
                              : (datetime)(now - (long)daysBack * 86400);
+      m_renko.SetChartId(m_chartID);
       m_renko.SetPreviewIntervalMs((ulong)MathMax(25, MathMin(1000, InpRenkoV3LivePublishMs)));
       return (start < now &&
               m_renko.Start(m_symbol, m_customSymbol, key, start,
@@ -624,6 +625,7 @@ private:
    {
       if(m_chartType == MBP_CHART_HEIKEN_ASHI) m_heikenAshi.SetChartID(m_chartID);
       else if(m_chartType == MBP_CHART_CUSTOM_TIME) m_customTime.SetChartID(m_chartID);
+      else if(m_chartType == MBP_CHART_RENKO_V3) m_renko.SetChartId(m_chartID);
    }
 
    bool HasUsableHistory()

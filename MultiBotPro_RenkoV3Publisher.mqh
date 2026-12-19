@@ -28,6 +28,7 @@ private:
    long     m_live_seq;
    long     m_live_tick_count;
    long     m_last_preview_tick_vol;
+   long     m_chart_id;
 
    void ComputeBatchTickVolumes(const SRenkoV3Brick &bricks[], const int count, long &outVols[])
    {
@@ -150,9 +151,10 @@ public:
                          m_last_preview_low(0.0), m_last_preview_close(0.0),
                          m_last_custom_bid(0.0), m_last_custom_ask(0.0),
                          m_source(""), m_live_seq(0), m_live_tick_count(0),
-                         m_last_preview_tick_vol(0) {}
+                         m_last_preview_tick_vol(0), m_chart_id(0) {}
 
    void SetSourceSymbol(const string source_symbol) { m_source = source_symbol; }
+   void SetChartId(const long chart_id) { m_chart_id = chart_id; }
 
    void NoteLiveTick()
    {
@@ -230,7 +232,8 @@ public:
                                        quote.bid, quote.ask, quote.time_msc);
          return false;
       }
-      if(m_last_quote_msc > 0 && quote.time_msc < m_last_quote_msc)
+      if(m_last_quote_msc > 0 && quote.time_msc < m_last_quote_msc &&
+         (m_last_quote_msc - quote.time_msc) > 5000)
       {
          m_last_failure = StringFormat("source quote time moved backwards: current=%I64d prior=%I64d",
                                        quote.time_msc, m_last_quote_msc);
@@ -323,7 +326,8 @@ public:
          m_last_custom_ask = live_ask;
       }
       m_last_preview_time = rate[0].time;
-      m_last_quote_msc = quote.time_msc;
+      if(quote.time_msc > m_last_quote_msc)
+         m_last_quote_msc = quote.time_msc;
       if(!preview)
       {
          m_has_preview_rate = false;
@@ -337,9 +341,13 @@ public:
                                           TimeToString(rate[0].time, TIME_DATE|TIME_MINUTES));
             return false;
          }
+         if(m_chart_id > 0 && !MBP_IsTerminalUiPriorityActive())
+            ChartRedraw(m_chart_id);
          return true;
       }
       m_has_preview_rate = true;
+      if(m_chart_id > 0 && (rateChanged || tickChanged) && !MBP_IsTerminalUiPriorityActive())
+         ChartRedraw(m_chart_id);
       return true;
    }
 
@@ -390,6 +398,8 @@ public:
       m_origin = prior;
       m_committed += count;
       m_has_preview_rate = false;
+      if(m_chart_id > 0 && !MBP_IsTerminalUiPriorityActive())
+         ChartRedraw(m_chart_id);
       return true;
    }
 };

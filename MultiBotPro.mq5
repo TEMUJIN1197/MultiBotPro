@@ -45,6 +45,7 @@ double m_day_start_equity = 0.0;
 int    m_current_day_of_year = -1;
 bool   m_daily_stop_hit = false;
 bool   m_total_stop_hit = false;
+string m_stop_reason = "";
 long   CurrentResetID = 0;
 double EffectiveMasterRisk = 0;
 
@@ -533,9 +534,34 @@ void MasterProcessBridgeFeedback();
 void MasterPublishBridgeState(const bool forcePublish = false);
 void MasterCheckDailyEquityRollover();
 void MasterConsumeSlaveCounterResetRequests();
-void MasterApplyCounterResetFromSlave(const string requestId);
+void MasterApplyCounterResetFromSlave(const string channel, const string requestId);
 uint MasterCounterResetRequestHash(const string requestId);
+string MBP_SanitizeChannelToken(string value);
+int    MBP_ParseMasterBridgeChannels(string &outChannels[]);
+string MBP_GetPrimaryBridgeChannel();
+uint   MBP_AccountServerHash();
+string MBP_MasterAccountGVKeyForChannel(const string channel, const string suffix);
 string MBP_MasterAccountGVKey(const string suffix);
+string MBP_MasterBaselineFile(const string channel);
+bool   MBP_WriteMasterStateFileAtomic(const string channel, HedgeState &state);
+int    Master_GetNySessionDayOfYear();
+double Master_ComputeEffectiveRiskForStartEquity(const double startEquity);
+void   Master_SaveChannelBaseline(const string channel, SMbpEquityBaseline &b);
+bool   Master_ReconcileBalanceDealsForBaseline(SMbpEquityBaseline &b);
+bool   Master_LoadOrInitChannelBaseline(const string channel, SMbpEquityBaseline &outBase);
+void   Master_InitAllChannelBaselines();
+int    Master_EnsureChannelBaselineSlot(const string channel);
+void   Master_AdjustAllChannelBaselinesForBalanceDeal(const ulong dealTicket, const double balanceDelta);
+void   Master_RolloverAllChannelBaselines(const int newDayOfYear, const double currentEquity);
+bool   IsHedgeStopFlagActive();
+double Master_GetTrailBasisValue(const double eq, const double bal);
+void   Master_SyncStopFlagGVs();
+void   Master_SavePersistedStopState();
+void   Master_LoadPersistedStopState();
+void   Master_UpdateTrailingHighWaterMark(const double currentEquity, const double currentBalance);
+void   Master_ClosePositionsForRiskStop(const string reason);
+void   Master_EnforceRiskStopThresholds();
+bool   MBP_IsCoordinatorShutdownActiveForWorker();
 bool IsSlaveModeSelected();
 void SaveFastChartSwitchDashboardState();
 void RestoreFastChartSwitchDashboardState();
@@ -952,7 +978,7 @@ input int  InpVelocityPauseSeconds = 10; // Pause Duration After Spike (Seconds)
 input group "12. Hedge Bridge: Master"
 
 sinput string DIV_BRIDGE_COMMS = "--- Master Channel & IPC ---";
-input string InpHedgeChannel = "HEDGE_A"; // Bridge Channel ID (Matches Slave)
+input string InpHedgeChannel = "HEDGE_A"; // Bridge Channel IDs (Comma-Separated)
 input string InpSignalPrefix = "Signal"; // Legacy File-Bridge Signal Prefix
 input bool   InpV3_EnableSQLiteBridge = true; // Use SQLite DB for Master<->Slave IPC
 input string InpV3_SQLitePath = "MultiBotPro_v3.db"; // SQLite DB Filename (Shared by Channel)
@@ -1000,6 +1026,7 @@ input string Slave_InpV3_SQLitePath = "MultiBotPro_v3.db"; // SQLite DB Filename
 
 sinput string DIV_SLAVE_HEDGE = "--- Slave Sizing & Caps ---";
 input double Slave_InpEstCommCost = 8.0; // Estimated Commission Per Lot ($)
+input double Slave_InpTargetGain = 0.0; // Slave Target Gain ($, 0=Master Default)
 input int    Slave_InpMaxConcurrentSymbols = 0; // Max Concurrent Slave Symbols (0 = No Cap)
 input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 1 Symbol Near Risk Limit
 
@@ -1357,6 +1384,467 @@ bool IsBridgeRuntimeEnabled()
    return (BotSystemMode == BOT_MODE_MASTER);
 }
 
+// ==================================================================
+// --- MULTI-CHANNEL BRIDGE & DURABLE BASELINE HELPERS ---
+// ==================================================================
+SMbpEquityBaseline G_MasterChannelBaselines[MBP_MAX_BRIDGE_CHANNELS];
+string             G_MasterChannelBaselineNames[MBP_MAX_BRIDGE_CHANNELS];
+int                G_MasterChannelBaselineCount = 0;
+
+string MBP_SanitizeChannelToken(string value)
+{
+   StringTrimLeft(value);
+   StringTrimRight(value);
+   string badChars[] = {"\\", "/", ":", "*", "?", "\"", "<", ">", "|", ",", ";", " ", "\t", "\r", "\n"};
+   for(int i = 0; i < ArraySize(badChars); i++)
+      StringReplace(value, badChars[i], "_");
+   return value;
+}
+
+int MBP_ParseMasterBridgeChannels(string &outChannels[])
+{
+   ArrayResize(outChannels, 0);
+   string raw = InpHedgeChannel;
+   StringReplace(raw, ";", ",");
+   string parts[];
+   int count = StringSplit(raw, ',', parts);
+   for(int i = 0; i < count; i++)
+   {
+      string ch = parts[i];
+      StringTrimLeft(ch);
+      StringTrimRight(ch);
+      if(ch == "")
+         continue;
+      bool dup = false;
+      for(int j = 0; j < ArraySize(outChannels); j++)
+      {
+         if(StringCompare(outChannels[j], ch, false) == 0)
+         {
+            dup = true;
+            break;
+         }
+      }
+      if(dup)
+         continue;
+      int n = ArraySize(outChannels);
+      if(n >= MBP_MAX_BRIDGE_CHANNELS)
+         break;
+      ArrayResize(outChannels, n + 1);
+      outChannels[n] = ch;
+   }
+   if(ArraySize(outChannels) == 0)
+   {
+      ArrayResize(outChannels, 1);
+      outChannels[0] = "HEDGE_A";
+   }
+   return ArraySize(outChannels);
+}
+
+string MBP_GetPrimaryBridgeChannel()
+{
+   string channels[];
+   MBP_ParseMasterBridgeChannels(channels);
+   return channels[0];
+}
+
+uint MBP_AccountServerHash()
+{
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   if(server == "")
+      server = TerminalInfoString(TERMINAL_COMPANY);
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(server); i++)
+      hash = (hash ^ (uint)StringGetCharacter(server, i)) * 16777619;
+   return hash;
+}
+
+string MBP_MasterAccountGVKeyForChannel(const string channel, const string suffix)
+{
+   string ch = MBP_SanitizeChannelToken(channel);
+   if(StringLen(ch) > 16)
+      ch = StringSubstr(ch, 0, 16);
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login > 0)
+      return StringFormat("%s_%I64d_%s", ch, login, suffix);
+   return ch + "_" + suffix;
+}
+
+string MBP_MasterAccountGVKey(const string suffix)
+{
+   return MBP_MasterAccountGVKeyForChannel(MBP_GetPrimaryBridgeChannel(), suffix);
+}
+
+string MBP_MasterBaselineFile(const string channel)
+{
+   return StringFormat("MBP_MasterBase_%I64d_%08X_%s.bin",
+                       AccountInfoInteger(ACCOUNT_LOGIN),
+                       MBP_AccountServerHash(),
+                       MBP_SanitizeChannelToken(channel));
+}
+
+bool MBP_WriteMasterStateFileAtomic(const string channel, HedgeState &state)
+{
+   string finalFile = GetMasterFile(channel);
+   string tmpFile = "HedgeMaster_" + channel + ".tmp";
+   int hTmp = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(hTmp != INVALID_HANDLE)
+   {
+      uint written = FileWriteStruct(hTmp, state);
+      FileFlush(hTmp);
+      FileClose(hTmp);
+      if(written > 0 && FileMove(tmpFile, FILE_COMMON, finalFile, FILE_COMMON | FILE_REWRITE))
+         return true;
+      if(FileIsExist(tmpFile, FILE_COMMON))
+         FileDelete(tmpFile, FILE_COMMON);
+   }
+
+   int hMaster = FileOpenRobust(finalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(hMaster == INVALID_HANDLE)
+      return false;
+   uint writtenFallback = FileWriteStruct(hMaster, state);
+   FileClose(hMaster);
+   return (writtenFallback > 0);
+}
+
+int Master_GetNySessionDayOfYear()
+{
+   datetime gmtTime = TimeGMT();
+   int nyOffset = (-5 + InpNYManualShift) * 3600;
+   datetime sessionTime = gmtTime + nyOffset + (7 * 3600);
+   MqlDateTime dt;
+   TimeToStruct(sessionTime, dt);
+   return dt.day_of_year;
+}
+
+double Master_GetTrailBasisValue(const double eq, const double bal)
+{
+   if(InpTrailBase == TRAIL_BALANCE)
+      return (bal > 0.0 ? bal : eq);
+   if(InpTrailBase == TRAIL_MAX_BAL_EQ)
+      return MathMax(bal, eq);
+   return (eq > 0.0 ? eq : bal);
+}
+
+double Master_ComputeEffectiveRiskForStartEquity(const double startEquity)
+{
+   if(InpMasterRiskMode == RISK_TRAILING)
+   {
+      double base = (InpStartingBalance > 0.0) ? InpStartingBalance : startEquity;
+      return base * (InpTrailPercent / 100.0);
+   }
+   return InpMasterRisk;
+}
+
+void Master_SaveChannelBaseline(const string channel, SMbpEquityBaseline &b)
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login <= 0 || b.start_equity <= 0.0)
+      return;
+
+   b.version = 1;
+   b.account_login = login;
+   b.updated_gmt = TimeGMT();
+
+   string finalFile = MBP_MasterBaselineFile(channel);
+   string tmpFile = finalFile + ".tmp";
+   int h = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      uint written = FileWriteStruct(h, b);
+      FileFlush(h);
+      FileClose(h);
+      if(written > 0)
+      {
+         if(!FileMove(tmpFile, FILE_COMMON, finalFile, FILE_COMMON | FILE_REWRITE))
+         {
+            int hf = FileOpenRobust(finalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+            if(hf != INVALID_HANDLE)
+            {
+               FileWriteStruct(hf, b);
+               FileClose(hf);
+            }
+            if(FileIsExist(tmpFile, FILE_COMMON))
+               FileDelete(tmpFile, FILE_COMMON);
+         }
+      }
+   }
+
+   GlobalVariableSet(MBP_MasterAccountGVKeyForChannel(channel, "MasterStartEq"), b.start_equity);
+   GlobalVariableSet(MBP_MasterAccountGVKeyForChannel(channel, "MasterDayEq"), b.day_start_equity);
+   GlobalVariableSet(MBP_MasterAccountGVKeyForChannel(channel, "MasterDayOfYear"), (double)b.day_of_year);
+   GlobalVariableSet(MBP_MasterAccountGVKeyForChannel(channel, "MasterResetID"), (double)b.reset_id);
+}
+
+bool Master_ReconcileBalanceDealsForBaseline(SMbpEquityBaseline &b)
+{
+   if(b.updated_gmt <= 0)
+      return false;
+   datetime fromTime = (datetime)MathMax((long)0, (long)b.updated_gmt - 60);
+   datetime toTime = TimeCurrent() + 60;
+   if(!HistorySelect(fromTime, toTime))
+      return false;
+
+   bool adjusted = false;
+   ulong maxDeal = b.last_balance_deal;
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0 || deal <= b.last_balance_deal)
+         continue;
+      ENUM_DEAL_TYPE dealType = (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal, DEAL_TYPE);
+      if(dealType != DEAL_TYPE_BALANCE && dealType != DEAL_TYPE_CREDIT && dealType != DEAL_TYPE_CORRECTION)
+         continue;
+      double delta = HistoryDealGetDouble(deal, DEAL_PROFIT);
+      if(MathAbs(delta) > 0.0)
+      {
+         b.start_equity += delta;
+         b.day_start_equity += delta;
+         if(b.high_water_mark > 0.0)
+            b.high_water_mark = MathMax(0.0, b.high_water_mark + delta);
+         adjusted = true;
+      }
+      if(deal > maxDeal)
+         maxDeal = deal;
+   }
+   if(maxDeal > b.last_balance_deal)
+   {
+      b.last_balance_deal = maxDeal;
+      adjusted = true;
+   }
+   return adjusted;
+}
+
+bool Master_LoadOrInitChannelBaseline(const string channel, SMbpEquityBaseline &outBase)
+{
+   ZeroMemory(outBase);
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(login <= 0 || currentEquity <= 0.0)
+      return false;
+
+   int nyDay = Master_GetNySessionDayOfYear();
+   bool loaded = false;
+   bool dirty = false;
+
+   string baseFile = MBP_MasterBaselineFile(channel);
+   if(FileIsExist(baseFile, FILE_COMMON))
+   {
+      int h = FileOpenRobust(baseFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(h != INVALID_HANDLE)
+      {
+         SMbpEquityBaseline disk;
+         ZeroMemory(disk);
+         if(FileSize(h) >= (ulong)sizeof(SMbpEquityBaseline) && FileReadStruct(h, disk) > 0)
+         {
+            if(disk.version == 1 && disk.account_login == login && disk.start_equity > 0.0)
+            {
+               outBase = disk;
+               loaded = true;
+            }
+         }
+         FileClose(h);
+      }
+   }
+
+   if(!loaded)
+   {
+      string gvStart = MBP_MasterAccountGVKeyForChannel(channel, "MasterStartEq");
+      string gvDayEq = MBP_MasterAccountGVKeyForChannel(channel, "MasterDayEq");
+      string gvDay = MBP_MasterAccountGVKeyForChannel(channel, "MasterDayOfYear");
+      string gvRst = MBP_MasterAccountGVKeyForChannel(channel, "MasterResetID");
+      if(GlobalVariableCheck(gvStart))
+      {
+         double savedEq = GlobalVariableGet(gvStart);
+         if(savedEq > 0.0)
+         {
+            outBase.version = 1;
+            outBase.account_login = login;
+            outBase.start_equity = savedEq;
+            outBase.start_balance = (currentBalance > 0.0 ? currentBalance : savedEq);
+            outBase.day_start_equity = currentEquity;
+            outBase.day_of_year = nyDay;
+            if(GlobalVariableCheck(gvDayEq) && GlobalVariableCheck(gvDay))
+            {
+               int savedDay = (int)GlobalVariableGet(gvDay);
+               double savedDayEq = GlobalVariableGet(gvDayEq);
+               if(savedDay == nyDay && savedDayEq > 0.0)
+               {
+                  outBase.day_start_equity = savedDayEq;
+                  outBase.day_of_year = savedDay;
+               }
+            }
+            if(GlobalVariableCheck(gvRst))
+               outBase.reset_id = (long)GlobalVariableGet(gvRst);
+            else
+               outBase.reset_id = 0;
+            loaded = true;
+            dirty = true;
+         }
+      }
+   }
+
+   if(!loaded)
+   {
+      outBase.version = 1;
+      outBase.account_login = login;
+      outBase.start_equity = currentEquity;
+      outBase.start_balance = (currentBalance > 0.0 ? currentBalance : currentEquity);
+      outBase.day_start_equity = currentEquity;
+      outBase.day_of_year = nyDay;
+      outBase.reset_id = 0; // Fresh boot must never trigger a spurious Slave reset
+      outBase.last_balance_deal = 0;
+      outBase.high_water_mark = Master_GetTrailBasisValue(currentEquity, currentBalance);
+      if(HistorySelect(0, TimeCurrent() + 60))
+      {
+         int total = HistoryDealsTotal();
+         for(int i = total - 1; i >= 0; i--)
+         {
+            ulong deal = HistoryDealGetTicket(i);
+            if(deal == 0)
+               continue;
+            ENUM_DEAL_TYPE dt = (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal, DEAL_TYPE);
+            if(dt == DEAL_TYPE_BALANCE || dt == DEAL_TYPE_CREDIT || dt == DEAL_TYPE_CORRECTION)
+            {
+               outBase.last_balance_deal = deal;
+               break;
+            }
+         }
+      }
+      dirty = true;
+   }
+   else
+   {
+      if(outBase.day_of_year != nyDay)
+      {
+         outBase.day_of_year = nyDay;
+         outBase.day_start_equity = currentEquity;
+         dirty = true;
+      }
+      if(Master_ReconcileBalanceDealsForBaseline(outBase))
+         dirty = true;
+   }
+
+   if(outBase.day_start_equity <= 0.0)
+   {
+      outBase.day_start_equity = currentEquity;
+      dirty = true;
+   }
+   double trailBasis = Master_GetTrailBasisValue(currentEquity, currentBalance);
+   if(outBase.high_water_mark <= 0.0)
+   {
+      outBase.high_water_mark = MathMax(outBase.start_equity, trailBasis);
+      dirty = true;
+   }
+   else if(trailBasis > outBase.high_water_mark)
+   {
+      outBase.high_water_mark = trailBasis;
+      dirty = true;
+   }
+
+   if(dirty)
+      Master_SaveChannelBaseline(channel, outBase);
+   return true;
+}
+
+int Master_EnsureChannelBaselineSlot(const string channel)
+{
+   for(int i = 0; i < G_MasterChannelBaselineCount; i++)
+   {
+      if(StringCompare(G_MasterChannelBaselineNames[i], channel, false) == 0)
+         return i;
+   }
+   if(G_MasterChannelBaselineCount >= MBP_MAX_BRIDGE_CHANNELS)
+      return -1;
+
+   SMbpEquityBaseline base;
+   if(!Master_LoadOrInitChannelBaseline(channel, base))
+      return -1;
+
+   int idx = G_MasterChannelBaselineCount;
+   G_MasterChannelBaselineNames[idx] = channel;
+   G_MasterChannelBaselines[idx] = base;
+   G_MasterChannelBaselineCount++;
+   return idx;
+}
+
+void Master_InitAllChannelBaselines()
+{
+   if(IsParallelWorkerMode())
+      return;
+   G_MasterChannelBaselineCount = 0;
+   string channels[];
+   int count = MBP_ParseMasterBridgeChannels(channels);
+   for(int i = 0; i < count; i++)
+      Master_EnsureChannelBaselineSlot(channels[i]);
+
+   if(G_MasterChannelBaselineCount > 0)
+   {
+      MasterStartEquity = G_MasterChannelBaselines[0].start_equity;
+      m_day_start_equity = G_MasterChannelBaselines[0].day_start_equity;
+      m_current_day_of_year = G_MasterChannelBaselines[0].day_of_year;
+      CurrentResetID = G_MasterChannelBaselines[0].reset_id;
+      EffectiveMasterRisk = Master_ComputeEffectiveRiskForStartEquity(MasterStartEquity);
+      g_HighWaterMark = G_MasterChannelBaselines[0].high_water_mark;
+      if(g_HighWaterMark <= 0.0)
+         g_HighWaterMark = Master_GetTrailBasisValue(AccountInfoDouble(ACCOUNT_EQUITY), AccountInfoDouble(ACCOUNT_BALANCE));
+      g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
+   }
+}
+
+void Master_AdjustAllChannelBaselinesForBalanceDeal(const ulong dealTicket, const double balanceDelta)
+{
+   string channels[];
+   int count = MBP_ParseMasterBridgeChannels(channels);
+   bool anyAdjusted = false;
+   for(int i = 0; i < count; i++)
+   {
+      int slot = Master_EnsureChannelBaselineSlot(channels[i]);
+      if(slot < 0)
+         continue;
+      if(dealTicket > 0 && dealTicket <= G_MasterChannelBaselines[slot].last_balance_deal)
+         continue;
+      G_MasterChannelBaselines[slot].start_equity += balanceDelta;
+      G_MasterChannelBaselines[slot].day_start_equity += balanceDelta;
+      if(G_MasterChannelBaselines[slot].high_water_mark > 0.0)
+         G_MasterChannelBaselines[slot].high_water_mark = MathMax(0.0, G_MasterChannelBaselines[slot].high_water_mark + balanceDelta);
+      if(dealTicket > G_MasterChannelBaselines[slot].last_balance_deal)
+         G_MasterChannelBaselines[slot].last_balance_deal = dealTicket;
+      Master_SaveChannelBaseline(channels[i], G_MasterChannelBaselines[slot]);
+      anyAdjusted = true;
+      if(i == 0)
+      {
+         MasterStartEquity = G_MasterChannelBaselines[slot].start_equity;
+         m_day_start_equity = G_MasterChannelBaselines[slot].day_start_equity;
+         g_HighWaterMark = G_MasterChannelBaselines[slot].high_water_mark;
+         g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
+      }
+   }
+   if(anyAdjusted)
+   {
+      MasterPublishBridgeState(true);
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("[Bridge] Master balance deal adjusted baselines: deal=%I64u delta=%.2f startEq=%.2f dayEq=%.2f",
+                     dealTicket, balanceDelta, MasterStartEquity, m_day_start_equity);
+   }
+}
+
+void Master_RolloverAllChannelBaselines(const int newDayOfYear, const double currentEquity)
+{
+   string channels[];
+   int count = MBP_ParseMasterBridgeChannels(channels);
+   for(int i = 0; i < count; i++)
+   {
+      int slot = Master_EnsureChannelBaselineSlot(channels[i]);
+      if(slot < 0)
+         continue;
+      G_MasterChannelBaselines[slot].day_of_year = newDayOfYear;
+      G_MasterChannelBaselines[slot].day_start_equity = currentEquity;
+      Master_SaveChannelBaseline(channels[i], G_MasterChannelBaselines[slot]);
+   }
+}
+
 string ResolveManagedAnalysisSymbol(const int symbolIndex)
 {
    if(symbolIndex < 0 || symbolIndex >= ArraySize(SymbolData))
@@ -1536,7 +2024,8 @@ bool CloseAllBotPositionsForSymbol(const string symbol, const string reason)
 
 bool IsDashboardEligibleToSearch()
 {
-   if(IsPaused || G_Cache_SystemBlocked || G_Cache_IsHardBlock)
+   if(IsPaused || G_Cache_SystemBlocked || G_Cache_IsHardBlock ||
+      m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive())
       return false;
 
    if(!G_Cache_IsTradingTime || G_Cache_IsNewsTime)
@@ -1700,7 +2189,7 @@ string MBP_DefaultCoordinatorKey()
    if(serverName == "")
       serverName = TerminalInfoString(TERMINAL_COMPANY);
 
-   string channel = MBP_SanitizeRuntimeToken(InpHedgeChannel);
+   string channel = MBP_SanitizeRuntimeToken(MBP_GetPrimaryBridgeChannel());
    if(StringLen(channel) > 12)
       channel = StringSubstr(channel, 0, 12);
 
@@ -1823,7 +2312,7 @@ string ShadowMaster_RuntimeStatusFileName()
 string MBP_SanitizeRuntimeToken(string value)
 {
    string cleaned = value;
-   string badChars[] = {"\\", "/", ":", "*", "?", "\"", "<", ">", "|", " ", "\t", "\r", "\n"};
+   string badChars[] = {"\\", "/", ":", "*", "?", "\"", "<", ">", "|", ",", ";", " ", "\t", "\r", "\n"};
    for(int i = 0; i < ArraySize(badChars); i++)
       StringReplace(cleaned, badChars[i], "_");
 
@@ -1839,7 +2328,7 @@ string MBP_WorkerAssignmentFile(const long chartId)
 {
    return StringFormat("MBP_WorkerAssign_%s_%s_%I64d.txt",
                        MBP_TerminalInstanceToken(),
-                       MBP_SanitizeRuntimeToken(InpHedgeChannel),
+                       MBP_SanitizeRuntimeToken(MBP_GetPrimaryBridgeChannel()),
                        chartId);
 }
 
@@ -4202,7 +4691,7 @@ string ShadowMaster_BuildRuntimeConfigJson()
    json += "  \"sqlite_path\": \"" + ShadowMaster_JsonEscape(sqlitePath) + "\",\r\n";
    json += "  \"mt5_data_dir\": \"" + ShadowMaster_JsonEscape(mt5FilesPath) + "\",\r\n";
    json += "  \"network\": {\r\n";
-   json += "    \"channel\": \"" + ShadowMaster_JsonEscape(InpHedgeChannel) + "\",\r\n";
+   json += "    \"channel\": \"" + ShadowMaster_JsonEscape(MBP_GetPrimaryBridgeChannel()) + "\",\r\n";
    json += "    \"port\": 5555\r\n";
    json += "  },\r\n";
    json += "  \"ai_engine\": {\r\n";
@@ -5111,8 +5600,9 @@ void MasterEnsureRuntimeWorkers()
 
          if(!hasOwnEaOnTarget && !targetInLaunchGrace)
          {
-            if((workerDataMode == MBP_DATA_LIVE || externalAnalysisFeed ||
-                (workerDataMode == MBP_DATA_RENKO_V3 && MBP_RenkoV3ExternalSymbol(workerChartSymbol))) &&
+            if(workerChartSymbol != baseSymbol &&
+               (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM) &&
+               (externalAnalysisFeed || MBP_RenkoV3ExternalSymbol(workerChartSymbol)) &&
                restoreTemplate == "" && MBP_ReadWorkerRestoreTemplate(targetChartId) == "")
             {
                string backupTpl = MBP_ExternalChartRestoreTemplateName(targetChartId);
@@ -6140,6 +6630,8 @@ void FinishAsyncControlJob()
    if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
    {
       double resetEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+      double resetBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+      double resetHwm = Master_GetTrailBasisValue(resetEquity, resetBalance);
       GlobalTotalProfit = 0.0;
       GlobalTotalLoss = 0.0;
       DailyGlobalProfit = 0.0;
@@ -6149,33 +6641,50 @@ void FinishAsyncControlJob()
       m_day_start_equity = resetEquity;
       m_daily_stop_hit = false;
       m_total_stop_hit = false;
+      m_stop_reason = "";
+      g_HighWaterMark = resetHwm;
+      EffectiveMasterRisk = Master_ComputeEffectiveRiskForStartEquity(resetEquity);
+      g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
       SmartHedge_ResetAll();
-      if(InpMasterRiskMode == RISK_TRAILING)
-      {
-         double base = (InpStartingBalance > 0) ? InpStartingBalance : resetEquity;
-         EffectiveMasterRisk = base * (InpTrailPercent / 100.0);
-      }
       InitReferenceEquity(true);
       IsPaused = true;
       CurrentResetID = (long)MathMax((double)(CurrentResetID + 1), (double)TimeGMT() + 1.0);
-      GlobalVariableSet(MBP_MasterAccountGVKey("MasterResetID"), (double)CurrentResetID);
-      GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
-      GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
-      GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
+      string resetChannels[];
+      int resetChCount = MBP_ParseMasterBridgeChannels(resetChannels);
+      for(int rc = 0; rc < resetChCount; rc++)
+      {
+         int rSlot = Master_EnsureChannelBaselineSlot(resetChannels[rc]);
+         if(rSlot >= 0)
+         {
+            G_MasterChannelBaselines[rSlot].start_equity = resetEquity;
+            G_MasterChannelBaselines[rSlot].day_start_equity = resetEquity;
+            G_MasterChannelBaselines[rSlot].day_of_year = m_current_day_of_year;
+            G_MasterChannelBaselines[rSlot].high_water_mark = resetHwm;
+            G_MasterChannelBaselines[rSlot].reset_id = (long)MathMax((double)(G_MasterChannelBaselines[rSlot].reset_id + 1), (double)CurrentResetID);
+            CurrentResetID = G_MasterChannelBaselines[rSlot].reset_id;
+            Master_SaveChannelBaseline(resetChannels[rc], G_MasterChannelBaselines[rSlot]);
+         }
+         if(GlobalVariableCheck(resetChannels[rc] + "_STOP_FLAG"))
+            GlobalVariableDel(resetChannels[rc] + "_STOP_FLAG");
+         if(GlobalVariableCheck(resetChannels[rc] + "_COOLDOWN_TIMER"))
+            GlobalVariableDel(resetChannels[rc] + "_COOLDOWN_TIMER");
+         if(GlobalVariableCheck(resetChannels[rc] + "_PAUSE_FLAG"))
+            GlobalVariableDel(resetChannels[rc] + "_PAUSE_FLAG");
+         GlobalVariablesDeleteAll(resetChannels[rc] + "_SYM_CD_");
+      }
+      Master_SavePersistedStopState();
+      Master_SyncStopFlagGVs();
+      G_SystemState.SetDailyStopHit(false);
+      G_SystemState.SetTotalStopHit(false);
+      G_SystemState.SetHighWaterMark(g_HighWaterMark);
+      G_SystemState.SetTrailingStopLevel(g_TrailingStopLevel);
+      G_SystemState.SetEffectiveMasterRisk(EffectiveMasterRisk);
 
       if(IsParallelCoordinatorMode())
       {
          MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, true);
          MBP_SetCoordinatorResetting(G_RuntimeCoordinatorKey, false);
       }
-
-      if(GlobalVariableCheck(InpHedgeChannel + "_STOP_FLAG"))
-         GlobalVariableDel(InpHedgeChannel + "_STOP_FLAG");
-      if(GlobalVariableCheck(InpHedgeChannel + "_COOLDOWN_TIMER"))
-         GlobalVariableDel(InpHedgeChannel + "_COOLDOWN_TIMER");
-      if(GlobalVariableCheck(InpHedgeChannel + "_PAUSE_FLAG"))
-         GlobalVariableDel(InpHedgeChannel + "_PAUSE_FLAG");
-      GlobalVariablesDeleteAll(InpHedgeChannel + "_SYM_CD_");
 
       ResetBridgePendingRequest();
       GlobalTradingEnabled = true;
@@ -6323,7 +6832,14 @@ void MasterExecuteUiCommand(const SMasterUiCommand &cmd)
          IsPaused = !IsPaused;
          if(IsParallelCoordinatorMode())
             MBP_SetCoordinatorPaused(G_RuntimeCoordinatorKey, IsPaused);
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(IsPaused ? (EmojiPause() + " Bot paused.") : (EmojiCheck() + " Bot resumed."));
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         {
+            Print(IsPaused ? (EmojiPause() + " Bot paused.") : (EmojiCheck() + " Bot resumed."));
+            if(!IsPaused && (m_daily_stop_hit || m_total_stop_hit))
+               Print(EmojiWarning(), " Note: Master stop remains active (",
+                     (m_total_stop_hit ? "Total Stop — press Master Reset to clear" : "Daily Stop — auto-resumes at 5 PM NY rollover"),
+                     "). New entries stay blocked.");
+         }
          MasterRefreshDashboardActionFeedback();
          break;
 
@@ -6615,7 +7131,8 @@ bool MBP_ShouldAllowBlockingTradeWait(const string reason)
       if(StringFind(reason, "Master Reset") >= 0 ||
          StringFind(reason, "Manual Global Close") >= 0 ||
          StringFind(reason, "Manual Chart Close") >= 0 ||
-         StringFind(reason, "Global Close") >= 0)
+         StringFind(reason, "Global Close") >= 0 ||
+         StringFind(reason, "Limit Hit") >= 0)
          return false;
    }
 
@@ -6694,7 +7211,7 @@ int ResolveExecutedMasterSignalType(ulong dealTicket, ulong positionId, string &
 
 string GetMasterReinitFile()
 {
-   return "HedgeMasterReinit_" + InpHedgeChannel + ".bin";
+   return "HedgeMasterReinit_" + MBP_SanitizeChannelToken(MBP_GetPrimaryBridgeChannel()) + ".bin";
 }
 
 void DeleteExpiredMasterReinitMarker()
@@ -6808,14 +7325,8 @@ int Master_OnInit()
       }
 
     ResetSystemSnapshot();
-    string masterResetKey = MBP_MasterAccountGVKey("MasterResetID");
-    if(GlobalVariableCheck(masterResetKey))
-       CurrentResetID = (long)GlobalVariableGet(masterResetKey);
-    else
-    {
-       CurrentResetID = (long)TimeGMT();
-       GlobalVariableSet(masterResetKey, (double)CurrentResetID);
-    }
+    if(!IsParallelWorkerMode())
+       Master_InitAllChannelBaselines();
     MasterTradeVisualsInit();
     G_WorkerBootstrapCompleted = false;
     if(IsParallelWorkerMode())
@@ -6871,7 +7382,12 @@ int Master_OnInit()
    {
       V3_EnsureRuntimeSchema(InpV3_SQLitePath);
       if(IsBridgeRuntimeEnabled())
-         V3_EnsureBridgeSchema(InpV3_SQLitePath, InpHedgeChannel);
+      {
+         string initChannels[];
+         int initChCount = MBP_ParseMasterBridgeChannels(initChannels);
+         for(int ic = 0; ic < initChCount; ic++)
+            V3_EnsureBridgeSchema(InpV3_SQLitePath, initChannels[ic]);
+      }
    }
 
 // 2. Build symbol list
@@ -7199,44 +7715,36 @@ int Master_OnInit()
 // We reset the array to 0. This signals OnTimer to open the charts.
    ArrayResize(MyChartIDs, 0);
    
-   // --- PERSISTENT MASTER EQUITY (Survives Property Changes, Scoped to Login) ---
-   MasterStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-   string masterStartEqKey = MBP_MasterAccountGVKey("MasterStartEq");
-   if(GlobalVariableCheck(masterStartEqKey)) {
-       double savedEq = GlobalVariableGet(masterStartEqKey);
-       if(savedEq > 0) MasterStartEquity = savedEq;
-   }
-   GlobalVariableSet(masterStartEqKey, MasterStartEquity);
+   // --- PERSISTENT MASTER EQUITY (Durable per-channel baselines, survives reinstalls & reloads) ---
+   if(!IsParallelWorkerMode())
+      Master_InitAllChannelBaselines();
 
-   // --- ALIGN STARTUP TO 5 PM NY TRADING DAY ---
-   datetime gmtTimeInit = TimeGMT();
-   int ny_offset_init = (-5 + InpNYManualShift) * 3600; 
-   datetime sessionTimeInit = gmtTimeInit + ny_offset_init + (7 * 3600); // +7 hours maps Midnight to 5 PM NY
-   
-   MqlDateTime dt_session_init; 
-   TimeToStruct(sessionTimeInit, dt_session_init);
-   
-   m_current_day_of_year = dt_session_init.day_of_year;
-   m_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   string masterDayEqKey = MBP_MasterAccountGVKey("MasterDayEq");
-   string masterDayOfYearKey = MBP_MasterAccountGVKey("MasterDayOfYear");
-   
-   if(GlobalVariableCheck(masterDayEqKey) && GlobalVariableCheck(masterDayOfYearKey)) {
-       int savedDay = (int)GlobalVariableGet(masterDayOfYearKey);
-       if(savedDay == m_current_day_of_year) {
-           double savedDayEq = GlobalVariableGet(masterDayEqKey);
-           if(savedDayEq > 0) m_day_start_equity = savedDayEq;
-       }
+   if(MasterStartEquity <= 0.0)
+      MasterStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(m_day_start_equity <= 0.0)
+      m_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(m_current_day_of_year < 0)
+      m_current_day_of_year = Master_GetNySessionDayOfYear();
+   EffectiveMasterRisk = Master_ComputeEffectiveRiskForStartEquity(MasterStartEquity);
+   if(g_HighWaterMark <= 0.0)
+      g_HighWaterMark = Master_GetTrailBasisValue(AccountInfoDouble(ACCOUNT_EQUITY), AccountInfoDouble(ACCOUNT_BALANCE));
+   g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
+   if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled())
+   {
+      Master_LoadPersistedStopState();
+      Master_SyncStopFlagGVs();
+      G_SystemState.SetDayStartEquity(m_day_start_equity);
+      G_SystemState.SetMasterStartEquity(MasterStartEquity);
+      G_SystemState.SetHighWaterMark(g_HighWaterMark);
+      G_SystemState.SetTrailingStopLevel(g_TrailingStopLevel);
+      G_SystemState.SetEffectiveMasterRisk(EffectiveMasterRisk);
+      G_SystemState.SetDailyStopHit(m_daily_stop_hit);
+      G_SystemState.SetTotalStopHit(m_total_stop_hit);
+      if((m_daily_stop_hit || m_total_stop_hit) && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("%s [MasterStop] Restored persisted stop state: daily_stop=%s total_stop=%s day_of_year=%d",
+                     EmojiShield(), (m_daily_stop_hit ? "YES" : "NO"), (m_total_stop_hit ? "YES" : "NO"), m_current_day_of_year);
    }
-   GlobalVariableSet(masterDayEqKey, m_day_start_equity);
-   GlobalVariableSet(masterDayOfYearKey, m_current_day_of_year);
-         if (InpMasterRiskMode == RISK_TRAILING) {
-          double base = (InpStartingBalance > 0) ? InpStartingBalance : MasterStartEquity;
-          EffectiveMasterRisk = base * (InpTrailPercent / 100.0);
-       } else {
-          EffectiveMasterRisk = InpMasterRisk;
-       }
-   
+
    // if(!MasterGUI.CreatePanel("HedgeMaster", true)) return INIT_FAILED;
    // -----------------------------------
    // --- INITIALIZE SQLITE BRIDGE ---
@@ -7245,11 +7753,19 @@ int Master_OnInit()
       if(V3_EnsureRuntimeSchema(InpV3_SQLitePath))
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " SQLite bridge initialized: ", InpV3_SQLitePath);
-         if(IsBridgeRuntimeEnabled() && V3_EnsureBridgeSchema(InpV3_SQLitePath, InpHedgeChannel) &&
-            MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-            Print(EmojiBrain(), " Shared hedge IPC database: ", V3_GetBridgeDatabaseFileName(InpV3_SQLitePath, InpHedgeChannel));
          if(IsBridgeRuntimeEnabled())
-            V3_InsertEventRow(InpV3_SQLitePath, InpHedgeChannel, "master_init", "{\"status\":\"ready\"}");
+         {
+            string bChannels[];
+            int bCount = MBP_ParseMasterBridgeChannels(bChannels);
+            for(int bc = 0; bc < bCount; bc++)
+            {
+               if(V3_EnsureBridgeSchema(InpV3_SQLitePath, bChannels[bc]) &&
+                  MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                  Print(EmojiBrain(), " Shared hedge IPC database [", bChannels[bc], "]: ",
+                        V3_GetBridgeDatabaseFileName(InpV3_SQLitePath, bChannels[bc]));
+               V3_InsertEventRow(InpV3_SQLitePath, bChannels[bc], "master_init", "{\"status\":\"ready\"}");
+            }
+         }
       }
       else
       {
@@ -7271,6 +7787,8 @@ int Master_OnInit()
     //EventSetTimer(60); // Set a 60-second timer
     G_MasterUiPriorityUntilMs = 0;
     G_InitInProgress = false;
+    if(IsBridgeRuntimeEnabled() && !IsParallelWorkerMode())
+       MasterPublishBridgeState(true);
     int timerIntervalMs = IsParallelCoordinatorMode() ? 200 : 125;
     if(!IsParallelCoordinatorMode() && !IsParallelWorkerMode() &&
        MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
@@ -7288,6 +7806,13 @@ int Master_OnInit()
 void Master_OnDeinit(const int reason)
   {
     ulong deinitStartMs = GetTickCount64();
+    const bool closeWorkerChartOnDeinit =
+       IsParallelWorkerMode() &&
+       !MBP_ShouldMarkWorkerReloadingOnDeinit(reason) &&
+       reason != REASON_CHARTCLOSE &&
+       reason != REASON_CLOSE &&
+       (G_WorkerDetachingForShutdown || MBP_IsCoordinatorShutdownActiveForWorker()) &&
+       ChartID() != G_RuntimeAssignedCoordinatorChartId;
     G_CoordinatorReloading = (IsParallelCoordinatorMode() &&
                               MBP_ShouldMarkWorkerReloadingOnDeinit(reason));
     ShutdownMasterAnalysisEngine();
@@ -7372,40 +7897,46 @@ void Master_OnDeinit(const int reason)
 
    if(IsBridgeRuntimeEnabled() && !IsParallelWorkerMode())
    {
-      HedgeState deinitState;
-      ZeroMemory(deinitState);
-
       double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-      double totalPnL = currentEquity - MasterStartEquity;
-      double dailyPnL = currentEquity - m_day_start_equity;
-      SmartHedge_ReconcileProtectedTrades();
-      SmartHedge_ApplyPnLAdjustments(totalPnL, dailyPnL);
-
-      deinitState.master_current_equity = currentEquity;
-      deinitState.master_start_equity = MasterStartEquity;
-      deinitState.master_pnl = totalPnL;
-      deinitState.master_balance_pnl = totalPnL;
-      deinitState.master_daily_pnl = dailyPnL;
-      deinitState.master_target_risk = EffectiveMasterRisk;
-      deinitState.master_target_profit = InpMasterTargetProfit;
-      deinitState.master_daily_limit = InpMasterDailyLoss;
-      deinitState.master_daily_target = InpMasterDailyProfit;
-      deinitState.slave_target_gain = InpSlaveGain;
-      deinitState.is_daily_stopped = m_daily_stop_hit;
-      deinitState.is_total_stopped = m_total_stop_hit;
-      deinitState.is_paused = true;
-      deinitState.reset_id = CurrentResetID;
-      deinitState.last_heartbeat = (ulong)TimeGMT();
-
-      if(InpV3_EnableSQLiteBridge)
-         V3_WriteMasterStateRow(InpV3_SQLitePath, InpHedgeChannel, deinitState);
-
-      string masterFile = GetMasterFile(InpHedgeChannel);
-      int hMaster = FileOpen(masterFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-      if(hMaster != INVALID_HANDLE)
+      if(AccountInfoInteger(ACCOUNT_LOGIN) > 0 && currentEquity > 0.0)
       {
-         FileWriteStruct(hMaster, deinitState);
-         FileClose(hMaster);
+         bool isHotReload = MBP_ShouldMarkWorkerReloadingOnDeinit(reason);
+         SmartHedge_ReconcileProtectedTrades();
+         string dChannels[];
+         int dChCount = MBP_ParseMasterBridgeChannels(dChannels);
+         for(int dc = 0; dc < dChCount; dc++)
+         {
+            int dSlot = Master_EnsureChannelBaselineSlot(dChannels[dc]);
+            if(dSlot < 0)
+               continue;
+            double chStartEq = G_MasterChannelBaselines[dSlot].start_equity;
+            double chDayEq = G_MasterChannelBaselines[dSlot].day_start_equity;
+            double totalPnL = currentEquity - chStartEq;
+            double dailyPnL = currentEquity - chDayEq;
+            SmartHedge_ApplyPnLAdjustments(totalPnL, dailyPnL);
+
+            HedgeState deinitState;
+            ZeroMemory(deinitState);
+            deinitState.master_current_equity = currentEquity;
+            deinitState.master_start_equity = chStartEq;
+            deinitState.master_pnl = totalPnL;
+            deinitState.master_balance_pnl = totalPnL;
+            deinitState.master_daily_pnl = dailyPnL;
+            deinitState.master_target_risk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+            deinitState.master_target_profit = InpMasterTargetProfit;
+            deinitState.master_daily_limit = InpMasterDailyLoss;
+            deinitState.master_daily_target = InpMasterDailyProfit;
+            deinitState.slave_target_gain = InpSlaveGain;
+            deinitState.is_daily_stopped = m_daily_stop_hit;
+            deinitState.is_total_stopped = m_total_stop_hit;
+            deinitState.is_paused = isHotReload ? IsPaused : true;
+            deinitState.reset_id = (ulong)G_MasterChannelBaselines[dSlot].reset_id;
+            deinitState.last_heartbeat = (ulong)TimeGMT();
+
+            if(InpV3_EnableSQLiteBridge)
+               V3_WriteMasterStateRow(InpV3_SQLitePath, dChannels[dc], deinitState);
+            MBP_WriteMasterStateFileAtomic(dChannels[dc], deinitState);
+         }
       }
 
       string reinitFile = GetMasterReinitFile();
@@ -7425,60 +7956,13 @@ void Master_OnDeinit(const int reason)
       // for a recompile/template reapply that will return immediately.
       if(!MBP_ShouldMarkWorkerReloadingOnDeinit(reason))
       {
-         // Publish fast shutdown signal so adopted workers detach & restore in
-         // parallel on their own threads (avoids MT5 3s OnDeinit Abnormal termination).
+         // Publish fast shutdown signal so every worker removes itself and closes
+         // its own chart in parallel on its own thread (avoids MT5 3s OnDeinit limit).
          if(G_RuntimeCoordinatorKey != "")
             GlobalVariableSet(MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey), (double)GetTickCount64());
+         MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
 
-         long signaledCharts[];
-         int signaledAdopted = 0;
-         for(int wi = 0; wi < ArraySize(G_WorkerSlots); wi++)
-         {
-            long workerChartId = G_WorkerSlots[wi].chartId;
-            if(workerChartId <= 0 || workerChartId == ChartID())
-               continue;
-            if(!MBP_IsChartAlive(workerChartId))
-               continue;
-
-            if(MBP_ReadWorkerRestoreTemplate(workerChartId) != "")
-            {
-               bool alreadySignaled = false;
-               for(int sc = 0; sc < ArraySize(signaledCharts); sc++)
-               {
-                  if(signaledCharts[sc] == workerChartId)
-                  {
-                     alreadySignaled = true;
-                     break;
-                  }
-               }
-               if(!alreadySignaled)
-               {
-                  int sIdx = ArraySize(signaledCharts);
-                  ArrayResize(signaledCharts, sIdx + 1);
-                  signaledCharts[sIdx] = workerChartId;
-                  signaledAdopted++;
-               }
-               continue;
-            }
-
-            if(GetTickCount64() - deinitStartMs >= 1200)
-               break;
-
-            ResetLastError();
-            if(ChartClose(workerChartId))
-            {
-               string assignmentFile = MBP_WorkerAssignmentFile(workerChartId);
-               if(FileIsExist(assignmentFile, FILE_COMMON))
-                  FileDelete(assignmentFile, FILE_COMMON);
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Coordinator closed worker chart ", workerChartId, ".");
-            }
-            else
-            {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Coordinator could not close worker chart ",
-                     workerChartId, " (error=", _LastError, ").");
-            }
-         }
-
+         int signaledWorkers = 0;
          long chartId = ChartFirst();
          while(chartId >= 0)
          {
@@ -7502,58 +7986,31 @@ void Master_OnDeinit(const int reason)
                                            assignedAt) &&
                   MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey))
                {
-                   if(MBP_ReadWorkerRestoreTemplate(chartId) != "")
-                   {
-                      bool alreadySignaled = false;
-                      for(int sc = 0; sc < ArraySize(signaledCharts); sc++)
-                      {
-                         if(signaledCharts[sc] == chartId)
-                         {
-                            alreadySignaled = true;
-                            break;
-                         }
-                      }
-                      if(!alreadySignaled)
-                      {
-                         int sIdx = ArraySize(signaledCharts);
-                         ArrayResize(signaledCharts, sIdx + 1);
-                         signaledCharts[sIdx] = chartId;
-                         signaledAdopted++;
-                      }
-                      chartId = nextChartId;
-                      continue;
-                   }
-
-                   if(GetTickCount64() - deinitStartMs >= 1200)
-                      break;
-
-                  ResetLastError();
-                  if(ChartClose(chartId))
+                  if(MBP_ChartHasOwnExpertAttached(chartId))
                   {
-                     string assignmentFile = MBP_WorkerAssignmentFile(chartId);
-                     if(FileIsExist(assignmentFile, FILE_COMMON))
-                        FileDelete(assignmentFile, FILE_COMMON);
-                     MBP_ClearWorkerLaunchMarker(chartId);
-                     if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Coordinator closed assigned worker chart ", chartId, ".");
+                     signaledWorkers++;
                   }
-                  else if(_LastError == 4102)
+                  else if(GetTickCount64() - deinitStartMs < 400)
                   {
-                     string assignmentFile = MBP_WorkerAssignmentFile(chartId);
-                     if(FileIsExist(assignmentFile, FILE_COMMON))
-                        FileDelete(assignmentFile, FILE_COMMON);
-                     MBP_ClearWorkerLaunchMarker(chartId);
+                     ResetLastError();
+                     if(ChartClose(chartId) || _LastError == 4102)
+                     {
+                        string assignmentFile = MBP_WorkerAssignmentFile(chartId);
+                        if(FileIsExist(assignmentFile, FILE_COMMON))
+                           FileDelete(assignmentFile, FILE_COMMON);
+                        MBP_ClearWorkerLaunchMarker(chartId);
+                        if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                           Print(EmojiBrain(), " Coordinator closed idle worker chart ", chartId, ".");
+                     }
                   }
                }
             }
             chartId = nextChartId;
          }
 
-         if(signaledAdopted > 0 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-            PrintFormat("%s Signaled %d adopted external worker(s) for parallel async template restore.", EmojiBrain(), signaledAdopted);
-
-         // Drop the coordinator-alive heartbeat AND owner stamp so a sibling chart
-         // can reclaim the role immediately rather than waiting 5 seconds for staleness.
-         MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
+         if(signaledWorkers > 0 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("%s Signaled %d active worker(s) to remove themselves and close their charts.",
+                        EmojiBrain(), signaledWorkers);
       }
    }
 
@@ -7572,6 +8029,21 @@ void Master_OnDeinit(const int reason)
     
 // Final safety redraw
    ChartRedraw(0);
+
+   if(closeWorkerChartOnDeinit)
+   {
+      ResetLastError();
+      if(ChartClose(ChartID()))
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            Print(EmojiBrain(), " Worker closed its chart ", ChartID(), " after coordinator removal.");
+      }
+      else if(_LastError != 4102 && MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+      {
+         Print(EmojiWarning(), " Worker could not close its chart ", ChartID(),
+               " (error=", _LastError, ").");
+      }
+   }
 
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("MultiBotPro EA Deinitialized");
   }
@@ -7602,6 +8074,30 @@ void MasterPublishCoordinatorAliveHeartbeatFast()
 // A worker with live baskets remains responsible for managing those trades if
 // its coordinator is delayed or exits. Degraded mode pauses fresh signal
 // entries while existing grid recovery and phase-2 management keep running.
+bool MBP_IsCoordinatorShutdownActiveForWorker()
+{
+   if(!IsParallelWorkerMode() || G_RuntimeCoordinatorKey == "")
+      return false;
+
+   string shutdownGV = MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey);
+   if(!GlobalVariableCheck(shutdownGV))
+      return false;
+
+   ulong shutdownMs = (ulong)GlobalVariableGet(shutdownGV);
+   ulong checkNowMs = GetTickCount64();
+   if(shutdownMs == 0 || checkNowMs < shutdownMs || (checkNowMs - shutdownMs) > 60000)
+      return false;
+
+   if(G_WorkerBootMs > 0 && shutdownMs >= G_WorkerBootMs)
+      return true;
+
+   if(G_WorkerBootMs >= shutdownMs && (G_WorkerBootMs - shutdownMs) <= 15000 &&
+      !MBP_IsCoordinatorLeaseHeldByAnother(G_RuntimeCoordinatorKey))
+      return true;
+
+   return false;
+}
+
 bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
 {
    if(!IsParallelWorkerMode() || G_RuntimeCoordinatorKey == "")
@@ -7619,42 +8115,34 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
    if(context == "timer" || context == "tick")
       s_lastCoordCheckMs = checkNowMs;
 
-   string shutdownGV = MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey);
-   if(GlobalVariableCheck(shutdownGV))
+   if(MBP_IsCoordinatorShutdownActiveForWorker())
    {
-      ulong shutdownMs = (ulong)GlobalVariableGet(shutdownGV);
-      if(shutdownMs > 0 && G_WorkerBootMs > 0 && shutdownMs >= G_WorkerBootMs &&
-         checkNowMs >= shutdownMs && (checkNowMs - shutdownMs) <= 60000)
-      {
-         G_WorkerDetachingForShutdown = true;
-         G_WorkerCoordinatorDegraded = true;
-         string detachSymbol = G_RuntimeAssignedWorkerSymbol;
-         if(detachSymbol == "")
-            detachSymbol = GetBaseSymbol(G_RuntimeAssignedChartSymbol);
-         if(detachSymbol == "")
-            detachSymbol = GetBaseSymbol(_Symbol);
-         if(detachSymbol == "")
-            detachSymbol = _Symbol;
-         if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
-            V3_DeleteWorkerStatus(InpV3_SQLitePath, G_RuntimeCoordinatorKey, detachSymbol, ChartID());
-         string detachHbFile = MBP_WorkerHeartbeatFile(detachSymbol, G_RuntimeCoordinatorKey);
-         if(FileIsExist(detachHbFile, FILE_COMMON) &&
-            MBP_IsHeartbeatOwnedByChart(detachSymbol, G_RuntimeCoordinatorKey, G_RuntimeAssignedWorkerSignature, ChartID()))
-            FileDelete(detachHbFile, FILE_COMMON);
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-            Print("[Worker] Coordinator shutdown detected; detaching cleanly on worker chart ", ChartID(), ".");
-         if(MBP_ReadWorkerRestoreTemplate(ChartID()) != "")
-         {
-            if(MBP_RestoreAdoptedExternalChart(ChartID(), true))
-               return true;
-         }
-         string ownAssignFile = MBP_WorkerAssignmentFile(ChartID());
-         if(FileIsExist(ownAssignFile, FILE_COMMON))
-            FileDelete(ownAssignFile, FILE_COMMON);
-         MBP_ClearWorkerLaunchMarker(ChartID());
-         ExpertRemove();
-         return true;
-      }
+      G_WorkerDetachingForShutdown = true;
+      G_WorkerCoordinatorDegraded = true;
+      string detachSymbol = G_RuntimeAssignedWorkerSymbol;
+      if(detachSymbol == "")
+         detachSymbol = GetBaseSymbol(G_RuntimeAssignedChartSymbol);
+      if(detachSymbol == "")
+         detachSymbol = GetBaseSymbol(_Symbol);
+      if(detachSymbol == "")
+         detachSymbol = _Symbol;
+      if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
+         V3_DeleteWorkerStatus(InpV3_SQLitePath, G_RuntimeCoordinatorKey, detachSymbol, ChartID());
+      string detachHbFile = MBP_WorkerHeartbeatFile(detachSymbol, G_RuntimeCoordinatorKey);
+      if(FileIsExist(detachHbFile, FILE_COMMON) &&
+         MBP_IsHeartbeatOwnedByChart(detachSymbol, G_RuntimeCoordinatorKey, G_RuntimeAssignedWorkerSignature, ChartID()))
+         FileDelete(detachHbFile, FILE_COMMON);
+      string staleRestoreTpl = MBP_ReadWorkerRestoreTemplate(ChartID());
+      if(staleRestoreTpl != "" && FileIsExist(staleRestoreTpl, FILE_COMMON))
+         FileDelete(staleRestoreTpl, FILE_COMMON);
+      string ownAssignFile = MBP_WorkerAssignmentFile(ChartID());
+      if(FileIsExist(ownAssignFile, FILE_COMMON))
+         FileDelete(ownAssignFile, FILE_COMMON);
+      MBP_ClearWorkerLaunchMarker(ChartID());
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("[Worker] Coordinator shutdown detected; removing worker and closing chart ", ChartID(), ".");
+      ExpertRemove();
+      return true;
    }
 
    static ulong missingStartedMs = 0;
@@ -7951,6 +8439,17 @@ void Master_OnTimer()
                          MasterHasQueuedUiCommands() || MasterHasPendingTradeControlJob() ||
                          (GetTickCount() < G_MasterUiPriorityUntilMs));
 
+   if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled())
+   {
+      static ulong lastMasterStopCheckMs = 0;
+      ulong masterStopNowMs = GetTickCount64();
+      if(lastMasterStopCheckMs == 0 || masterStopNowMs < lastMasterStopCheckMs || (masterStopNowMs - lastMasterStopCheckMs) >= 250)
+      {
+         Master_EnforceRiskStopThresholds();
+         lastMasterStopCheckMs = masterStopNowMs;
+      }
+   }
+
    if(!IsParallelWorkerMode() && !uiBurst)
    {
       static ulong lastAccountGuardMs = 0;
@@ -8077,51 +8576,360 @@ void MasterCheckDailyEquityRollover()
    m_current_day_of_year = dtSession.day_of_year;
    m_day_start_equity = AccountInfoDouble(ACCOUNT_EQUITY);
    m_daily_stop_hit = false;
+   if(!m_total_stop_hit)
+      m_stop_reason = "";
    DailyGlobalProfit = 0.0;
    DailyGlobalLoss = 0.0;
    LastGlobalDailyReset = TimeCurrent();
    SmartHedge_ResetDailyBaselines();
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
+   Master_RolloverAllChannelBaselines(m_current_day_of_year, m_day_start_equity);
+   Master_SavePersistedStopState();
+   Master_SyncStopFlagGVs();
+   G_SystemState.SetDailyStopHit(false);
+   G_SystemState.SetDayStartEquity(m_day_start_equity);
+   G_ForceDashboardRefresh = true;
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
       PrintFormat("[Bridge] Daily 5 PM NY session rollover: day_of_year=%d day_start_equity=%.2f",
                   m_current_day_of_year, m_day_start_equity);
    MasterPublishBridgeState(true);
 }
 
-void MasterApplyCounterResetFromSlave(const string requestId)
+void Master_SyncStopFlagGVs()
 {
-   string requestKey = InpHedgeChannel + "_LastSlaveCounterResetHash";
+   if(!IsBridgeRuntimeEnabled())
+      return;
+
+   string channels[];
+   int count = MBP_ParseMasterBridgeChannels(channels);
+   bool stopActive = (m_daily_stop_hit || m_total_stop_hit);
+   for(int i = 0; i < count; i++)
+   {
+      string stopVar = channels[i] + "_STOP_FLAG";
+      if(stopActive)
+         GlobalVariableSet(stopVar, 1.0);
+      else if(GlobalVariableCheck(stopVar))
+         GlobalVariableDel(stopVar);
+   }
+}
+
+void Master_SavePersistedStopState()
+{
+   if(!IsBridgeRuntimeEnabled() || IsParallelWorkerMode())
+      return;
+
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   string dailyKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterDailyStopDay");
+   string totalKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterTotalStop");
+
+   if(m_daily_stop_hit && m_current_day_of_year >= 0)
+      GlobalVariableSet(dailyKey, (double)m_current_day_of_year);
+   else if(GlobalVariableCheck(dailyKey))
+      GlobalVariableDel(dailyKey);
+
+   if(m_total_stop_hit)
+      GlobalVariableSet(totalKey, 1.0);
+   else if(GlobalVariableCheck(totalKey))
+      GlobalVariableDel(totalKey);
+}
+
+void Master_LoadPersistedStopState()
+{
+   if(!IsBridgeRuntimeEnabled() || IsParallelWorkerMode())
+      return;
+
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   string dailyKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterDailyStopDay");
+   string totalKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterTotalStop");
+
+   if(GlobalVariableCheck(dailyKey))
+   {
+      int savedDay = (int)GlobalVariableGet(dailyKey);
+      if(savedDay == m_current_day_of_year)
+      {
+         m_daily_stop_hit = true;
+         if(m_stop_reason == "")
+            m_stop_reason = "Daily Limit Hit (Restored)";
+      }
+      else
+      {
+         m_daily_stop_hit = false;
+         GlobalVariableDel(dailyKey);
+      }
+   }
+   else
+   {
+      m_daily_stop_hit = false;
+   }
+
+   if(GlobalVariableCheck(totalKey) && GlobalVariableGet(totalKey) > 0.5)
+   {
+      m_total_stop_hit = true;
+      m_stop_reason = "Total Limit Hit (Restored)";
+   }
+   else
+   {
+      m_total_stop_hit = false;
+   }
+}
+
+void Master_UpdateTrailingHighWaterMark(const double currentEquity, const double currentBalance)
+{
+   static ulong s_lastHwmSaveMs = 0;
+   static double s_lastSavedHwm = 0.0;
+
+   EffectiveMasterRisk = Master_ComputeEffectiveRiskForStartEquity(MasterStartEquity);
+   if(InpMasterRiskMode == RISK_TRAILING)
+   {
+      double basisVal = Master_GetTrailBasisValue(currentEquity, currentBalance);
+      if(g_HighWaterMark <= 0.0)
+         g_HighWaterMark = basisVal;
+
+      if(basisVal > g_HighWaterMark)
+      {
+         g_HighWaterMark = basisVal;
+         ulong nowMs = GetTickCount64();
+         if(s_lastHwmSaveMs == 0 || nowMs < s_lastHwmSaveMs ||
+            (nowMs - s_lastHwmSaveMs) >= 5000 || MathAbs(g_HighWaterMark - s_lastSavedHwm) >= 0.50)
+         {
+            for(int i = 0; i < G_MasterChannelBaselineCount; i++)
+            {
+               if(basisVal > G_MasterChannelBaselines[i].high_water_mark)
+               {
+                  G_MasterChannelBaselines[i].high_water_mark = basisVal;
+                  Master_SaveChannelBaseline(G_MasterChannelBaselineNames[i], G_MasterChannelBaselines[i]);
+               }
+            }
+            s_lastSavedHwm = g_HighWaterMark;
+            s_lastHwmSaveMs = nowMs;
+         }
+      }
+   }
+   g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
+   G_SystemState.SetHighWaterMark(g_HighWaterMark);
+   G_SystemState.SetTrailingStopLevel(g_TrailingStopLevel);
+   G_SystemState.SetEffectiveMasterRisk(EffectiveMasterRisk);
+}
+
+void Master_ClosePositionsForRiskStop(const string reason)
+{
+   static ulong s_nextCloseAttemptMs = 0;
+   static ulong s_lastCloseWarnMs = 0;
+
+   if(!HasManagedBotPositionsGlobal())
+   {
+      s_nextCloseAttemptMs = 0;
+      return;
+   }
+
+   ulong nowMs = GetTickCount64();
+   if(s_nextCloseAttemptMs > 0 && nowMs < s_nextCloseAttemptMs)
+      return;
+
+   if(G_BridgePending.active || G_BridgePending.approved)
+      ResetBridgePendingRequest();
+
+   if(s_lastCloseWarnMs == 0 || nowMs < s_lastCloseWarnMs || (nowMs - s_lastCloseWarnMs) >= 60000)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat("%s [MasterStop] %s — closing all active bot positions.", EmojiShield(), reason);
+      s_lastCloseWarnMs = nowMs;
+   }
+
+   for(int i = 0; i < ArraySize(SymbolData); i++)
+   {
+      if(SymbolData[i].active)
+         CloseAllGridPositions(i, reason);
+   }
+   bool allClosed = CloseAllGlobalPositions(reason);
+   FlushBridgeSignalQueue();
+
+   if(allClosed || !HasManagedBotPositionsGlobal())
+   {
+      for(int i = 0; i < ArraySize(SymbolData); i++)
+      {
+         if(SymbolData[i].active)
+         {
+            WipeBankState(i);
+            SymbolData[i].LastGridReset = TimeCurrent() + 10;
+            ResetGridTracking(i, true, BasketRuntimeIdForIndex(i));
+         }
+      }
+      s_nextCloseAttemptMs = 0;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("%s [MasterStop] All bot positions closed and banks cleared (%s).", EmojiCheck(), reason);
+   }
+   else
+   {
+      uint ret = Trade.ResultRetcode();
+      if(ret == TRADE_RETCODE_MARKET_CLOSED ||
+         ret == TRADE_RETCODE_TRADE_DISABLED ||
+         ret == TRADE_RETCODE_CONNECTION)
+         s_nextCloseAttemptMs = nowMs + 15000;
+      else
+         s_nextCloseAttemptMs = nowMs + 1000;
+   }
+}
+
+void Master_EnforceRiskStopThresholds()
+{
+   if(IsParallelWorkerMode() || !IsBridgeRuntimeEnabled() || G_InitInProgress || G_IS_DEINIT || IsStopped())
+      return;
+   if(G_TradeControlJobType == MBP_CONTROL_JOB_RESET)
+      return;
+
+   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(AccountInfoInteger(ACCOUNT_LOGIN) <= 0 || currentEquity <= 0.0 ||
+      MasterStartEquity <= 0.0 || m_day_start_equity <= 0.0)
+      return;
+
+   if(m_current_day_of_year >= 0 && Master_GetNySessionDayOfYear() != m_current_day_of_year)
+      MasterCheckDailyEquityRollover();
+
+   Master_UpdateTrailingHighWaterMark(currentEquity, currentBalance);
+
+   double totalPnL = currentEquity - MasterStartEquity;
+   double dailyPnL = currentEquity - m_day_start_equity;
+   bool newlyTriggered = false;
+   string triggerReason = "";
+
+   if(InpMasterDailyLoss > 0.0 && !m_daily_stop_hit && dailyPnL <= -InpMasterDailyLoss)
+   {
+      m_daily_stop_hit = true;
+      newlyTriggered = true;
+      triggerReason = StringFormat("Daily Loss Limit Hit (dailyPnL=%.2f <= -%.2f)", dailyPnL, InpMasterDailyLoss);
+   }
+   if(InpMasterDailyProfit > 0.0 && !m_daily_stop_hit && dailyPnL >= InpMasterDailyProfit)
+   {
+      m_daily_stop_hit = true;
+      newlyTriggered = true;
+      triggerReason = StringFormat("Daily Profit Target Limit Hit (dailyPnL=%.2f >= %.2f)", dailyPnL, InpMasterDailyProfit);
+   }
+   if(InpMasterTargetProfit > 0.0 && !m_total_stop_hit && totalPnL >= InpMasterTargetProfit)
+   {
+      m_total_stop_hit = true;
+      newlyTriggered = true;
+      triggerReason = StringFormat("Master Target Profit Limit Hit (totalPnL=%.2f >= %.2f)", totalPnL, InpMasterTargetProfit);
+   }
+   if(!m_total_stop_hit)
+   {
+      if(InpMasterRiskMode == RISK_STATIC && InpMasterRisk > 0.0)
+      {
+         if(totalPnL <= -InpMasterRisk)
+         {
+            m_total_stop_hit = true;
+            newlyTriggered = true;
+            triggerReason = StringFormat("Master Max Drawdown Limit Hit (totalPnL=%.2f <= -%.2f)", totalPnL, InpMasterRisk);
+         }
+      }
+      else if(InpMasterRiskMode == RISK_TRAILING && InpTrailPercent > 0.0 &&
+              EffectiveMasterRisk > 0.0 && g_HighWaterMark > 0.0)
+      {
+         double drawdownFromHwm = g_HighWaterMark - currentEquity;
+         if(drawdownFromHwm >= EffectiveMasterRisk)
+         {
+            m_total_stop_hit = true;
+            newlyTriggered = true;
+            triggerReason = StringFormat("Master Trailing Stop Limit Hit (eq=%.2f <= stop=%.2f, HWM=%.2f, trail=%.2f)",
+                                         currentEquity, g_TrailingStopLevel, g_HighWaterMark, EffectiveMasterRisk);
+         }
+      }
+   }
+
+   if(newlyTriggered)
+   {
+      m_stop_reason = triggerReason;
+      Master_SavePersistedStopState();
+      Master_SyncStopFlagGVs();
+      G_SystemState.SetDailyStopHit(m_daily_stop_hit);
+      G_SystemState.SetTotalStopHit(m_total_stop_hit);
+      if(G_BridgePending.active || G_BridgePending.approved)
+         ResetBridgePendingRequest();
+      MasterPublishBridgeState(true);
+      G_ForceDashboardRefresh = true;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat("%s [MasterStop] %s | daily_stop=%s total_stop=%s",
+                     EmojiShield(), triggerReason,
+                     (m_daily_stop_hit ? "YES" : "NO"), (m_total_stop_hit ? "YES" : "NO"));
+   }
+
+   if(m_daily_stop_hit || m_total_stop_hit)
+   {
+      if(!IsHedgeStopFlagActive())
+         Master_SyncStopFlagGVs();
+      if(!(IsDragging || G_DashboardDragArmed || MasterHasPendingTradeControlJob()))
+      {
+         string closeReason = (m_stop_reason != "") ? m_stop_reason : "Master Daily/Total Limit Hit";
+         Master_ClosePositionsForRiskStop(closeReason);
+      }
+   }
+}
+
+void MasterApplyCounterResetFromSlave(const string channel, const string requestId)
+{
+   string requestKey = MBP_MasterAccountGVKeyForChannel(channel, "LastSlaveRstH");
    uint requestHash = MasterCounterResetRequestHash(requestId);
    if(GlobalVariableCheck(requestKey) && (uint)GlobalVariableGet(requestKey) == requestHash)
       return;
 
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   GlobalTotalProfit = 0.0;
-   GlobalTotalLoss = 0.0;
-   DailyGlobalProfit = 0.0;
-   DailyGlobalLoss = 0.0;
-   LastGlobalCheck = TimeCurrent();
-   LastGlobalDailyReset = TimeCurrent();
-   MasterStartEquity = equity;
-   m_day_start_equity = equity;
-   SmartHedge_RebaselineAllBaselines();
-   InitReferenceEquity(true);
-   CurrentResetID = (long)MathMax((double)(CurrentResetID + 1), (double)TimeGMT() + 1.0);
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterResetID"), (double)CurrentResetID);
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
-   GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayOfYear"), m_current_day_of_year);
+   if(AccountInfoInteger(ACCOUNT_LOGIN) <= 0 || equity <= 0.0)
+      return;
+
+   int slot = Master_EnsureChannelBaselineSlot(channel);
+   if(slot < 0)
+      return;
+
+   int nyDay = Master_GetNySessionDayOfYear();
+   double resetHwm = Master_GetTrailBasisValue(equity, AccountInfoDouble(ACCOUNT_BALANCE));
+   long nextResetId = (long)MathMax((double)(G_MasterChannelBaselines[slot].reset_id + 1), (double)TimeGMT() + 1.0);
+   G_MasterChannelBaselines[slot].start_equity = equity;
+   G_MasterChannelBaselines[slot].day_start_equity = equity;
+   G_MasterChannelBaselines[slot].day_of_year = nyDay;
+   G_MasterChannelBaselines[slot].high_water_mark = resetHwm;
+   G_MasterChannelBaselines[slot].reset_id = nextResetId;
+   Master_SaveChannelBaseline(channel, G_MasterChannelBaselines[slot]);
    GlobalVariableSet(requestKey, (double)requestHash);
-   if(InpMasterRiskMode == RISK_TRAILING)
+
+   string allChannels[];
+   int chCount = MBP_ParseMasterBridgeChannels(allChannels);
+   if(chCount == 1)
    {
-      double base = (InpStartingBalance > 0) ? InpStartingBalance : equity;
-      EffectiveMasterRisk = base * (InpTrailPercent / 100.0);
+      GlobalTotalProfit = 0.0;
+      GlobalTotalLoss = 0.0;
+      DailyGlobalProfit = 0.0;
+      DailyGlobalLoss = 0.0;
+      LastGlobalCheck = TimeCurrent();
+      LastGlobalDailyReset = TimeCurrent();
+      MasterStartEquity = equity;
+      m_day_start_equity = equity;
+      m_current_day_of_year = nyDay;
+      CurrentResetID = nextResetId;
+      SmartHedge_RebaselineAllBaselines();
+      InitReferenceEquity(true);
+      EffectiveMasterRisk = Master_ComputeEffectiveRiskForStartEquity(equity);
+      g_HighWaterMark = resetHwm;
+      g_TrailingStopLevel = g_HighWaterMark - EffectiveMasterRisk;
+      m_daily_stop_hit = false;
+      m_total_stop_hit = false;
+      m_stop_reason = "";
+      Master_SavePersistedStopState();
+      Master_SyncStopFlagGVs();
+      G_SystemState.SetDailyStopHit(false);
+      G_SystemState.SetTotalStopHit(false);
+      G_SystemState.SetHighWaterMark(g_HighWaterMark);
+      G_SystemState.SetTrailingStopLevel(g_TrailingStopLevel);
+      G_SystemState.SetEffectiveMasterRisk(EffectiveMasterRisk);
+      G_ForceDashboardRefresh = true;
    }
+
    MasterPublishBridgeState(true);
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-      Print(EmojiReset(), " Master counters rebaselined from Slave reset request=", requestId,
-            " equity=", DoubleToString(equity, 2), ". Open trades were left untouched; trading pause was not changed.");
+      Print(EmojiReset(), " Master counters rebaselined for channel=", channel,
+            " from Slave reset request=", requestId,
+            " equity=", DoubleToString(equity, 2),
+            " reset_id=", nextResetId,
+            ". Open trades were left untouched; trading pause was not changed.");
 }
 
 uint MasterCounterResetRequestHash(const string requestId)
@@ -8146,31 +8954,32 @@ void MasterConsumeSlaveCounterResetRequests()
    if(!IsBridgeRuntimeEnabled())
       return;
 
-   if(InpV3_EnableSQLiteBridge)
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   for(int c = 0; c < chCount; c++)
    {
-      for(int n=0; n<4; n++)
+      string ch = channels[c];
+      if(InpV3_EnableSQLiteBridge)
       {
-         long rowId = -1;
-         string requestId = "";
-         if(!V3_SelectPendingCounterResetRequest(InpV3_SQLitePath, InpHedgeChannel, rowId, requestId))
-            break;
-         MasterApplyCounterResetFromSlave(requestId);
-         if(!V3_MarkCounterResetRequestProcessed(InpV3_SQLitePath, InpHedgeChannel, rowId))
+         for(int n=0; n<4; n++)
          {
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
-                  " Master applied Slave counter reset request=", requestId,
-                  " but could not acknowledge it in SQLite; duplicate delivery will be ignored by request ledger.");
-            break;
+            long rowId = -1;
+            string requestId = "";
+            if(!V3_SelectPendingCounterResetRequest(InpV3_SQLitePath, ch, rowId, requestId))
+               break;
+            MasterApplyCounterResetFromSlave(ch, requestId);
+            if(!V3_MarkCounterResetRequestProcessed(InpV3_SQLitePath, ch, rowId))
+            {
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
+                     " Master applied Slave counter reset [", ch, "] request=", requestId,
+                     " but could not acknowledge it in SQLite; duplicate delivery will be ignored by request ledger.");
+               break;
+            }
          }
       }
-   }
 
-   // File fallback uses one channel-scoped request file and is only needed if
-   // SQLite is disabled/unavailable. The reset handler is idempotent.
-   // Master has no separate fallback toggle: honor a Slave's configured
-   // Common/Files fallback request whenever one is present.
-   {
-      string fileName = "HedgeCounterReset_" + InpHedgeChannel + ".req";
+      // File fallback uses one channel-scoped request file.
+      string fileName = "HedgeCounterReset_" + ch + ".req";
       if(FileIsExist(fileName, FILE_COMMON))
       {
          int file = FileOpen(fileName, FILE_READ|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
@@ -8180,7 +8989,7 @@ void MasterConsumeSlaveCounterResetRequests()
             FileClose(file);
             if(requestId != "")
             {
-               MasterApplyCounterResetFromSlave(requestId);
+               MasterApplyCounterResetFromSlave(ch, requestId);
                FileDelete(fileName, FILE_COMMON);
             }
          }
@@ -8302,23 +9111,11 @@ void Master_OnTick()
    // ==================================================================
    // EMERGENCY MASTER LIMIT OVERRIDE 
    // ==================================================================
-   if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled() && (m_daily_stop_hit || m_total_stop_hit))
+   if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled())
    {
-      if(PositionsTotal() > 0)
-      {
-        if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiShield(), " Master limit breached with the bridge on. Closing all active positions.");
-         for(int i = 0; i < ArraySize(SymbolData); i++)
-         {
-            if(SymbolData[i].active)
-            {
-               CloseAllGridPositions(i, "Daily/Total Limit Hit");
-               ResetGridTracking(i);
-            }
-         }
-         CloseAllGlobalPositions("Daily/Total Limit Hit");
-         FlushBridgeSignalQueue();
-      }
-      return; 
+      Master_EnforceRiskStopThresholds();
+      if(m_daily_stop_hit || m_total_stop_hit)
+         return;
    }
 
    static ulong lastTickBridgeServiceMs = 0;
@@ -8625,17 +9422,18 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
          s_lastMasterBalanceDeal = trans.deal;
          double balanceDelta = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
          if(MathAbs(balanceDelta) > 0.0)
-         {
-            MasterStartEquity += balanceDelta;
-            m_day_start_equity += balanceDelta;
-            GlobalVariableSet(MBP_MasterAccountGVKey("MasterStartEq"), MasterStartEquity);
-            GlobalVariableSet(MBP_MasterAccountGVKey("MasterDayEq"), m_day_start_equity);
-            MasterPublishBridgeState(true);
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-               PrintFormat("[Bridge] Master balance deal adjusted baselines: delta=%.2f startEq=%.2f dayEq=%.2f",
-                           balanceDelta, MasterStartEquity, m_day_start_equity);
-         }
+            Master_AdjustAllChannelBaselinesForBalanceDeal(trans.deal, balanceDelta);
          return;
+      }
+   }
+   if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled() && trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      static ulong s_lastDealPublishMs = 0;
+      ulong dealNowMs = GetTickCount64();
+      if(s_lastDealPublishMs == 0 || dealNowMs < s_lastDealPublishMs || (dealNowMs - s_lastDealPublishMs) >= 200)
+      {
+         s_lastDealPublishMs = dealNowMs;
+         MasterPublishBridgeState(true);
       }
    }
    if(IsParallelCoordinatorMode())
@@ -8768,9 +9566,6 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
          long entry = HistoryDealGetInteger(dealTicket, DEAL_ENTRY);
          ulong posID = (ulong)HistoryDealGetInteger(dealTicket, DEAL_POSITION_ID); // <--- GET POSITION ID
 
-         // Avoid processing if Master Limits are breached
-         if(m_daily_stop_hit || m_total_stop_hit) return; 
-
          string sym = HistoryDealGetString(dealTicket, DEAL_SYMBOL);
          if(!MasterRuntimeShouldHandleTradeSymbol(sym))
             return;
@@ -8786,6 +9581,19 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
 
          // CASE 1: NEW TRADE OPENED
          if(entry == DEAL_ENTRY_IN) {
+            if(m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive())
+            {
+               if(!IsParallelWorkerMode() && (m_daily_stop_hit || m_total_stop_hit) && SelectOpenPositionByIdentifier(posID))
+               {
+                  ulong openTicket = (ulong)PositionGetInteger(POSITION_TICKET);
+                  if(openTicket > 0)
+                     Trade.PositionClose(openTicket);
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                     PrintFormat("%s [MasterStop] Closed rogue entry #%I64u (%s) opened while Master stop is active.",
+                                 EmojiWarning(), posID, baseSym);
+               }
+               return;
+            }
             signal.action = 1;
             signal.lots = HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
 
@@ -8906,7 +9714,7 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
                         signal.risk_money);
          }
          // CASE 2: TRADE CLOSED
-         else if(entry == DEAL_ENTRY_OUT) {
+         else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY) {
             if(SmartHedge_IsProtectedTicket(posID))
                return;
 
@@ -9573,24 +10381,42 @@ string ExtractJSONValue(string json, string key)
 
 bool WriteSignal(HedgeSignal &sig)
 {
-   if(IsBridgeRuntimeEnabled() && InpV3_EnableSQLiteBridge)
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   bool anyOk = false;
+   bool sqliteEnabled = (IsBridgeRuntimeEnabled() && InpV3_EnableSQLiteBridge);
+
+   for(int c = 0; c < chCount; c++)
    {
-      if(V3_InsertSignalRow(InpV3_SQLitePath, InpHedgeChannel, sig))
-         return true;
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " SQLite write failed. Falling back to the binary file bridge.");
-   }
+      string ch = channels[c];
+      bool ok = false;
+      if(sqliteEnabled)
+      {
+         if(V3_InsertSignalRow(InpV3_SQLitePath, ch, sig))
+            ok = true;
+         else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print(EmojiWarning(), " SQLite write failed [", ch, "]. Falling back to the binary file bridge.");
+      }
 
-   string sf = GetSignalFile(InpHedgeChannel);
-   int h = FileOpenRobust(sf, FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
-   if(h != INVALID_HANDLE) {
-      FileSeek(h, 0, SEEK_END);
-      FileWriteStruct(h, sig);
-      FileClose(h);
-      return true;
-   }
+      if(!ok)
+      {
+         string sf = GetSignalFile(ch);
+         int h = FileOpenRobust(sf, FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON);
+         if(h != INVALID_HANDLE)
+         {
+            FileSeek(h, 0, SEEK_END);
+            FileWriteStruct(h, sig);
+            FileClose(h);
+            ok = true;
+         }
+         else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print(EmojiWarning(), " Bridge signal write failed [", ch, "]: could not open fallback signal file.");
+      }
 
-    if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Bridge signal write failed: could not open the fallback signal file.");
-   return false;
+      if(ok)
+         anyOk = true;
+   }
+   return anyOk;
 }
 
 bool ValidateBridgeSignalForWrite(const HedgeSignal &sig, string &reason)
@@ -9757,8 +10583,9 @@ void ProcessBridgeFeedbackRecord(HedgeFeedback &fb, const string feedbackNote)
       }
       int cooldownMinutes = (InpV3_PauseCooldownMinutes > 0) ? InpV3_PauseCooldownMinutes : ((AccountLimitCooldownMinutes > 0) ? AccountLimitCooldownMinutes : 2);
       double resumeAt = (double)(TimeCurrent() + (cooldownMinutes * 60));
-      GlobalVariableSet(InpHedgeChannel + "_COOLDOWN_TIMER", resumeAt);
-      GlobalVariableSet(InpHedgeChannel + "_PAUSE_FLAG", 1.0);
+      string primaryCh = MBP_GetPrimaryBridgeChannel();
+      GlobalVariableSet(primaryCh + "_COOLDOWN_TIMER", resumeAt);
+      GlobalVariableSet(primaryCh + "_PAUSE_FLAG", 1.0);
    }
    else if(fb.action == 2)
    {
@@ -9829,32 +10656,30 @@ void MasterProcessBridgeFeedback()
       return;
    lastFeedbackPollMs = nowMs;
 
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
    bool sqliteEnabled = V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath);
-   if(sqliteEnabled)
+   for(int c = 0; c < chCount; c++)
    {
-      long rowId = -1;
-      HedgeFeedback fb;
-      string note = "";
-      while(V3_SelectPendingFeedbackRow(InpV3_SQLitePath, InpHedgeChannel, rowId, fb, note))
+      string ch = channels[c];
+      if(sqliteEnabled)
       {
-         ProcessBridgeFeedbackRecord(fb, note);
-         V3_MarkFeedbackConsumed(InpV3_SQLitePath, rowId, InpHedgeChannel);
+         long rowId = -1;
+         HedgeFeedback fb;
+         string note = "";
+         while(V3_SelectPendingFeedbackRow(InpV3_SQLitePath, ch, rowId, fb, note))
+         {
+            ProcessBridgeFeedbackRecord(fb, note);
+            V3_MarkFeedbackConsumed(InpV3_SQLitePath, rowId, ch);
+         }
+      }
+
+      string feedbackFile = GetFeedbackFile(ch);
+      if(FileIsExist(feedbackFile, FILE_COMMON))
+      {
+         ProcessBridgeFeedbackFileBatch(feedbackFile, 4);
       }
    }
-
-   string feedbackFile = GetFeedbackFile(InpHedgeChannel);
-   if(FileIsExist(feedbackFile, FILE_COMMON))
-   {
-      ProcessBridgeFeedbackFileBatch(feedbackFile, 4);
-   }
-}
-
-string MBP_MasterAccountGVKey(const string suffix)
-{
-   long login = AccountInfoInteger(ACCOUNT_LOGIN);
-   if(login > 0)
-      return StringFormat("%s_%I64d_%s", InpHedgeChannel, login, suffix);
-   return InpHedgeChannel + "_" + suffix;
 }
 
 void MasterPublishBridgeState(const bool forcePublish = false)
@@ -9862,7 +10687,11 @@ void MasterPublishBridgeState(const bool forcePublish = false)
    if(!IsBridgeRuntimeEnabled() || IsParallelWorkerMode())
       return;
 
-   if(!forcePublish && (IsDragging || G_DashboardDragArmed || (GetTickCount() < G_MasterUiPriorityUntilMs)))
+   if(!forcePublish && (IsDragging || G_DashboardDragArmed))
+      return;
+
+   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(AccountInfoInteger(ACCOUNT_LOGIN) <= 0 || currentEquity <= 0.0)
       return;
 
    static bool s_bridgeStateInit = false;
@@ -9876,9 +10705,10 @@ void MasterPublishBridgeState(const bool forcePublish = false)
                                  s_lastTotalStop != m_total_stop_hit ||
                                  s_lastResetId != CurrentResetID);
 
+   uint publishIntervalMs = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
    static ulong lastStatePublishMs = 0;
-   ulong nowMs = GetTickCount();
-   if(!forcePublish && !criticalChanged && lastStatePublishMs > 0 && nowMs >= lastStatePublishMs && (nowMs - lastStatePublishMs) < 2000)
+   ulong nowMs = GetTickCount64();
+   if(!forcePublish && !criticalChanged && lastStatePublishMs > 0 && nowMs >= lastStatePublishMs && (nowMs - lastStatePublishMs) < publishIntervalMs)
       return;
    lastStatePublishMs = nowMs;
    s_bridgeStateInit = true;
@@ -9887,56 +10717,62 @@ void MasterPublishBridgeState(const bool forcePublish = false)
    s_lastTotalStop = m_total_stop_hit;
    s_lastResetId = CurrentResetID;
 
-   HedgeState state;
-   ZeroMemory(state);
-
-   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-   double totalPnL = currentEquity - MasterStartEquity;
-   double dailyPnL = currentEquity - m_day_start_equity;
    SmartHedge_ReconcileProtectedTrades();
-   SmartHedge_ApplyPnLAdjustments(totalPnL, dailyPnL);
+   bool sqliteEnabled = (InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath));
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   ulong hbNow = (ulong)TimeGMT();
 
-   double slavePnL = 0.0;
-   string slaveFile = GetSlaveFile(InpHedgeChannel);
-   if(FileIsExist(slaveFile, FILE_COMMON))
+   for(int c = 0; c < chCount; c++)
    {
-      int hs = FileOpen(slaveFile, FILE_READ|FILE_BIN|FILE_COMMON);
-      if(hs != INVALID_HANDLE)
+      string ch = channels[c];
+      int slot = Master_EnsureChannelBaselineSlot(ch);
+      if(slot < 0)
+         continue;
+
+      double chStartEq = G_MasterChannelBaselines[slot].start_equity;
+      double chDayEq = G_MasterChannelBaselines[slot].day_start_equity;
+      double totalPnL = currentEquity - chStartEq;
+      double dailyPnL = currentEquity - chDayEq;
+      SmartHedge_ApplyPnLAdjustments(totalPnL, dailyPnL);
+
+      double slavePnL = 0.0;
+      string slaveFile = GetSlaveFile(ch);
+      if(FileIsExist(slaveFile, FILE_COMMON))
       {
-         HedgeState slaveSt;
-         ZeroMemory(slaveSt);
-         FileReadStruct(hs, slaveSt);
-         FileClose(hs);
-         slavePnL = slaveSt.slave_pnl;
+         int hs = FileOpen(slaveFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+         if(hs != INVALID_HANDLE)
+         {
+            HedgeState slaveSt;
+            ZeroMemory(slaveSt);
+            if(FileSize(hs) >= (ulong)sizeof(HedgeState) && FileReadStruct(hs, slaveSt) > 0)
+               slavePnL = slaveSt.slave_pnl;
+            FileClose(hs);
+         }
       }
-   }
 
-   state.master_current_equity = currentEquity;
-   state.master_start_equity   = MasterStartEquity;
-   state.master_pnl            = totalPnL;
-   state.master_balance_pnl    = totalPnL;
-   state.master_daily_pnl      = dailyPnL;
-   state.master_target_risk    = EffectiveMasterRisk;
-   state.master_target_profit  = InpMasterTargetProfit;
-   state.master_daily_limit    = InpMasterDailyLoss;
-   state.master_daily_target   = InpMasterDailyProfit;
-   state.slave_target_gain     = InpSlaveGain;
-   state.slave_pnl             = slavePnL;
-   state.is_daily_stopped      = m_daily_stop_hit;
-   state.is_total_stopped      = m_total_stop_hit;
-   state.is_paused             = IsPaused;
-   state.reset_id              = CurrentResetID;
-   state.last_heartbeat        = (ulong)TimeGMT();
+      HedgeState state;
+      ZeroMemory(state);
+      state.master_current_equity = currentEquity;
+      state.master_start_equity   = chStartEq;
+      state.master_pnl            = totalPnL;
+      state.master_balance_pnl    = totalPnL;
+      state.master_daily_pnl      = dailyPnL;
+      state.master_target_risk    = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+      state.master_target_profit  = InpMasterTargetProfit;
+      state.master_daily_limit    = InpMasterDailyLoss;
+      state.master_daily_target   = InpMasterDailyProfit;
+      state.slave_target_gain     = InpSlaveGain;
+      state.slave_pnl             = slavePnL;
+      state.is_daily_stopped      = m_daily_stop_hit;
+      state.is_total_stopped      = m_total_stop_hit;
+      state.is_paused             = IsPaused;
+      state.reset_id              = (ulong)G_MasterChannelBaselines[slot].reset_id;
+      state.last_heartbeat        = hbNow;
 
-   if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
-      V3_WriteMasterStateRow(InpV3_SQLitePath, InpHedgeChannel, state);
-
-   string masterFile = GetMasterFile(InpHedgeChannel);
-   int hMaster = FileOpen(masterFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-   if(hMaster != INVALID_HANDLE)
-   {
-      FileWriteStruct(hMaster, state);
-      FileClose(hMaster);
+      if(sqliteEnabled)
+         V3_WriteMasterStateRow(InpV3_SQLitePath, ch, state);
+      MBP_WriteMasterStateFileAtomic(ch, state);
    }
 }
 
@@ -9967,8 +10803,9 @@ bool SendAsyncBridgeProposal(int symbolIndex, int type, double lots, string sym,
    StringToCharArray(sym, prop.symbol);
 
    // 4. Define file names
-   string propFile = GetProposalFile(InpHedgeChannel);
-   string repFile  = GetReplyFile(InpHedgeChannel);
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   string propFile = GetProposalFile(primaryCh);
+   string repFile  = GetReplyFile(primaryCh);
 
    // 5. Write to common file securely
    int h = FileOpenRobust(propFile, FILE_WRITE|FILE_BIN|FILE_COMMON);

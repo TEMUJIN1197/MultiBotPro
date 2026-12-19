@@ -203,33 +203,59 @@ bool V3_SqliteBackoffActive()
    return true;
 }
 
-static int g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
+#define V3_MAX_CACHED_BRIDGE_DBS 16
+
+static int    g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
 static string g_V3_CachedRuntimeDbPath = "";
-static int g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
-static string g_V3_CachedBridgeDbPath = "";
+static int    g_V3_CachedBridgeDbHandles[V3_MAX_CACHED_BRIDGE_DBS];
+static string g_V3_CachedBridgeDbPaths[V3_MAX_CACHED_BRIDGE_DBS];
+static bool   g_V3_CachedBridgeDbPoolInit = false;
+static int    g_V3_CachedBridgeDbEvictCursor = 0;
+
+void V3_InitBridgeDbPool()
+{
+   if(g_V3_CachedBridgeDbPoolInit)
+      return;
+   for(int i = 0; i < V3_MAX_CACHED_BRIDGE_DBS; i++)
+   {
+      g_V3_CachedBridgeDbHandles[i] = INVALID_HANDLE;
+      g_V3_CachedBridgeDbPaths[i] = "";
+   }
+   g_V3_CachedBridgeDbEvictCursor = 0;
+   g_V3_CachedBridgeDbPoolInit = true;
+}
 
 void V3_CloseCachedDatabase()
 {
+   V3_InitBridgeDbPool();
    if(g_V3_CachedRuntimeDbHandle != INVALID_HANDLE)
    {
       DatabaseClose(g_V3_CachedRuntimeDbHandle);
       g_V3_CachedRuntimeDbHandle = INVALID_HANDLE;
       g_V3_CachedRuntimeDbPath = "";
    }
-   if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+   for(int i = 0; i < V3_MAX_CACHED_BRIDGE_DBS; i++)
    {
-      DatabaseClose(g_V3_CachedBridgeDbHandle);
-      g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
-      g_V3_CachedBridgeDbPath = "";
+      if(g_V3_CachedBridgeDbHandles[i] != INVALID_HANDLE)
+      {
+         DatabaseClose(g_V3_CachedBridgeDbHandles[i]);
+         g_V3_CachedBridgeDbHandles[i] = INVALID_HANDLE;
+         g_V3_CachedBridgeDbPaths[i] = "";
+      }
    }
 }
 
 void V3_ReleaseDatabase(const int db)
 {
-   if(db != INVALID_HANDLE &&
-      db != g_V3_CachedRuntimeDbHandle &&
-      db != g_V3_CachedBridgeDbHandle)
-      DatabaseClose(db);
+   if(db == INVALID_HANDLE || db == g_V3_CachedRuntimeDbHandle)
+      return;
+   V3_InitBridgeDbPool();
+   for(int i = 0; i < V3_MAX_CACHED_BRIDGE_DBS; i++)
+   {
+      if(db == g_V3_CachedBridgeDbHandles[i])
+         return;
+   }
+   DatabaseClose(db);
 }
 
 void V3_RegisterSqliteFailure(const string stage)
@@ -379,15 +405,13 @@ int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing =
       }
    }
 
+   V3_InitBridgeDbPool();
    if(isBridgeDb)
    {
-      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE && g_V3_CachedBridgeDbPath == dbName)
-         return g_V3_CachedBridgeDbHandle;
-      if(g_V3_CachedBridgeDbHandle != INVALID_HANDLE)
+      for(int i = 0; i < V3_MAX_CACHED_BRIDGE_DBS; i++)
       {
-         DatabaseClose(g_V3_CachedBridgeDbHandle);
-         g_V3_CachedBridgeDbHandle = INVALID_HANDLE;
-         g_V3_CachedBridgeDbPath = "";
+         if(g_V3_CachedBridgeDbHandles[i] != INVALID_HANDLE && g_V3_CachedBridgeDbPaths[i] == dbName)
+            return g_V3_CachedBridgeDbHandles[i];
       }
    }
    else
@@ -416,8 +440,28 @@ int V3_OpenRuntimeDatabase(const string sqlitePath, const bool createIfMissing =
 
    if(isBridgeDb)
    {
-      g_V3_CachedBridgeDbHandle = db;
-      g_V3_CachedBridgeDbPath = dbName;
+      int slot = -1;
+      for(int i = 0; i < V3_MAX_CACHED_BRIDGE_DBS; i++)
+      {
+         if(g_V3_CachedBridgeDbHandles[i] == INVALID_HANDLE)
+         {
+            slot = i;
+            break;
+         }
+      }
+      if(slot < 0)
+      {
+         slot = g_V3_CachedBridgeDbEvictCursor % V3_MAX_CACHED_BRIDGE_DBS;
+         g_V3_CachedBridgeDbEvictCursor = (slot + 1) % V3_MAX_CACHED_BRIDGE_DBS;
+         if(g_V3_CachedBridgeDbHandles[slot] != INVALID_HANDLE)
+         {
+            DatabaseClose(g_V3_CachedBridgeDbHandles[slot]);
+            g_V3_CachedBridgeDbHandles[slot] = INVALID_HANDLE;
+            g_V3_CachedBridgeDbPaths[slot] = "";
+         }
+      }
+      g_V3_CachedBridgeDbHandles[slot] = db;
+      g_V3_CachedBridgeDbPaths[slot] = dbName;
    }
    else
    {

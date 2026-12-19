@@ -21,11 +21,13 @@ private:
    long m_ordinal_time;
    int m_ordinal;
    bool m_pending_minute;
+   int m_consecutive_tick_errors;
 
 public:
    CRenkoV3Reader() : m_next_minute(0), m_next_tick(0), m_end_minute(0),
                       m_end_tick(0), m_index(0), m_count(0), m_ordinal_time(0),
-                      m_ordinal(0), m_pending_minute(false) {}
+                      m_ordinal(0), m_pending_minute(false),
+                      m_consecutive_tick_errors(0) {}
 
    void Start(const datetime history_start, const long tick_start)
    {
@@ -36,6 +38,7 @@ public:
       m_ordinal_time = 0;
       m_ordinal = 0;
       m_pending_minute = false;
+      m_consecutive_tick_errors = 0;
    }
 
    void AdvanceLiveCursor(const long tick_msc)
@@ -57,7 +60,7 @@ public:
       {
          m_end_minute = (datetime)MathMin(last_closed, m_next_minute + 1439 * 60);
          m_count = CopyRates(symbol, PERIOD_M1, m_next_minute, m_end_minute, m_minutes);
-         if(!SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SYNCHRONIZED))
+         if(m_count <= 0 && !SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SYNCHRONIZED))
             return false;
          if(m_count < 0)
          {
@@ -102,22 +105,60 @@ public:
    {
       if(m_index >= m_count || ArraySize(m_ticks) == 0)
       {
-         if(m_next_tick > through_msc)
-            return true;
+         const ulong startUs = GetMicrosecondCount();
          const long window_msc = (long)MathMax(1, window_seconds) * 1000;
-         m_end_tick = (long)MathMin(through_msc, m_next_tick + window_msc - 1);
-         ResetLastError();
-         m_count = CopyTicksRange(symbol, m_ticks, COPY_TICKS_ALL,
-                                 (ulong)m_next_tick, (ulong)m_end_tick);
-         if(m_count < 0 || GetLastError() != 0)
+         for(int skip = 0; skip < 8; ++skip)
          {
+            if(m_next_tick > through_msc)
+            {
+               m_consecutive_tick_errors = 0;
+               return true;
+            }
+            m_end_tick = (long)MathMin(through_msc, m_next_tick + window_msc - 1);
+            ResetLastError();
+            m_count = CopyTicksRange(symbol, m_ticks, COPY_TICKS_ALL,
+                                    (ulong)m_next_tick, (ulong)m_end_tick);
+            int err = GetLastError();
+            if(m_count > 0 && err == 0)
+            {
+               m_consecutive_tick_errors = 0;
+               m_index = 0;
+               m_ordinal_time = 0;
+               m_ordinal = 0;
+               break;
+            }
+            if(m_count == 0 && (err == 0 || err == 4401))
+            {
+               m_consecutive_tick_errors = 0;
+               m_index = 0;
+               if(m_end_tick >= through_msc)
+               {
+                  m_next_tick = m_end_tick;
+                  return true;
+               }
+               m_next_tick = m_end_tick + 1;
+               if((GetMicrosecondCount() - startUs) >= 5000)
+                  return false;
+               continue;
+            }
+
+            m_consecutive_tick_errors++;
             m_count = 0;
             m_index = 0;
+            if(m_consecutive_tick_errors >= 40)
+            {
+               m_consecutive_tick_errors = 0;
+               if(m_end_tick >= through_msc)
+               {
+                  m_next_tick = through_msc;
+                  return true;
+               }
+               m_next_tick = m_end_tick + 1;
+            }
             return false;
          }
-         m_index = 0;
-         m_ordinal_time = 0;
-         m_ordinal = 0;
+         if(m_count <= 0)
+            return false;
       }
       const int batch_count = MathMin(1024, m_count - m_index);
       long ordinal_time = m_ordinal_time;

@@ -97,8 +97,10 @@ public:
 
    void SetPreviewIntervalMs(const ulong interval_ms)
    {
-      m_preview_interval_ms = (ulong)MathMax(80, MathMin(1000, (long)interval_ms));
+      m_preview_interval_ms = (ulong)MathMax(25, MathMin(1000, (long)interval_ms));
    }
+
+   void SetChartId(const long chart_id) { m_feed.SetChartId(chart_id); }
 
    bool Start(const string source, const string output, const string checkpoint,
               const datetime history_start, const bool tick_history,
@@ -109,6 +111,7 @@ public:
    {
       if(m_initialized)
          return true;
+      SymbolSelect(source, true);
       // Lock the output symbol, not its settings. A different configuration
       // would still write to the same native chart and must wait.
       if(m_producer_lock == INVALID_HANDLE)
@@ -238,38 +241,48 @@ public:
       }
       if(quote.time_msc <= 0 || quote.bid <= 0.0 || quote.ask <= 0.0)
          return false;
-      if(quote.time_msc < m_last_pumped_quote_msc)
-         return true;
-      if(m_last_pumped_quote_msc == 0 || (quote.time_msc - m_last_pumped_quote_msc) >= 60000)
+
+      MqlTick effQuote = quote;
+      if(effQuote.time_msc < m_last_pumped_quote_msc)
+      {
+         if((m_last_pumped_quote_msc - effQuote.time_msc) <= 5000 && effQuote.bid != m_last_pumped_bid)
+            effQuote.time_msc = m_last_pumped_quote_msc;
+         else if((m_last_pumped_quote_msc - effQuote.time_msc) > 5000)
+            return true;
+      }
+      if(m_last_pumped_quote_msc == 0 || (effQuote.time_msc - m_last_pumped_quote_msc) >= 60000)
       {
          Pump();
          return m_ready;
       }
-      if(quote.time_msc == m_last_pumped_quote_msc &&
-         quote.bid == m_last_pumped_bid &&
-         quote.ask == m_last_pumped_ask)
-         return true;
-      m_feed.NoteLiveTick();
 
+      const bool quoteIdentical = (effQuote.time_msc == m_last_pumped_quote_msc &&
+                                   effQuote.bid == m_last_pumped_bid &&
+                                   effQuote.ask == m_last_pumped_ask);
       const ulong now = GetTickCount64();
-      if(quote.bid != m_last_pumped_bid)
+      if(!quoteIdentical)
       {
-         const long size = m_sizing.SizeAt((datetime)(quote.time_msc / 1000));
-         if(size <= 0 || !m_feed.PushLiveQuote(quote, size) || !m_feed.Flush())
+         m_feed.NoteLiveTick();
+         if(effQuote.bid != m_last_pumped_bid)
          {
-            Pump();
-            return m_ready;
+            const long size = m_sizing.SizeAt((datetime)(effQuote.time_msc / 1000));
+            if(size <= 0 || !m_feed.PushLiveQuote(effQuote, size) || !m_feed.Flush())
+            {
+               Pump();
+               return m_ready;
+            }
+            m_reader.AdvanceLiveCursor(effQuote.time_msc);
+            m_last_pumped_quote_msc = effQuote.time_msc;
+            m_last_pumped_bid = effQuote.bid;
+            m_last_pumped_ask = effQuote.ask;
+            m_last_sweep_quote_msc = effQuote.time_msc;
          }
-         m_reader.AdvanceLiveCursor(quote.time_msc);
-         m_last_pumped_quote_msc = quote.time_msc;
-         m_last_pumped_bid = quote.bid;
-         m_last_pumped_ask = quote.ask;
-         m_last_sweep_quote_msc = quote.time_msc;
-      }
-      else
-      {
-         m_last_pumped_quote_msc = quote.time_msc;
-         m_last_pumped_ask = quote.ask;
+         else
+         {
+            m_reader.AdvanceLiveCursor(effQuote.time_msc);
+            m_last_pumped_quote_msc = effQuote.time_msc;
+            m_last_pumped_ask = effQuote.ask;
+         }
       }
 
       const long sequence = m_feed.PublishedBricks();
@@ -278,20 +291,20 @@ public:
          MarkUnready();
          return false;
       }
-      const bool quote_changed = (quote.time_msc != m_last_preview ||
-                                  quote.bid != m_last_preview_bid ||
-                                  quote.ask != m_last_preview_ask);
+      const bool quote_changed = (effQuote.time_msc != m_last_preview ||
+                                  effQuote.bid != m_last_preview_bid ||
+                                  effQuote.ask != m_last_preview_ask);
       const bool brick_completed = (sequence != m_announced_sequence);
       const bool preview_due = (m_last_preview_publish_ms == 0 ||
                                 now < m_last_preview_publish_ms ||
                                 (now - m_last_preview_publish_ms) >= m_preview_interval_ms);
       if(brick_completed || (quote_changed && preview_due && !MBP_IsTerminalUiPriorityActive()))
       {
-         if(m_feed.PublishPreview(quote, m_preview))
+         if(m_feed.PublishPreview(effQuote, m_preview))
          {
-            m_last_preview = quote.time_msc;
-            m_last_preview_bid = quote.bid;
-            m_last_preview_ask = quote.ask;
+            m_last_preview = effQuote.time_msc;
+            m_last_preview_bid = effQuote.bid;
+            m_last_preview_ask = effQuote.ask;
             m_last_preview_publish_ms = now;
          }
          else
@@ -326,9 +339,21 @@ public:
             return;
          m_use_minutes = false;
       }
+      if(m_feed.HasPendingDrain())
+      {
+         if(!m_feed.Flush())
+         {
+            MarkUnready();
+            ReportWait(m_source, "could not drain pending bricks: " + m_feed.LastPublishFailure(), GetLastError());
+            return;
+         }
+         if(m_feed.HasPendingDrain())
+            return;
+      }
       MqlTick quote;
       if(!SymbolInfoTick(m_source, quote) || quote.time_msc <= 0)
       {
+         SymbolSelect(m_source, true);
          MarkUnready();
          return;
       }
@@ -388,6 +413,14 @@ public:
          if(!m_ready)
             MarkUnready();
          return;
+      }
+      if(m_feed.IsSyncCoreActive() && quote.bid > 0.0 && quote.ask > 0.0 &&
+         (quote.time_msc > m_feed.LastTickTime() ||
+          (quote.time_msc == m_feed.LastTickTime() && quote.bid != m_last_pumped_bid)))
+      {
+         const long liveSize = m_sizing.SizeAt((datetime)(quote.time_msc / 1000));
+         if(liveSize > 0 && m_feed.PushLiveQuote(quote, liveSize) && m_feed.Flush())
+            m_reader.AdvanceLiveCursor(quote.time_msc);
       }
       if(caught_up)
       {

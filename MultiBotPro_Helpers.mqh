@@ -2490,17 +2490,19 @@ void V3_PumpBridgeService()
    if(nowMs - lastHbMs < (ulong)intervalMs) return;
    lastHbMs = nowMs;
 
-   string hb = "V3BridgeHeartbeat_" + InpHedgeChannel;
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   string hb = "V3BridgeHeartbeat_" + primaryCh;
    GlobalVariableSet(hb, (double)TimeCurrent());
 }
 
 void AppendDebtLedgerEvent(string symbol, string eventType, double deltaAmount, double pruningBal, double criticalBal)
 {
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
    if(V3_SqliteBridgeEnabled())
    {
       string metadata = StringFormat("{\"source\":\"master\",\"symbol\":\"%s\"}", symbol);
       V3_InsertDebtLedgerRow(InpV3_SQLitePath,
-                             InpHedgeChannel,
+                             primaryCh,
                              symbol,
                              eventType,
                              deltaAmount,
@@ -2509,7 +2511,7 @@ void AppendDebtLedgerEvent(string symbol, string eventType, double deltaAmount, 
                              metadata);
    }
 
-   string ledgerFile = "DebtLedger_" + InpHedgeChannel + ".csv";
+   string ledgerFile = "DebtLedger_" + MBP_SanitizeChannelToken(primaryCh) + ".csv";
    string row = TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS) + "," +
                 symbol + "," + eventType + "," +
                 DoubleToString(deltaAmount, 2) + "," +
@@ -2540,9 +2542,9 @@ bool IsHedgeBlocked(string &blockReason)
    blockReason = "";
    if(!IsBridgeRuntimeEnabled()) return false;
 
-   // Stop flag (hard block)
-   string stopVar = InpHedgeChannel + "_STOP_FLAG";
-   if(GlobalVariableCheck(stopVar) && GlobalVariableGet(stopVar) > 0.1)
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   // Stop flag (hard block across all configured channels)
+   if(IsHedgeStopFlagActive())
    {
       blockReason = "master hard-stop flag";
       return true;
@@ -2550,10 +2552,10 @@ bool IsHedgeBlocked(string &blockReason)
 
    // A pause is temporary and must be tied to its expiry. Older builds only
    // checked this flag, so a denial/kill feedback could block entries forever.
-   string pauseVar = InpHedgeChannel + "_PAUSE_FLAG";
+   string pauseVar = primaryCh + "_PAUSE_FLAG";
    if(GlobalVariableCheck(pauseVar) && GlobalVariableGet(pauseVar) > 0.1)
    {
-      string cooldownVar = InpHedgeChannel + "_COOLDOWN_TIMER";
+      string cooldownVar = primaryCh + "_COOLDOWN_TIMER";
       double resumeAt = 0.0;
       bool hasCooldown = GlobalVariableCheck(cooldownVar);
       if(hasCooldown)
@@ -2572,7 +2574,7 @@ bool IsHedgeBlocked(string &blockReason)
       if(hasCooldown)
          GlobalVariableDel(cooldownVar);
       if(cleared && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-         PrintFormat("Hedge channel pause expired/invalid; trading gate reopened | channel=%s", InpHedgeChannel);
+         PrintFormat("Hedge channel pause expired/invalid; trading gate reopened | channel=%s", primaryCh);
    }
 
    return false;
@@ -2584,13 +2586,29 @@ bool IsHedgeBlocked()
    return IsHedgeBlocked(blockReason);
 }
 
+bool IsHedgeStopFlagActive()
+{
+   if(!IsBridgeRuntimeEnabled())
+      return false;
+
+   string channels[];
+   int count = MBP_ParseMasterBridgeChannels(channels);
+   for(int i = 0; i < count; i++)
+   {
+      string stopVar = channels[i] + "_STOP_FLAG";
+      if(GlobalVariableCheck(stopVar) && GlobalVariableGet(stopVar) > 0.1)
+         return true;
+   }
+   return false;
+}
+
 string GetSymbolHedgeCooldownGVName(const string symbol)
 {
    string base = GetBaseSymbol(symbol);
    if(base == "")
       base = symbol;
    StringToUpper(base);
-   return InpHedgeChannel + "_SYM_CD_" + base;
+   return MBP_GetPrimaryBridgeChannel() + "_SYM_CD_" + base;
 }
 
 void SetSymbolHedgeCooldown(const string symbol, const int cooldownMinutes)
@@ -2627,7 +2645,7 @@ bool IsSymbolHedgeBlocked(const int symbolIndex, string &blockReason)
    }
 
    if(GlobalVariableDel(cooldownVar) && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-      PrintFormat("Symbol hedge cooldown expired; trading gate reopened | channel=%s symbol=%s", InpHedgeChannel, sym);
+      PrintFormat("Symbol hedge cooldown expired; trading gate reopened | channel=%s symbol=%s", MBP_GetPrimaryBridgeChannel(), sym);
    return false;
 }
 
@@ -2975,7 +2993,7 @@ bool SendBridgeProposal(ulong mockTicket, double lots, int type, string sym, dou
    prop.risk_money = riskMoney;
    StringToCharArray(sym, prop.symbol);
 
-   string propFile = GetProposalFile(InpHedgeChannel);
+   string propFile = GetProposalFile(MBP_GetPrimaryBridgeChannel());
    int h = FileOpenRobust(propFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
    
    if(h != INVALID_HANDLE) 
@@ -3077,13 +3095,16 @@ void WipeAllTerminalGlobalVariables()
    int deletedCount = 0;
 
    // List all prefixes your bot uses to store data
-   string targetPrefixes[] = {
-      "MBP_",                // Pruning/Critical Banks
-      "Debt_",               // Legacy Banks
-      "Hedge",               // Hedge state files/flags
-      InpHedgeChannel,       // Master Hedge Limits (STOP_FLAG, PAUSE_FLAG, etc)
-      "V3BridgeHeartbeat"    // Bridge Communications
-   };
+   string wipeChannels[];
+   int wipeChCount = MBP_ParseMasterBridgeChannels(wipeChannels);
+   string targetPrefixes[];
+   ArrayResize(targetPrefixes, 4 + wipeChCount);
+   targetPrefixes[0] = "MBP_";                // Pruning/Critical Banks
+   targetPrefixes[1] = "Debt_";               // Legacy Banks
+   targetPrefixes[2] = "Hedge";               // Hedge state files/flags
+   targetPrefixes[3] = "V3BridgeHeartbeat";   // Bridge Communications
+   for(int wc = 0; wc < wipeChCount; wc++)
+      targetPrefixes[4 + wc] = wipeChannels[wc];
 
    // Loop BACKWARDS when deleting from the global terminal array
    for(int i = total - 1; i >= 0; i--)

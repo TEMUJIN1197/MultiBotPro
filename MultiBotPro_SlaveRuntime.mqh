@@ -10,15 +10,20 @@
 
 // --- GLOBALS ---
 bool     g_SlaveInitialized     = false;
+bool     g_SlaveBaselineReady   = false;
+bool     g_SlaveHasPersistedResetId = false;
 long     g_SlaveLastProcessedTime = 0;
 ulong    g_SlaveLocalResetID      = 0;
 ulong    g_SlaveLastResetClickMs  = 0;
+ulong    g_SlaveLastBalanceDeal   = 0;
 double   g_SlaveStartEquity       = 0;
 double   g_SlaveStartBalance      = 0;
 bool     g_MasterStopped          = false;
 ulong    g_SlaveLastProcessedMasterTicket = 0;
 bool     g_SlaveResetPendingAck   = false;
 ulong    g_SlaveResetPendingAtMs  = 0;
+bool     g_SlaveMasterStateFresh  = false;
+ulong    g_SlaveMasterHeartbeatAgeSec = 0;
 string   g_SlaveSignalFileName    = "";
 string   g_SlaveStateFileName     = "";
 string   g_SlaveFeedbackFileName  = "";
@@ -60,16 +65,232 @@ struct SlaveConfig {
    int magic;
 };
 
+string Slave_SanitizeToken(string value)
+{
+   StringTrimLeft(value);
+   StringTrimRight(value);
+   string badChars[] = {"\\", "/", ":", "*", "?", "\"", "<", ">", "|", ",", ";", " ", "\t", "\r", "\n"};
+   for(int i = 0; i < ArraySize(badChars); i++)
+      StringReplace(value, badChars[i], "_");
+   return value;
+}
+
+string Slave_GetChannelName()
+{
+   string ch = Slave_InpChannelName;
+   StringTrimLeft(ch);
+   StringTrimRight(ch);
+   if(ch == "")
+      return "HEDGE_A";
+   return ch;
+}
+
+double Slave_GetEffectiveTargetGain(const HedgeState &state)
+{
+   return (Slave_InpTargetGain > 0.0) ? Slave_InpTargetGain : state.slave_target_gain;
+}
+
+ulong Slave_GetFailsafeTimeoutSec()
+{
+   return (Slave_FailsafeTimeoutSeconds > 0) ? (ulong)Slave_FailsafeTimeoutSeconds : (ulong)30;
+}
+
+uint Slave_ServerHash()
+{
+   string server = AccountInfoString(ACCOUNT_SERVER);
+   if(server == "")
+      server = TerminalInfoString(TERMINAL_COMPANY);
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(server); i++)
+      hash = (hash ^ (uint)StringGetCharacter(server, i)) * 16777619;
+   return hash;
+}
+
 string Slave_AccountGVKey(const string channel, const string suffix)
 {
+   string ch = Slave_SanitizeToken(channel);
+   if(StringLen(ch) > 16)
+      ch = StringSubstr(ch, 0, 16);
    long login = AccountInfoInteger(ACCOUNT_LOGIN);
    if(login > 0)
-      return StringFormat("%s_%I64d_%s", channel, login, suffix);
-   return channel + "_" + suffix;
+      return StringFormat("%s_%I64d_%s", ch, login, suffix);
+   return ch + "_" + suffix;
+}
+
+string Slave_BaselineFile(const string channel)
+{
+   return StringFormat("MBP_SlaveBase_%I64d_%08X_%s.bin",
+                       AccountInfoInteger(ACCOUNT_LOGIN),
+                       Slave_ServerHash(),
+                       Slave_SanitizeToken(channel));
+}
+
+void Slave_SaveBaseline()
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   if(login <= 0 || g_SlaveStartEquity <= 0.0)
+      return;
+
+   string ch = Slave_GetChannelName();
+   SMbpEquityBaseline b;
+   ZeroMemory(b);
+   b.version = 1;
+   b.account_login = login;
+   b.start_equity = g_SlaveStartEquity;
+   b.start_balance = g_SlaveStartBalance;
+   b.day_start_equity = g_SlaveStartEquity;
+   b.reset_id = (long)g_SlaveLocalResetID;
+   b.last_balance_deal = g_SlaveLastBalanceDeal;
+   b.updated_gmt = TimeGMT();
+
+   string finalFile = Slave_BaselineFile(ch);
+   string tmpFile = finalFile + ".tmp";
+   int h = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      uint written = FileWriteStruct(h, b);
+      FileFlush(h);
+      FileClose(h);
+      if(written > 0)
+      {
+         if(!FileMove(tmpFile, FILE_COMMON, finalFile, FILE_COMMON | FILE_REWRITE))
+         {
+            int hf = FileOpenRobust(finalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+            if(hf != INVALID_HANDLE)
+            {
+               FileWriteStruct(hf, b);
+               FileClose(hf);
+            }
+            if(FileIsExist(tmpFile, FILE_COMMON))
+               FileDelete(tmpFile, FILE_COMMON);
+         }
+      }
+   }
+
+   GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveStartEq"), g_SlaveStartEquity);
+   GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveStartBal"), g_SlaveStartBalance);
+   GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveResetID"), (double)g_SlaveLocalResetID);
+}
+
+bool Slave_LoadOrInitBaseline()
+{
+   long login = AccountInfoInteger(ACCOUNT_LOGIN);
+   double currentEq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double currentBal = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(login <= 0 || currentEq <= 0.0)
+      return false;
+
+   string ch = Slave_GetChannelName();
+   bool loaded = false;
+   bool dirty = false;
+   datetime lastUpdated = 0;
+
+   string baseFile = Slave_BaselineFile(ch);
+   if(FileIsExist(baseFile, FILE_COMMON))
+   {
+      int h = FileOpenRobust(baseFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(h != INVALID_HANDLE)
+      {
+         SMbpEquityBaseline disk;
+         ZeroMemory(disk);
+         if(FileSize(h) >= (ulong)sizeof(SMbpEquityBaseline) && FileReadStruct(h, disk) > 0)
+         {
+            if(disk.version == 1 && disk.account_login == login && disk.start_equity > 0.0 && disk.start_equity < 100000000.0)
+            {
+               g_SlaveStartEquity = disk.start_equity;
+               g_SlaveStartBalance = (disk.start_balance > 0.0 ? disk.start_balance : currentBal);
+               g_SlaveLocalResetID = (ulong)MathMax((long)0, disk.reset_id);
+               g_SlaveLastBalanceDeal = disk.last_balance_deal;
+               lastUpdated = disk.updated_gmt;
+               g_SlaveHasPersistedResetId = true;
+               loaded = true;
+            }
+         }
+         FileClose(h);
+      }
+   }
+
+   if(!loaded)
+   {
+      string gvEq = Slave_AccountGVKey(ch, "SlaveStartEq");
+      string gvBal = Slave_AccountGVKey(ch, "SlaveStartBal");
+      string gvRst = Slave_AccountGVKey(ch, "SlaveResetID");
+      if(GlobalVariableCheck(gvEq))
+      {
+         double savedEq = GlobalVariableGet(gvEq);
+         if(savedEq > 0.0 && savedEq < 100000000.0)
+         {
+            g_SlaveStartEquity = savedEq;
+            g_SlaveStartBalance = (GlobalVariableCheck(gvBal) && GlobalVariableGet(gvBal) > 0.0) ? GlobalVariableGet(gvBal) : currentBal;
+            if(GlobalVariableCheck(gvRst))
+            {
+               g_SlaveLocalResetID = (ulong)MathMax(0.0, GlobalVariableGet(gvRst));
+               g_SlaveHasPersistedResetId = true;
+            }
+            loaded = true;
+            dirty = true;
+         }
+      }
+   }
+
+   if(!loaded)
+   {
+      g_SlaveStartEquity = currentEq;
+      g_SlaveStartBalance = currentBal;
+      g_SlaveLocalResetID = 0;
+      g_SlaveLastBalanceDeal = 0;
+      g_SlaveHasPersistedResetId = false;
+      if(HistorySelect(0, TimeCurrent() + 60))
+      {
+         int total = HistoryDealsTotal();
+         for(int i = total - 1; i >= 0; i--)
+         {
+            ulong deal = HistoryDealGetTicket(i);
+            if(deal == 0) continue;
+            ENUM_DEAL_TYPE dt = (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal, DEAL_TYPE);
+            if(dt == DEAL_TYPE_BALANCE || dt == DEAL_TYPE_CREDIT || dt == DEAL_TYPE_CORRECTION)
+            {
+               g_SlaveLastBalanceDeal = deal;
+               break;
+            }
+         }
+      }
+      dirty = true;
+   }
+   else if(lastUpdated > 0 && HistorySelect((datetime)MathMax((long)0, (long)lastUpdated - 60), TimeCurrent() + 60))
+   {
+      ulong maxDeal = g_SlaveLastBalanceDeal;
+      int total = HistoryDealsTotal();
+      for(int i = 0; i < total; i++)
+      {
+         ulong deal = HistoryDealGetTicket(i);
+         if(deal == 0 || deal <= g_SlaveLastBalanceDeal) continue;
+         ENUM_DEAL_TYPE dt = (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal, DEAL_TYPE);
+         if(dt != DEAL_TYPE_BALANCE && dt != DEAL_TYPE_CREDIT && dt != DEAL_TYPE_CORRECTION) continue;
+         double delta = HistoryDealGetDouble(deal, DEAL_PROFIT);
+         if(MathAbs(delta) > 0.0)
+         {
+            g_SlaveStartEquity += delta;
+            g_SlaveStartBalance += delta;
+            dirty = true;
+         }
+         if(deal > maxDeal) maxDeal = deal;
+      }
+      if(maxDeal > g_SlaveLastBalanceDeal)
+      {
+         g_SlaveLastBalanceDeal = maxDeal;
+         dirty = true;
+      }
+   }
+
+   g_SlaveBaselineReady = true;
+   if(dirty)
+      Slave_SaveBaseline();
+   return true;
 }
 
 void BuildSlaveConfigSnapshot(SlaveConfig &cfg) {
-   cfg.channel = Slave_InpChannelName;
+   cfg.channel = Slave_GetChannelName();
    cfg.magic = (int)Slave_InpSlaveMagic;
 }
 
@@ -131,7 +352,7 @@ ulong Slave_ExtractTicketFromComment(const string comment);
 ulong Slave_ResolveMasterTicketForOpenPosition(const ulong positionTicket);
 bool Slave_HasActiveLinkedSymbol(const string symbol);
 int Slave_CountActiveLinkedSymbols();
-bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol);
+bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol, const HedgeState &state);
 double Slave_EstimateSplitMargin(string symbol, ENUM_ORDER_TYPE orderType, double totalLots, double minVolume, double maxVolume, double step, double price);
 double Slave_FitLotsToMargin(string symbol, ENUM_ORDER_TYPE orderType, double totalLots, double minVolume, double maxVolume, double step, double price);
 double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &state, ENUM_ORDER_TYPE slaveType, string stageLabel);
@@ -168,6 +389,11 @@ int Slave_OnInit()
    
    g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
    g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+   g_SlaveBaselineReady = false;
+   g_SlaveHasPersistedResetId = false;
+   g_SlaveMasterStateFresh = false;
+   g_SlaveMasterHeartbeatAgeSec = 0;
+   g_SlaveHasCachedMasterState = false;
    g_SlaveSignalFileName = GetSignalFile(cfg.channel);
    g_SlaveStateFileName = GetSlaveFile(cfg.channel);
    g_SlaveFeedbackFileName = GetFeedbackFile(cfg.channel);
@@ -176,37 +402,17 @@ int Slave_OnInit()
    if(Slave_IsSQLiteRuntimeEnabled())
    {
       bool localSchemaReady = V3_EnsureRuntimeSchema(Slave_InpV3_SQLitePath);
-      bool ipcSchemaReady = V3_EnsureBridgeSchema(Slave_InpV3_SQLitePath, Slave_InpChannelName);
+      bool ipcSchemaReady = V3_EnsureBridgeSchema(Slave_InpV3_SQLitePath, cfg.channel);
       if(localSchemaReady && ipcSchemaReady)
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " Slave SQLite bridge ready: ",
-               V3_GetBridgeDatabaseFileName(Slave_InpV3_SQLitePath, Slave_InpChannelName));
+               V3_GetBridgeDatabaseFileName(Slave_InpV3_SQLitePath, cfg.channel));
       }
       else
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Slave SQLite schema init failed. Using file fallback where available.");
    }
 
-   string slaveStartEqKey = Slave_AccountGVKey(cfg.channel, "SlaveStartEq");
-   if(GlobalVariableCheck(slaveStartEqKey))
-   {
-      double savedEq = GlobalVariableGet(slaveStartEqKey);
-      if(savedEq > 0 && savedEq < 100000000)
-         g_SlaveStartEquity = savedEq;
-   }
-   GlobalVariableSet(slaveStartEqKey, g_SlaveStartEquity);
-
-   string slaveStartBalKey = Slave_AccountGVKey(cfg.channel, "SlaveStartBal");
-   if(GlobalVariableCheck(slaveStartBalKey))
-   {
-      double savedBal = GlobalVariableGet(slaveStartBalKey);
-      if(savedBal > 0 && savedBal < 100000000)
-         g_SlaveStartBalance = savedBal;
-   }
-   GlobalVariableSet(slaveStartBalKey, g_SlaveStartBalance);
-
-   string slaveResetIdKey = Slave_AccountGVKey(cfg.channel, "SlaveResetID");
-   if(GlobalVariableCheck(slaveResetIdKey))
-      g_SlaveLocalResetID = (ulong)GlobalVariableGet(slaveResetIdKey);
+   Slave_LoadOrInitBaseline();
 
    Slave_LoadMap();
 
@@ -256,6 +462,10 @@ void Slave_OnTimer()
    if(MQLInfoInteger(MQL_TESTER))
       g_SlavePanel.PollButtonStates();
 
+   if(!g_SlaveBaselineReady)
+      Slave_LoadOrInitBaseline();
+
+   string ch = Slave_GetChannelName();
    if(Slave_IsBridgeEnabled())
       Slave_CheckProposals();
 
@@ -269,13 +479,13 @@ void Slave_OnTimer()
          string requestId = StringFormat("%I64d-%I64u-%I64d", (long)TimeGMT(), nowMs, ChartID());
          bool sent = false;
          if(Slave_IsSQLiteRuntimeEnabled())
-            sent = V3_InsertCounterResetRequest(Slave_InpV3_SQLitePath, Slave_InpChannelName, requestId);
+            sent = V3_InsertCounterResetRequest(Slave_InpV3_SQLitePath, ch, requestId);
 
          // Common-files fallback is used only when the configured SQLite IPC
          // path is unavailable. The master consumes and deletes this request.
          if(!sent && Slave_InpV3_EnableFileFallback)
          {
-            string resetFile = "HedgeCounterReset_" + Slave_InpChannelName + ".req";
+            string resetFile = "HedgeCounterReset_" + ch + ".req";
             int file = FileOpen(resetFile, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
             if(file != INVALID_HANDLE)
             {
@@ -288,19 +498,23 @@ void Slave_OnTimer()
 
          if(sent)
          {
-            g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
-            g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
+            double curEq = AccountInfoDouble(ACCOUNT_EQUITY);
+            double curBal = AccountInfoDouble(ACCOUNT_BALANCE);
+            if(curEq > 0.0)
+               g_SlaveStartEquity = curEq;
+            if(curBal > 0.0)
+               g_SlaveStartBalance = curBal;
             g_SlaveResetPendingAck = true;
             g_SlaveResetPendingAtMs = nowMs;
+            g_SlaveHasPersistedResetId = true;
+            Slave_SaveBaseline();
             forceStateWrite = true;
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
-                  " Slave reset request sent to Master (request=", requestId,
+                  " Slave reset request sent to Master [", ch, "] (request=", requestId,
                   "). Master counters will rebaseline without closing trades or pausing trading.");
          }
          else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
-               " Slave reset request could not reach Master; counters were not reported as reset. Check shared SQLite/file IPC settings.");
+               " Slave reset request could not reach Master [", ch, "]; counters were not reported as reset. Check shared SQLite/file IPC settings.");
       }
    }
 
@@ -318,19 +532,19 @@ void Slave_OnTimer()
          {
             long signalRowId = -1;
             HedgeSignal sig;
-            if(!V3_SelectPendingSignalRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, signalRowId, sig))
+            if(!V3_SelectPendingSignalRow(Slave_InpV3_SQLitePath, ch, signalRowId, sig))
                break;
 
             if(sig.time_msc > g_SlaveLastProcessedTime)
                g_SlaveLastProcessedTime = sig.time_msc;
 
             Slave_ProcessSignal(sig);
-            V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId, Slave_InpChannelName);
+            V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId, ch);
             processedSignals++;
          }
       }
 
-      string procFileName = "HedgeSignal_" + Slave_InpChannelName + "_PROC.bin";
+      string procFileName = "HedgeSignal_" + ch + "_PROC.bin";
       if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(g_SlaveSignalFileName, FILE_COMMON))
       {
          if(!FileIsExist(procFileName, FILE_COMMON))
@@ -343,26 +557,41 @@ void Slave_OnTimer()
       stateLoaded = Slave_LoadLatestMasterState(state);
    }
 
+   if(!stateLoaded && g_SlaveHasCachedMasterState)
+      state = g_SlaveCachedMasterState;
+
    if(stateLoaded && state.reset_id > g_SlaveLocalResetID)
    {
-      g_SlaveLocalResetID = state.reset_id;
-      GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveResetID"), (double)g_SlaveLocalResetID);
       ulong ackNowMs = GetTickCount64();
-      if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 60000)
+      if(!g_SlaveHasPersistedResetId && g_SlaveLocalResetID == 0)
+      {
+         // First attach to an existing Master: adopt its reset_id without discarding Slave baseline.
+         g_SlaveLocalResetID = state.reset_id;
+         g_SlaveHasPersistedResetId = true;
+         Slave_SaveBaseline();
+      }
+      else if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 60000)
       {
          g_SlaveResetPendingAck = false;
+         g_SlaveLocalResetID = state.reset_id;
+         Slave_SaveBaseline();
       }
       else
       {
          g_SlaveResetPendingAck = false;
-         g_SlaveStartEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-         GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
-         g_SlaveStartBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-         GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
+         g_SlaveLocalResetID = state.reset_id;
+         double curEq = AccountInfoDouble(ACCOUNT_EQUITY);
+         double curBal = AccountInfoDouble(ACCOUNT_BALANCE);
+         if(curEq > 0.0)
+            g_SlaveStartEquity = curEq;
+         if(curBal > 0.0)
+            g_SlaveStartBalance = curBal;
+         Slave_SaveBaseline();
          forceStateWrite = true;
       }
    }
 
+   state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
    state.slave_pnl = Slave_GetLivePnL();
    state.last_heartbeat = (ulong)TimeGMT();
    state.reset_id = g_SlaveLocalResetID;
@@ -401,22 +630,24 @@ void Slave_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeRe
 
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0 && HistoryDealSelect(trans.deal))
    {
-      static ulong s_lastSlaveBalanceDeal = 0;
       ENUM_DEAL_TYPE dealType = (ENUM_DEAL_TYPE)HistoryDealGetInteger(trans.deal, DEAL_TYPE);
       if((dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT || dealType == DEAL_TYPE_CORRECTION) &&
-         trans.deal != s_lastSlaveBalanceDeal)
+         trans.deal > g_SlaveLastBalanceDeal)
       {
-         s_lastSlaveBalanceDeal = trans.deal;
+         g_SlaveLastBalanceDeal = trans.deal;
          double balanceDelta = HistoryDealGetDouble(trans.deal, DEAL_PROFIT);
          if(MathAbs(balanceDelta) > 0.0)
          {
             g_SlaveStartEquity += balanceDelta;
             g_SlaveStartBalance += balanceDelta;
-            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
-            GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartBal"), g_SlaveStartBalance);
+            Slave_SaveBaseline();
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-               PrintFormat("[Bridge] Slave balance deal adjusted baselines: delta=%.2f startEq=%.2f startBal=%.2f",
-                           balanceDelta, g_SlaveStartEquity, g_SlaveStartBalance);
+               PrintFormat("[Bridge] Slave balance deal adjusted baselines: deal=%I64u delta=%.2f startEq=%.2f startBal=%.2f",
+                           trans.deal, balanceDelta, g_SlaveStartEquity, g_SlaveStartBalance);
+         }
+         else
+         {
+            Slave_SaveBaseline();
          }
       }
    }
@@ -470,10 +701,12 @@ bool Slave_CanUseFileFallback(const bool sqliteEnabled)
 double Slave_GetLivePnL()
 {
    double eq = AccountInfoDouble(ACCOUNT_EQUITY);
-   if(g_SlaveStartEquity <= 0.0 && eq > 0.0)
+   if(eq <= 0.0)
+      return 0.0;
+   if(g_SlaveStartEquity <= 0.0)
    {
-      g_SlaveStartEquity = eq;
-      GlobalVariableSet(Slave_AccountGVKey(Slave_InpChannelName, "SlaveStartEq"), g_SlaveStartEquity);
+      if(!Slave_LoadOrInitBaseline())
+         return 0.0;
    }
    return (eq - g_SlaveStartEquity);
 }
@@ -606,13 +839,30 @@ datetime Slave_GetNewYorkTime()
 
 string BuildSlavePanelStatusText()
 {
-   string modeText = Slave_IsBridgeEnabled() ? "Bridge On" : "Bridge Off";
-   return modeText + " | " + TimeToString(Slave_GetNewYorkTime(), TIME_SECONDS) + " NY";
+   string ch = Slave_GetChannelName();
+   string modeText = "Bridge Off";
+   if(Slave_IsBridgeEnabled())
+   {
+      if(!g_SlaveHasCachedMasterState)
+         modeText = "Waiting Master";
+      else if(g_SlaveMasterStateFresh)
+      {
+         if(g_SlaveCachedMasterState.is_total_stopped)
+            modeText = "Total Stop";
+         else if(g_SlaveCachedMasterState.is_daily_stopped)
+            modeText = "Daily Stop";
+         else
+            modeText = "Bridge On";
+      }
+      else
+         modeText = StringFormat("Master Stale (%I64us)", g_SlaveMasterHeartbeatAgeSec);
+   }
+   return ch + " | " + modeText + " | " + TimeToString(Slave_GetNewYorkTime(), TIME_SECONDS) + " NY";
 }
 
 void Slave_LoadMap() 
 {
-   MapFileName = "HedgeMap_" + Slave_InpChannelName + ".bin";
+   MapFileName = "HedgeMap_" + Slave_GetChannelName() + ".bin";
    if(FileIsExist(MapFileName, FILE_COMMON)) {
       int h = FileOpen(MapFileName, FILE_READ|FILE_BIN|FILE_COMMON);
       if(h != INVALID_HANDLE) {
@@ -660,10 +910,22 @@ void Slave_LoadMap()
 
 void Slave_SaveMap() 
 {
-   int h = FileOpen(MapFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   string tmpFile = MapFileName + ".tmp";
+   int h = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
    if(h != INVALID_HANDLE) {
       FileWriteArray(h, TradeMap);
+      FileFlush(h);
       FileClose(h);
+      if(!FileMove(tmpFile, FILE_COMMON, MapFileName, FILE_COMMON | FILE_REWRITE))
+      {
+         int hf = FileOpenRobust(MapFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+         if(hf != INVALID_HANDLE) {
+            FileWriteArray(hf, TradeMap);
+            FileClose(hf);
+         }
+         if(FileIsExist(tmpFile, FILE_COMMON))
+            FileDelete(tmpFile, FILE_COMMON);
+      }
    }
 }
 
@@ -791,15 +1053,28 @@ int Slave_CountActiveLinkedSymbols()
    return uniqueCount;
 }
 
-bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol)
+bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol, const HedgeState &state)
 {
-   if(Slave_InpMaxConcurrentSymbols <= 0 || requestedSymbol == "")
+   if(requestedSymbol == "")
       return true;
 
    if(Slave_HasActiveLinkedSymbol(requestedSymbol))
       return true;
 
-   return (Slave_CountActiveLinkedSymbols() < Slave_InpMaxConcurrentSymbols);
+   int activeCount = Slave_CountActiveLinkedSymbols();
+   if(Slave_InpMaxConcurrentSymbols > 0 && activeCount >= Slave_InpMaxConcurrentSymbols)
+      return false;
+
+   if(Slave_InpEnableLateStageSingleSymbolLock && activeCount >= 1)
+   {
+      bool masterLate = (state.master_target_risk > 0.0 && (-state.master_pnl / state.master_target_risk) >= 0.75);
+      double effTarget = Slave_GetEffectiveTargetGain(state);
+      bool slaveLate = (effTarget > 0.0 && (state.slave_pnl / effTarget) >= 0.75);
+      if(masterLate || slaveLate)
+         return false;
+   }
+
+   return true;
 }
 
 string Slave_GetMappedSymbol(string in) {
@@ -857,29 +1132,43 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
 {
    ZeroMemory(state);
    if(!Slave_IsBridgeEnabled())
+   {
+      g_SlaveMasterStateFresh = false;
       return false;
+   }
 
+   string ch = Slave_GetChannelName();
    HedgeState sqliteState;
    HedgeState fileState;
    ZeroMemory(sqliteState);
    ZeroMemory(fileState);
 
    bool haveSqliteState = (Slave_IsSQLiteRuntimeEnabled() &&
-                           V3_ReadLatestMasterState(Slave_InpV3_SQLitePath, Slave_InpChannelName, sqliteState));
+                           V3_ReadLatestMasterState(Slave_InpV3_SQLitePath, ch, sqliteState));
    bool haveFileState = false;
 
-   string masterFile = GetMasterFile(Slave_InpChannelName);
-   int h = FileOpen(masterFile, FILE_READ|FILE_BIN|FILE_COMMON);
-   if(h != INVALID_HANDLE)
+   string masterFile = GetMasterFile(ch);
+   if(FileIsExist(masterFile, FILE_COMMON))
    {
-      haveFileState = (FileReadStruct(h, fileState) > 0);
-      FileClose(h);
+      int h = FileOpenRobust(masterFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(h != INVALID_HANDLE)
+      {
+         if(FileSize(h) >= (ulong)sizeof(HedgeState))
+            haveFileState = (FileReadStruct(h, fileState) > 0);
+         FileClose(h);
+      }
    }
 
-   if(haveSqliteState && !Slave_IsReasonableHeartbeat(sqliteState.last_heartbeat))
+   if(haveSqliteState &&
+      (!Slave_IsReasonableHeartbeat(sqliteState.last_heartbeat) ||
+       sqliteState.master_current_equity <= 0.0 ||
+       sqliteState.master_start_equity <= 0.0))
       haveSqliteState = false;
 
-   if(haveFileState && !Slave_IsReasonableHeartbeat(fileState.last_heartbeat))
+   if(haveFileState &&
+      (!Slave_IsReasonableHeartbeat(fileState.last_heartbeat) ||
+       fileState.master_current_equity <= 0.0 ||
+       fileState.master_start_equity <= 0.0))
       haveFileState = false;
 
    ENUM_MBP_SLAVE_MASTER_STATE_SOURCE chosenSource = MBP_SLAVE_MASTER_STATE_NONE;
@@ -888,7 +1177,8 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
 
    if(haveSqliteState && haveFileState)
    {
-      if(fileState.last_heartbeat > sqliteState.last_heartbeat)
+      if(fileState.last_heartbeat > sqliteState.last_heartbeat ||
+         (fileState.last_heartbeat == sqliteState.last_heartbeat && fileState.reset_id >= sqliteState.reset_id))
       {
          chosenSource = MBP_SLAVE_MASTER_STATE_FILE;
          chosenState = fileState;
@@ -910,30 +1200,40 @@ bool Slave_LoadLatestMasterState(HedgeState &state)
       chosenState = fileState;
    }
 
+   ulong nowGmt = (ulong)TimeGMT();
+   ulong failsafeSec = Slave_GetFailsafeTimeoutSec();
+
    if(chosenSource != MBP_SLAVE_MASTER_STATE_NONE)
    {
-      if(!g_SlaveHasCachedMasterState || chosenState.last_heartbeat >= g_SlaveCachedMasterState.last_heartbeat)
+      if(!g_SlaveHasCachedMasterState ||
+         chosenState.last_heartbeat > g_SlaveCachedMasterState.last_heartbeat ||
+         (chosenState.last_heartbeat == g_SlaveCachedMasterState.last_heartbeat &&
+          chosenState.reset_id >= g_SlaveCachedMasterState.reset_id))
       {
          g_SlaveCachedMasterState = chosenState;
          g_SlaveHasCachedMasterState = true;
          g_SlavePreferredMasterStateSource = chosenSource;
       }
-
-      state = g_SlaveCachedMasterState;
-      return true;
    }
 
    if(g_SlaveHasCachedMasterState && Slave_IsReasonableHeartbeat(g_SlaveCachedMasterState.last_heartbeat))
    {
-      const ulong cacheHoldSec = 30;
-      ulong now = (ulong)TimeGMT();
-      if(now >= g_SlaveCachedMasterState.last_heartbeat && (now - g_SlaveCachedMasterState.last_heartbeat) <= cacheHoldSec)
+      ulong ageSec = (nowGmt >= g_SlaveCachedMasterState.last_heartbeat)
+                     ? (nowGmt - g_SlaveCachedMasterState.last_heartbeat)
+                     : 0;
+      g_SlaveMasterHeartbeatAgeSec = ageSec;
+      state = g_SlaveCachedMasterState;
+      if(ageSec <= failsafeSec)
       {
-         state = g_SlaveCachedMasterState;
+         g_SlaveMasterStateFresh = true;
          return true;
       }
+      g_SlaveMasterStateFresh = false;
+      return false;
    }
 
+   g_SlaveMasterStateFresh = false;
+   g_SlaveMasterHeartbeatAgeSec = 0;
    return false;
 }
 
@@ -942,21 +1242,37 @@ void Slave_WriteRuntimeState(HedgeState &state, const bool forceWrite = false)
    static ulong s_lastSqliteWriteMs = 0;
    static ulong s_lastFileWriteMs = 0;
    ulong nowMs = GetTickCount64();
+   string ch = Slave_GetChannelName();
 
    if(Slave_IsSQLiteRuntimeEnabled() &&
       (forceWrite || s_lastSqliteWriteMs == 0 || nowMs < s_lastSqliteWriteMs || (nowMs - s_lastSqliteWriteMs) >= 5000))
    {
-      if(V3_WriteSlaveStateRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, state))
+      if(V3_WriteSlaveStateRow(Slave_InpV3_SQLitePath, ch, state))
          s_lastSqliteWriteMs = nowMs;
    }
 
    if(forceWrite || s_lastFileWriteMs == 0 || nowMs < s_lastFileWriteMs || (nowMs - s_lastFileWriteMs) >= 500)
    {
-      int h = FileOpen(g_SlaveStateFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+      string tmpFile = g_SlaveStateFileName + ".tmp";
+      int h = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
       if(h != INVALID_HANDLE)
       {
-         FileWriteStruct(h, state);
+         uint written = FileWriteStruct(h, state);
+         FileFlush(h);
          FileClose(h);
+         if(written > 0 && FileMove(tmpFile, FILE_COMMON, g_SlaveStateFileName, FILE_COMMON | FILE_REWRITE))
+         {
+            s_lastFileWriteMs = nowMs;
+            return;
+         }
+         if(FileIsExist(tmpFile, FILE_COMMON))
+            FileDelete(tmpFile, FILE_COMMON);
+      }
+      int hf = FileOpenRobust(g_SlaveStateFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+      if(hf != INVALID_HANDLE)
+      {
+         FileWriteStruct(hf, state);
+         FileClose(hf);
          s_lastFileWriteMs = nowMs;
       }
    }
@@ -1305,6 +1621,7 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, "master_state_unavailable");
          return;
       }
+      state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
 
       if(state.is_paused || state.is_daily_stopped || state.is_total_stopped)
@@ -1313,7 +1630,7 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          return;
       }
 
-      if(!Slave_IsSymbolCapacityAvailable(mySym))
+      if(!Slave_IsSymbolCapacityAvailable(mySym, state))
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat(EmojiWarning() + " Slave symbol cap reached. Rejected hedge open for master ticket %I64u | symbol=%s | active_symbols=%d | limit=%d",
                      sig.ticket,
@@ -1399,8 +1716,9 @@ void Slave_CheckProposals()
    if(!Slave_IsBridgeEnabled())
       return;
 
-   string proposalFile = GetProposalFile(Slave_InpChannelName);
-   string replyFile    = GetReplyFile(Slave_InpChannelName);
+   string ch = Slave_GetChannelName();
+   string proposalFile = GetProposalFile(ch);
+   string replyFile    = GetReplyFile(ch);
    bool sqliteEnabled  = Slave_IsSQLiteRuntimeEnabled();
 
    BridgeProposal prop;
@@ -1412,7 +1730,7 @@ void Slave_CheckProposals()
 
    if(sqliteEnabled)
    {
-      if(V3_SelectPendingProposalRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, proposalRowId, requestId, prop))
+      if(V3_SelectPendingProposalRow(Slave_InpV3_SQLitePath, ch, proposalRowId, requestId, prop))
       {
          hasProposal = true;
          sqliteProposal = true;
@@ -1421,7 +1739,7 @@ void Slave_CheckProposals()
 
    if(!hasProposal && Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(proposalFile, FILE_COMMON))
    {
-      int h = FileOpen(proposalFile, FILE_READ|FILE_BIN|FILE_COMMON);
+      int h = FileOpen(proposalFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
       if(h == INVALID_HANDLE)
          return;
 
@@ -1448,7 +1766,7 @@ void Slave_CheckProposals()
                   proposalSymbol);
 
       if(sqliteProposal)
-         V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, "INVALID", Slave_InpChannelName);
+         V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, "INVALID", ch);
 
       return;
    }
@@ -1471,7 +1789,10 @@ void Slave_CheckProposals()
    HedgeState state;
    bool stateLoaded = Slave_LoadLatestMasterState(state);
    if(stateLoaded)
+   {
+      state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
+   }
 
    BridgeReply reply;
    ZeroMemory(reply);
@@ -1488,7 +1809,7 @@ void Slave_CheckProposals()
       reply.action = 0;
       replyNote = "master_blocked";
    }
-   else if(!Slave_IsSymbolCapacityAvailable(mySym))
+   else if(!Slave_IsSymbolCapacityAvailable(mySym, state))
    {
       reply.action = 0;
       replyNote = "symbol_limit";
@@ -1525,8 +1846,8 @@ void Slave_CheckProposals()
 
    if(sqliteProposal)
    {
-      V3_InsertReplyRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, requestId, reply.action, V3_BuildReplyPayload(replyNote));
-      V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, (reply.action == 1) ? "APPROVED" : "DENIED", Slave_InpChannelName);
+      V3_InsertReplyRow(Slave_InpV3_SQLitePath, ch, requestId, reply.action, V3_BuildReplyPayload(replyNote));
+      V3_UpdateProposalState(Slave_InpV3_SQLitePath, proposalRowId, (reply.action == 1) ? "APPROVED" : "DENIED", ch);
    }
    else
    {
@@ -1547,10 +1868,11 @@ void Slave_SendFeedback(ulong ticket, int action, string note = "")
    if(Slave_HasFeedbackState(ticket))
       return;
 
+   string ch = Slave_GetChannelName();
    bool sqliteEnabled = Slave_IsSQLiteRuntimeEnabled();
    if(sqliteEnabled)
    {
-      if(V3_InsertFeedbackRow(Slave_InpV3_SQLitePath, Slave_InpChannelName, ticket, action, note))
+      if(V3_InsertFeedbackRow(Slave_InpV3_SQLitePath, ch, ticket, action, note))
       {
          Slave_RememberFeedbackState(ticket, action);
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Feedback sent to SQLite: ticket=%I64u action=%d note=%s", ticket, action, note);

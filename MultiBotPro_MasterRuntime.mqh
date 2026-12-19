@@ -818,11 +818,35 @@ void MasterPumpRenkoV3LiveFeeds()
    static ulong lastPumpMs = 0;
    static int directRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
+   const ulong cadenceMs = (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
+
+   // Always service already-ready Renko V3 symbols first so a slow warming
+   // symbol never starves live charts from updating.
+   if(lastPumpMs == 0 || nowMs < lastPumpMs || (nowMs - lastPumpMs) >= cadenceMs)
+   {
+      lastPumpMs = nowMs;
+      for(int i = 0; i < total; ++i)
+      {
+         if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+            continue;
+         CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+         if(CheckPointer(renko) == POINTER_INVALID || !renko.IsRenkoV3Ready())
+            continue;
+         string baseSym = SymbolData[i].BaseSymbol;
+         if(baseSym == "")
+            baseSym = GetManagedBaseSymbol(i);
+         MqlTick liveTick;
+         ZeroMemory(liveTick);
+         if(baseSym != "" && SymbolInfoTick(baseSym, liveTick) && liveTick.time_msc > 0)
+            renko.ProcessLiveTick(liveTick);
+         else
+            renko.ProcessTimer();
+      }
+   }
 
    if(anyWarmingUp)
    {
-      lastPumpMs = nowMs;
-      const ulong burstStartMs = nowMs;
+      const ulong burstStartMs = GetTickCount64();
       for(int pass = 0; pass < 8; ++pass)
       {
          if(pass > 0 &&
@@ -838,16 +862,14 @@ void MasterPumpRenkoV3LiveFeeds()
             if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
                continue;
             CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
-            if(CheckPointer(renko) == POINTER_INVALID)
-               continue;
-            if(pass > 0 && renko.IsRenkoV3Ready())
+            if(CheckPointer(renko) == POINTER_INVALID || renko.IsRenkoV3Ready())
                continue;
             renko.ProcessTimer();
+            directRotateCursor = (i + 1) % total;
             if(!renko.IsRenkoV3Ready())
                stillWarming = true;
-            if(step > 0 && (GetTickCount64() - burstStartMs) >= 20)
+            if((GetTickCount64() - burstStartMs) >= 20)
             {
-               directRotateCursor = (i + 1) % total;
                stillWarming = true;
                break;
             }
@@ -855,26 +877,6 @@ void MasterPumpRenkoV3LiveFeeds()
          if(!stillWarming)
             break;
       }
-      return;
-   }
-
-   const ulong cadenceMs = (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
-   if(lastPumpMs > 0 && nowMs >= lastPumpMs && nowMs - lastPumpMs < cadenceMs)
-      return;
-   lastPumpMs = nowMs;
-
-   const ulong passStartMs = nowMs;
-   for(int step = 0; step < total; ++step)
-   {
-      int i = (directRotateCursor + step) % total;
-      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
-         continue;
-      CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
-      if(CheckPointer(renko) != POINTER_INVALID)
-         renko.ProcessTimer();
-      directRotateCursor = (i + 1) % total;
-      if(step + 1 < total && (GetTickCount64() - passStartMs) >= 20)
-         break;
    }
 }
 
@@ -1012,12 +1014,36 @@ void MasterPumpWorkerRenkoV3Feeds()
    }
 
    static ulong lastSweepMs = 0;
+   static int workerRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
+   const ulong cadenceMs = (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
+
+   // Always service ready Renko V3 feeds first so a warming symbol never starves them.
+   if(lastSweepMs == 0 || nowMs < lastSweepMs || (nowMs - lastSweepMs) >= cadenceMs)
+   {
+      lastSweepMs = nowMs;
+      for(int i = 0; i < total; ++i)
+      {
+         if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
+            continue;
+         CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
+         if(CheckPointer(renko) == POINTER_INVALID || !renko.OwnsRenkoV3Producer() || !renko.IsRenkoV3Ready())
+            continue;
+         string baseSym = SymbolData[i].BaseSymbol;
+         if(baseSym == "")
+            baseSym = GetManagedBaseSymbol(i);
+         MqlTick liveTick;
+         ZeroMemory(liveTick);
+         if(baseSym != "" && SymbolInfoTick(baseSym, liveTick) && liveTick.time_msc > 0)
+            renko.ProcessLiveTick(liveTick);
+         else
+            renko.ProcessTimer();
+      }
+   }
 
    if(anyWarmingUp)
    {
-      lastSweepMs = nowMs;
-      const ulong burstStartMs = nowMs;
+      const ulong burstStartMs = GetTickCount64();
       for(int pass = 0; pass < 12; ++pass)
       {
          if(pass > 0 &&
@@ -1027,47 +1053,27 @@ void MasterPumpWorkerRenkoV3Feeds()
             break;
 
          bool stillWarming = false;
-         for(int i = 0; i < total; ++i)
+         for(int step = 0; step < total; ++step)
          {
+            int i = (workerRotateCursor + step) % total;
             if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
                continue;
             CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
-            if(CheckPointer(renko) == POINTER_INVALID || !renko.OwnsRenkoV3Producer())
+            if(CheckPointer(renko) == POINTER_INVALID || !renko.OwnsRenkoV3Producer() || renko.IsRenkoV3Ready())
                continue;
+            renko.ProcessTimer();
+            workerRotateCursor = (i + 1) % total;
             if(!renko.IsRenkoV3Ready())
+               stillWarming = true;
+            if((GetTickCount64() - burstStartMs) >= 35)
             {
-               renko.ProcessTimer();
-               if(!renko.IsRenkoV3Ready())
-                  stillWarming = true;
+               stillWarming = true;
+               break;
             }
          }
          if(!stillWarming)
             break;
       }
-      return;
-   }
-
-   const ulong cadenceMs = (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
-   if(lastSweepMs > 0 && nowMs >= lastSweepMs && (nowMs - lastSweepMs) < cadenceMs)
-      return;
-   lastSweepMs = nowMs;
-
-   for(int i = 0; i < total; ++i)
-   {
-      if(!SymbolData[i].active || SymbolData[i].DataMode != MBP_DATA_RENKO_V3)
-         continue;
-      CChartFactory *renko = GetStartupFactoryForMode(i, MBP_DATA_RENKO_V3);
-      if(CheckPointer(renko) == POINTER_INVALID || !renko.OwnsRenkoV3Producer())
-         continue;
-      string baseSym = SymbolData[i].BaseSymbol;
-      if(baseSym == "")
-         baseSym = GetManagedBaseSymbol(i);
-      MqlTick liveTick;
-      ZeroMemory(liveTick);
-      if(baseSym != "" && SymbolInfoTick(baseSym, liveTick) && liveTick.time_msc > 0)
-         renko.ProcessLiveTick(liveTick);
-      else
-         renko.ProcessTimer();
    }
 }
 
@@ -1307,8 +1313,9 @@ int Master_OnInit_Runtime()
    TimeCurrent(dt);
    G_MasterCurrentDayOfYear = dt.day_of_year;
    
-   if(GlobalVariableCheck(InpHedgeChannel + "_COOLDOWN_TIMER"))
-      G_MasterStopTradingUntil = (ulong)GlobalVariableGet(InpHedgeChannel + "_COOLDOWN_TIMER");
+   string primaryCh = MBP_GetPrimaryBridgeChannel();
+   if(GlobalVariableCheck(primaryCh + "_COOLDOWN_TIMER"))
+      G_MasterStopTradingUntil = (ulong)GlobalVariableGet(primaryCh + "_COOLDOWN_TIMER");
 
    MBP_DeselectForeignTerminalCustomSymbols();
 

@@ -748,6 +748,12 @@ void CheckORReversalSignals(int symbolIndex)
   {
    if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
       return;
+   string hedgeBlockReason;
+   if(IsHedgeBlocked(hedgeBlockReason) || IsSymbolHedgeBlocked(symbolIndex, hedgeBlockReason))
+   {
+      WorkerEntryDiagnostic(symbolIndex, "hedge block: " + hedgeBlockReason);
+      return;
+   }
    string symbol = SymbolData[symbolIndex].symbol;
    MqlDateTime ny_time;
    ConvertToNYTime(TimeCurrent(), ny_time);

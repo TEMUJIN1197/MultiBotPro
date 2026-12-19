@@ -128,7 +128,7 @@ void CheckNewGridLevel(int symbolIndex)
    // 1. BRIDGE SAFETY CHECK (Highest Priority)
    if(IsBridgeRuntimeEnabled())
    {
-      string stopVar = InpHedgeChannel + "_STOP_FLAG";
+      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
       if(GlobalVariableCheck(stopVar)) {
          if(GlobalVariableGet(stopVar) > 0.1) return; // EXIT IMMEDIATELY
       }
@@ -142,7 +142,7 @@ void CheckNewGridLevel(int symbolIndex)
    // ---------------------------------------------------------
    if(IsBridgeRuntimeEnabled())
    {
-      string stopVar = InpHedgeChannel + "_STOP_FLAG";
+      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
       // We check if the variable exists AND if it is set to "1" (Blocked)
       if(GlobalVariableCheck(stopVar))
       {
@@ -254,10 +254,10 @@ void CheckNewGridLevel(int symbolIndex)
            {
             long activeReqId = 0;
             datetime activeUntil = 0;
-            string stopVar = InpHedgeChannel + "_STOP_FLAG";
+            string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
             if(G_BridgePending.active || G_BridgePending.approved)
                blockReason = "bridge approval pending";
-            else if(IsBridgeChannelLockActive(InpHedgeChannel, activeReqId, activeUntil))
+            else if(IsBridgeChannelLockActive(MBP_GetPrimaryBridgeChannel(), activeReqId, activeUntil))
                blockReason = "bridge channel lock active";
             else if(GlobalVariableCheck(stopVar) && GlobalVariableGet(stopVar) > 0.1)
                blockReason = "hedge master stop flag";
@@ -1942,62 +1942,93 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
 
    bool sqliteEnabled = V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath);
    string reqIdStr = StringFormat("%I64d", prop.time_msc);
+   string bChannels[];
+   int bChCount = MBP_ParseMasterBridgeChannels(bChannels);
+   bool chUsesSqlite[];
+   string propFiles[];
+   string repFiles[];
+   int chStates[];
+   ArrayResize(chUsesSqlite, bChCount);
+   ArrayResize(propFiles, bChCount);
+   ArrayResize(repFiles, bChCount);
+   ArrayResize(chStates, bChCount);
+   ArrayInitialize(chStates, 0);
 
-   if(sqliteEnabled)
+   for(int bc = 0; bc < bChCount; bc++)
    {
-      V3_InsertProposalRow(InpV3_SQLitePath, InpHedgeChannel, reqIdStr, prop);
-   }
-   else
-   {
-      string proposalFile = GetProposalFile(InpHedgeChannel);
-      string replyFile    = GetReplyFile(InpHedgeChannel);
-      if(FileIsExist(replyFile, FILE_COMMON))
-         FileDelete(replyFile, FILE_COMMON);
-
-      int h = FileOpen(proposalFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
-      if(h == INVALID_HANDLE)
+      string ch = bChannels[bc];
+      propFiles[bc] = GetProposalFile(ch);
+      repFiles[bc]  = GetReplyFile(ch);
+      chUsesSqlite[bc] = sqliteEnabled;
+      if(sqliteEnabled)
       {
-         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to write bridge proposal for direct stack trade.");
-         return false;
+         if(!V3_InsertProposalRow(InpV3_SQLitePath, ch, reqIdStr, prop))
+            chUsesSqlite[bc] = false;
       }
-      FileWriteStruct(h, prop);
-      FileClose(h);
+      if(!chUsesSqlite[bc])
+      {
+         if(FileIsExist(repFiles[bc], FILE_COMMON))
+            FileDelete(repFiles[bc], FILE_COMMON);
+         int h = FileOpenRobust(propFiles[bc], FILE_WRITE|FILE_BIN|FILE_COMMON);
+         if(h == INVALID_HANDLE)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to write bridge proposal [", ch, "] for direct stack trade.");
+            for(int rc = 0; rc < bc; rc++)
+               if(!chUsesSqlite[rc] && FileIsExist(propFiles[rc], FILE_COMMON)) FileDelete(propFiles[rc], FILE_COMMON);
+            return false;
+         }
+         FileWriteStruct(h, prop);
+         FileClose(h);
+      }
    }
 
    int timeoutMs = (InpV3_HandshakeTimeoutMs > 0) ? InpV3_HandshakeTimeoutMs : 3000;
    ulong deadlineMs = GetTickCount64() + (ulong)timeoutMs;
-   while(GetTickCount64() < deadlineMs)
+   bool denied = false;
+   while(GetTickCount64() < deadlineMs && !denied)
    {
-      if(sqliteEnabled)
+      int approvedCnt = 0;
+      for(int bc = 0; bc < bChCount; bc++)
       {
-         long replyRowId = -1;
-         int replyAction = -1;
-         string payloadJson = "";
-         if(V3_SelectReplyRow(InpV3_SQLitePath, InpHedgeChannel, reqIdStr, replyRowId, replyAction, payloadJson))
+         if(chStates[bc] == 1)
          {
-            V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, InpHedgeChannel);
-            return (replyAction == 1);
+            approvedCnt++;
+            continue;
          }
-      }
-      else
-      {
-         string replyFile = GetReplyFile(InpHedgeChannel);
-         if(FileIsExist(replyFile, FILE_COMMON))
+         string ch = bChannels[bc];
+         if(chUsesSqlite[bc])
          {
-            int hr = FileOpen(replyFile, FILE_READ|FILE_BIN|FILE_COMMON);
+            long replyRowId = -1;
+            int replyAction = -1;
+            string payloadJson = "";
+            if(V3_SelectReplyRow(InpV3_SQLitePath, ch, reqIdStr, replyRowId, replyAction, payloadJson))
+            {
+               V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, ch);
+               if(replyAction == 1) { chStates[bc] = 1; approvedCnt++; }
+               else { chStates[bc] = -1; denied = true; break; }
+            }
+         }
+         else if(FileIsExist(repFiles[bc], FILE_COMMON))
+         {
+            int hr = FileOpen(repFiles[bc], FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
             if(hr != INVALID_HANDLE)
             {
                BridgeReply reply;
                ZeroMemory(reply);
                FileReadStruct(hr, reply);
                FileClose(hr);
-               FileDelete(replyFile, FILE_COMMON);
-               string proposalFile = GetProposalFile(InpHedgeChannel);
-               FileDelete(proposalFile, FILE_COMMON);
-               return (reply.action == 1);
+               FileDelete(repFiles[bc], FILE_COMMON);
+               FileDelete(propFiles[bc], FILE_COMMON);
+               if(reply.action == 1) { chStates[bc] = 1; approvedCnt++; }
+               else { chStates[bc] = -1; denied = true; break; }
             }
          }
       }
+
+      if(approvedCnt >= bChCount)
+         return true;
+      if(denied)
+         break;
 
       if(MBP_ShouldAllowBlockingTradeWait("direct_stack_bridge"))
          Sleep(5);
@@ -2005,12 +2036,15 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
          break;
    }
 
-   if(!sqliteEnabled)
+   for(int bc = 0; bc < bChCount; bc++)
    {
-      string proposalFile = GetProposalFile(InpHedgeChannel);
-      FileDelete(proposalFile, FILE_COMMON);
+      if(!chUsesSqlite[bc])
+      {
+         if(FileIsExist(propFiles[bc], FILE_COMMON)) FileDelete(propFiles[bc], FILE_COMMON);
+         if(FileIsExist(repFiles[bc], FILE_COMMON)) FileDelete(repFiles[bc], FILE_COMMON);
+      }
    }
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Bridge handshake timed out for direct stack trade.");
+   if(!denied && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiWarning(), " Bridge handshake timed out for direct stack trade.");
    return false;
   }
 
@@ -2025,7 +2059,7 @@ void OpenStackTrade(int symbolIndex)
    // 1. BRIDGE SAFETY CHECK
    if(IsBridgeRuntimeEnabled())
    {
-      string stopVar = InpHedgeChannel + "_STOP_FLAG";
+      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
       if(GlobalVariableCheck(stopVar)) {
           if(GlobalVariableGet(stopVar) > 0.1) return;
       }
@@ -2184,7 +2218,7 @@ void OpenGridStackTrade(int symbolIndex)
    // 1. BRIDGE SAFETY CHECK
    if(IsBridgeRuntimeEnabled())
    {
-      string stopVar = InpHedgeChannel + "_STOP_FLAG";
+      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
       if(GlobalVariableCheck(stopVar)) {
           if(GlobalVariableGet(stopVar) > 0.1) return;
       }

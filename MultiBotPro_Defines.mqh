@@ -883,6 +883,23 @@ void ResetBasketState(SSymbolData &symbolData, int basketId)
 // NOTE: A second overload GetOrCreateBasketState(int symbolIndex, int basketId)
 // is defined in MultiBotPro_Helpers.mqh (after SymbolData[] is declared).
 
+// --- V3 Bridge Multi-Channel & Durable Equity Baseline ---
+#define MBP_MAX_BRIDGE_CHANNELS 16
+
+struct SMbpEquityBaseline
+{
+   int      version;
+   long     account_login;
+   double   start_equity;
+   double   start_balance;
+   double   day_start_equity;
+   int      day_of_year;
+   long     reset_id;
+   ulong    last_balance_deal;
+   double   high_water_mark;
+   datetime updated_gmt;
+};
+
 // --- V3 Bridge Pending Request (Async Handshake) ---
 struct SBridgePendingRequest
 {
@@ -899,6 +916,13 @@ struct SBridgePendingRequest
    string           proposalFile;
    string           replyFile;
    long             requestId;
+   int              channelCount;
+   string           channels[MBP_MAX_BRIDGE_CHANNELS];
+   string           proposalFiles[MBP_MAX_BRIDGE_CHANNELS];
+   string           replyFiles[MBP_MAX_BRIDGE_CHANNELS];
+   bool             channelUsesSqlite[MBP_MAX_BRIDGE_CHANNELS];
+   int              channelReplyState[MBP_MAX_BRIDGE_CHANNELS]; // 0=pending, 1=approved, -1=denied
+   string           channelReplyNote[MBP_MAX_BRIDGE_CHANNELS];
 };
 
 SBridgePendingRequest G_BridgePending;
