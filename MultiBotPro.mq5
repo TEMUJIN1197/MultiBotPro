@@ -359,6 +359,7 @@ string G_RuntimeAssignedWorkerSymbol = "";
 string G_RuntimeAssignedChartSymbol = "";
 string G_RuntimeAssignedSymbolsCsv = "";
 string G_RuntimeAssignedWorkerSignature = "";
+bool   G_WorkerConfigSignatureMismatch = false;
 string G_RuntimeAssignedSymbols[];
 
 #define MBP_WORKER_LAUNCH_GRACE_SEC      600
@@ -3687,7 +3688,11 @@ string MBP_BuildWorkerAssignmentSignature(const string primarySymbol,
    return MBP_SanitizeRuntimeToken(primarySymbol) + "|" +
           MBP_SanitizeRuntimeToken(chartSymbol) + "|" +
           MBP_SanitizeRuntimeToken(symbolsCsv) + "|" +
-          IntegerToString((int)MBP_EffectiveDataMode());
+          IntegerToString((int)MBP_EffectiveDataMode()) + "|" +
+          IntegerToString((int)BotSystemMode) + "|" +
+          MBP_SanitizeRuntimeToken(InpHedgeChannel) + "|" +
+          IntegerToString((int)InpV3_EnableSQLiteBridge) + "|" +
+          IntegerToString((int)InpV3_AsyncHandshake);
 }
 
 int MBP_FindWorkerSlot(const string symbol)
@@ -4184,8 +4189,16 @@ void MBP_RefreshWorkerAssignment()
       G_RuntimeAssignedCoordinatorChartId = assignedCoordinatorChartId;
       changed = true;
    }
-   if(assignedSignature != "" && StringCompare(G_RuntimeAssignedWorkerSignature, assignedSignature, false) != 0)
-      G_RuntimeAssignedWorkerSignature = assignedSignature;
+   string ownRuntimeSignature = MBP_BuildWorkerAssignmentSignature(G_RuntimeAssignedWorkerSymbol,
+                                                                   G_RuntimeAssignedChartSymbol,
+                                                                   G_RuntimeAssignedSymbolsCsv);
+   G_RuntimeAssignedWorkerSignature = ownRuntimeSignature;
+   bool sigMismatch = (assignedSignature != "" &&
+                       StringCompare(ownRuntimeSignature, assignedSignature, false) != 0);
+   if(sigMismatch && !G_WorkerConfigSignatureMismatch && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("%s Worker config signature mismatch (worker=%s coordinator=%s); blocking entries until template reload.",
+                  EmojiWarning(), ownRuntimeSignature, assignedSignature);
+   G_WorkerConfigSignatureMismatch = sigMismatch;
 
    int refreshedIndex = MBP_ReadWorkerIndexFromAssignment(ChartID());
    if(refreshedIndex >= 0 && refreshedIndex != G_RuntimeWorkerIndex)
@@ -4267,6 +4280,7 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
    G_RuntimeAssignedChartSymbol = "";
    G_RuntimeAssignedSymbolsCsv = "";
    G_RuntimeAssignedWorkerSignature = "";
+   G_WorkerConfigSignatureMismatch = false;
    G_RuntimeWorkerIndex = -1;
    ArrayResize(G_RuntimeAssignedSymbols, 0);
 
@@ -4376,7 +4390,6 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
             G_RuntimeAssignedWorkerSymbol = assignedSymbol;
             G_RuntimeAssignedSymbolsCsv = assignedSymbolsCsv;
             G_RuntimeAssignedChartSymbol = assignedChartSymbol;
-            G_RuntimeAssignedWorkerSignature = assignedSignature;
             G_RuntimeAssignedCoordinatorChartId = assignedCoordinatorChartId;
             MBP_ParseSymbolCsv(G_RuntimeAssignedSymbolsCsv, G_RuntimeAssignedSymbols);
             if(G_RuntimeAssignedWorkerSymbol == "" && ArraySize(G_RuntimeAssignedSymbols) > 0)
@@ -4388,6 +4401,12 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
                ArrayResize(G_RuntimeAssignedSymbols, 1);
                G_RuntimeAssignedSymbols[0] = G_RuntimeAssignedWorkerSymbol;
             }
+            string ownRuntimeSignature = MBP_BuildWorkerAssignmentSignature(G_RuntimeAssignedWorkerSymbol,
+                                                                            G_RuntimeAssignedChartSymbol,
+                                                                            G_RuntimeAssignedSymbolsCsv);
+            G_RuntimeAssignedWorkerSignature = ownRuntimeSignature;
+            G_WorkerConfigSignatureMismatch = (assignedSignature != "" &&
+                                               StringCompare(ownRuntimeSignature, assignedSignature, false) != 0);
             G_RuntimeCoordinatorKey = ownerKey;
             G_RuntimeWorkerIndex = MBP_ReadWorkerIndexFromAssignment(ChartID());
             // Assignment is authoritative for role. Heartbeat/owner freshness is
@@ -4844,6 +4863,10 @@ string MasterBuildWorkerTemplateSignature()
       renkoSettings = MBP_RenkoV3CheckpointPath("worker", MathMax(1, InpRenkoV3HistoryDays));
    return RuntimeRoleToText(G_RuntimeRole) + "|" +
           IntegerToString((int)MBP_EffectiveDataMode()) + "|" +
+          IntegerToString((int)BotSystemMode) + "|" +
+          MBP_SanitizeRuntimeToken(InpHedgeChannel) + "|" +
+          IntegerToString((int)InpV3_EnableSQLiteBridge) + "|" +
+          IntegerToString((int)InpV3_AsyncHandshake) + "|" +
           renkoSettings + "|" +
           IntegerToString((int)InpPrimaryComputeBackend) + "|" +
           ManualSymbols + "|" +
@@ -5564,6 +5587,16 @@ void MasterEnsureRuntimeWorkers()
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Failed to stamp worker assignment for ", baseSymbol, " on chart ", targetChartId);
          continue;
+      }
+
+      if(targetHadAssignment && !targetSignatureMatches)
+      {
+         if(MasterSaveWorkerTemplate(true))
+            templateName = MBP_WorkerTemplateName();
+         templateRequired = true;
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat("%s Worker chart %I64d for %s config signature changed (%s -> %s); reapplying worker template.",
+                        EmojiBrain(), targetChartId, baseSymbol, targetAssignedSignature, G_WorkerSlots[i].assignmentSignature);
       }
 
       bool cachedTargetHbValid = false;
@@ -10241,7 +10274,7 @@ bool VerifyLicense()
    // This forces MT5 to fetch a fresh Google Redirect token every hour!
    string url = GetAuthURL() + "?cb=" + IntegerToString(GetTickCount());
    
-   string cookie = NULL, headers;
+   string headers;
    char post[], result[];
 
    // Account number is the sole license identity. Read it on every check so
@@ -10268,7 +10301,7 @@ bool VerifyLicense()
    
    // Timeout set to 8000ms. 
    ResetLastError();
-   int res = WebRequest("POST", url, cookie, NULL, 8000, post, ArraySize(post), result, headers);
+   int res = WebRequest("POST", url, "", 8000, post, result, headers);
    int webErr = GetLastError();
 
    if(res == 200)

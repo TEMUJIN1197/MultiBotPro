@@ -1,5 +1,6 @@
 param(
-    [string]$WorkerDllPath
+    [string]$WorkerDllPath,
+    [switch]$SkipPythonBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -61,40 +62,51 @@ function Copy-OptionalFile {
     Copy-Item -LiteralPath $Source -Destination $DestinationDirectory -Force
 }
 
-$python = (Get-Command python.exe -ErrorAction Stop).Source
-$dependencyDir = Join-Path $ProjectRoot "build\release-deps"
-if (Test-Path -LiteralPath $dependencyDir) {
-    $env:PYTHONPATH = "$dependencyDir;$env:PYTHONPATH"
-}
-$env:NLTK_DATA = Join-Path $ProjectRoot "build\nltk_data"
-& $python -c "import PyInstaller, MetaTrader5, numpy, pandas, nltk"
-if ($LASTEXITCODE -ne 0) { throw "Install the build dependencies with python -m pip install -r PythonApp/requirements-build.txt." }
-$lexicon = Join-Path $env:NLTK_DATA "sentiment\vader_lexicon.zip"
-if (-not (Test-Path -LiteralPath $lexicon)) {
-    & $python -c "import nltk,os; nltk.download('vader_lexicon', download_dir=os.environ['NLTK_DATA'], raise_on_error=True)"
-    if ($LASTEXITCODE -ne 0) { throw "Could not prepare the VADER lexicon." }
-}
-$dist = Join-Path $ProjectRoot "build\python-dist"
-$work = Join-Path $ProjectRoot "build\pyinstaller"
-$spec = Join-Path $ProjectRoot "build\spec"
-foreach ($name in "ShadowMaster","init_database") {
-    $source = Join-Path $ProjectRoot "PythonApp\$name.py"
-    $extra = @()
-    if ($name -eq "ShadowMaster") {
-        # ShadowMaster is headless and does not use pandas Styler. Exclude
-        # optional GUI/Styler modules so PyInstaller does not bundle a broken
-        # Tcl/Tk install or warn about the unused optional jinja2 dependency.
-        $extra = @(
-            "--add-data", "${lexicon};nltk_data/sentiment",
-            "--exclude-module", "scipy",
-            "--exclude-module", "matplotlib",
-            "--exclude-module", "sklearn",
-            "--exclude-module", "tkinter",
-            "--exclude-module", "pandas.io.formats.style"
-        )
+if ($SkipPythonBuild) {
+    Write-Host ">>> Reusing prebuilt Python executables from PythonApp\" -ForegroundColor Yellow
+    $dist = Join-Path $ProjectRoot "PythonApp"
+    foreach ($name in "ShadowMaster","init_database") {
+        $exe = Join-Path $dist "$name.exe"
+        if (-not (Test-Path -LiteralPath $exe)) {
+            throw "Missing prebuilt executable: $exe (run without -SkipPythonBuild to rebuild)"
+        }
     }
-    & $python -m PyInstaller @extra --clean --noconfirm --onefile --console --name $name --distpath $dist --workpath $work --specpath $spec $source
-    if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $name." }
+} else {
+    $python = (Get-Command python.exe -ErrorAction Stop).Source
+    $dependencyDir = Join-Path $ProjectRoot "build\release-deps"
+    if (Test-Path -LiteralPath $dependencyDir) {
+        $env:PYTHONPATH = "$dependencyDir;$env:PYTHONPATH"
+    }
+    $env:NLTK_DATA = Join-Path $ProjectRoot "build\nltk_data"
+    & $python -c "import PyInstaller, MetaTrader5, numpy, pandas, nltk"
+    if ($LASTEXITCODE -ne 0) { throw "Install the build dependencies with python -m pip install -r PythonApp/requirements-build.txt." }
+    $lexicon = Join-Path $env:NLTK_DATA "sentiment\vader_lexicon.zip"
+    if (-not (Test-Path -LiteralPath $lexicon)) {
+        & $python -c "import nltk,os; nltk.download('vader_lexicon', download_dir=os.environ['NLTK_DATA'], raise_on_error=True)"
+        if ($LASTEXITCODE -ne 0) { throw "Could not prepare the VADER lexicon." }
+    }
+    $dist = Join-Path $ProjectRoot "build\python-dist"
+    $work = Join-Path $ProjectRoot "build\pyinstaller"
+    $spec = Join-Path $ProjectRoot "build\spec"
+    foreach ($name in "ShadowMaster","init_database") {
+        $source = Join-Path $ProjectRoot "PythonApp\$name.py"
+        $extra = @()
+        if ($name -eq "ShadowMaster") {
+            # ShadowMaster is headless and does not use pandas Styler. Exclude
+            # optional GUI/Styler modules so PyInstaller does not bundle a broken
+            # Tcl/Tk install or warn about the unused optional jinja2 dependency.
+            $extra = @(
+                "--add-data", "${lexicon};nltk_data/sentiment",
+                "--exclude-module", "scipy",
+                "--exclude-module", "matplotlib",
+                "--exclude-module", "sklearn",
+                "--exclude-module", "tkinter",
+                "--exclude-module", "pandas.io.formats.style"
+            )
+        }
+        & $python -m PyInstaller @extra --clean --noconfirm --onefile --console --name $name --distpath $dist --workpath $work --specpath $spec $source
+        if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $name." }
+    }
 }
 & (Join-Path $dist "ShadowMaster.exe") --check-runtime
 if ($LASTEXITCODE -ne 0) { throw "Frozen ShadowMaster runtime check failed." }
@@ -175,7 +187,7 @@ if (-not (Test-Path $templatePath)) {
     Write-Warning "Template preset not found at $templatePath. Installer will still build without it."
 }
 
-if (-not (Test-Path $InnoCompiler)) {
+if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler)) {
     throw "Inno Setup Compiler (ISCC.exe) not found at $InnoCompiler"
 }
 

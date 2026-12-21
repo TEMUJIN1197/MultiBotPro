@@ -4,7 +4,7 @@
 
 [Setup]
 AppName=Synaptix Prime
-AppVersion=2.1
+AppVersion=1.0
 DefaultDirName={autopf}\Synaptix Prime
 DisableProgramGroupPage=yes
 OutputBaseFilename=Synaptix_Prime_Setup

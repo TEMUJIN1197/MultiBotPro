@@ -1594,6 +1594,12 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("⚠️ Automated trade entry blocked: Bot is paused.");
       return;
    }
+   if(!isManualTrade && IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print("⚠️ Automated trade entry blocked: worker config is out of sync with coordinator (awaiting template reload).");
+      return;
+   }
    if(!isManualTrade && SymbolData[symbolIndex].GridProtectionPending)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(SymbolData[symbolIndex].symbol," automated entry blocked while phase 2 broker stops are pending confirmation.");

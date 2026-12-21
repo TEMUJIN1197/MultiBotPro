@@ -21,3 +21,6 @@ PythonApp/WinPython/
 # Python bytecode cache
 __pycache__/
 *.pyc
+
+# Large installer binaries inside save-state snapshots
+backups/**/*.exe

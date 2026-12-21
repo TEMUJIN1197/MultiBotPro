@@ -56,11 +56,35 @@ void ApplyPanelBackgroundLayer(const string name)
    ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
 }
 
+// Master panel breathing room: extra top inset above the title/buttons and a
+// body offset that pushes time/heartbeat/table below the button row.
+// Worker and settings panels keep their original geometry (return 0).
+int GetDashboardTopInset()
+{
+   if(G_DashboardSettingsOpen || IsWorkerDashboardMode()) return 0;
+   return S_Dash(4);
+}
+int GetDashboardBodyOffset()
+{
+   if(G_DashboardSettingsOpen || IsWorkerDashboardMode()) return 0;
+   return GetDashboardTopInset() + S_Dash(6);
+}
+
+color GetDashboardGovColor()
+{
+   if(!InpEnableResourceGovernor) return clrDimGray;
+   int p = MBP_Gov_PressureState();
+   if(p >= MBP_GOV_PRESSURE_RED)    return clrTomato;
+   if(p == MBP_GOV_PRESSURE_ORANGE) return clrDarkOrange;
+   if(p == MBP_GOV_PRESSURE_YELLOW) return clrGold;
+   return clrLightSteelBlue;
+}
+
 int GetDashboardHeartbeatDotSize() { return S_Dash(6); }
-int GetDashboardHeartbeatDotX() { return DashboardX + S_Dash(250); }
-int GetDashboardHeartbeatDotY() { return DashboardY + S_Dash(30); }
-int GetDashboardHeartbeatTextX() { return DashboardX + S_Dash(262); }
-int GetDashboardHeartbeatTextY() { return DashboardY + S_Dash(24); }
+int GetDashboardHeartbeatDotX() { return DashboardX + S_Dash(10); }
+int GetDashboardHeartbeatDotY() { return DashboardY + S_Dash(45) + GetDashboardBodyOffset(); }
+int GetDashboardHeartbeatTextX() { return DashboardX + S_Dash(22); }
+int GetDashboardHeartbeatTextY() { return DashboardY + S_Dash(41) + GetDashboardBodyOffset(); }
 int GetDashboardBitmapSize()
 {
    int topPadding = S_Dash(5);
@@ -82,7 +106,7 @@ void ApplyDashboardBitmapLayout(const int x, const int y)
    int dashboardBitmapSize = GetDashboardBitmapSize();
    string bitmapResource = GetDashboardBitmapResource();
    ObjectSetInteger(0, "Dash_RobotPic", OBJPROP_XDISTANCE, x + S_Dash(10));
-   ObjectSetInteger(0, "Dash_RobotPic", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Dash_RobotPic", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Dash_RobotPic", OBJPROP_XSIZE, dashboardBitmapSize);
    ObjectSetInteger(0, "Dash_RobotPic", OBJPROP_YSIZE, dashboardBitmapSize);
    ObjectSetString(0, "Dash_RobotPic", OBJPROP_BMPFILE, 0, "::" + bitmapResource);
@@ -91,7 +115,7 @@ void ApplyDashboardBitmapLayout(const int x, const int y)
 int GetDashboardTitleX() { return DashboardX + S_Dash(10) + GetDashboardBitmapSize() + S_Dash(5); }
 int GetDashboardTitleY()
 {
-   int titleBaseY = DashboardY + S_Dash(5);
+   int titleBaseY = DashboardY + S_Dash(5) + GetDashboardTopInset();
    int iconSize = GetDashboardBitmapSize();
    int fontSize = MathMax(8, S_Dash(9));
    int verticalAdjust = MathMax(0, (iconSize - fontSize) / 2);
@@ -835,9 +859,9 @@ void CreateDashboard()
 
    // --- CALCULATE DIMENSIONS ---
    int rowHeight = S_Dash(20);
-   int headerHeight = S_Dash(45); 
+   int headerHeight = S_Dash(61) + GetDashboardBodyOffset(); 
    int tableHeaderHeight = S_Dash(20);
-   int indicatorHeight = S_Dash(55); 
+   int indicatorHeight = S_Dash(58); 
    int buttonAreaHeight = S_Dash(60); 
    int bottomPadding = S_Dash(15);    
    
@@ -846,7 +870,7 @@ void CreateDashboard()
    int baseHeight = headerHeight + tableHeaderHeight + (rowCount * rowHeight) + indicatorHeight + buttonAreaHeight + bottomPadding;
    int manualSectionHeight = ShowManualSection ? S_Dash(100) : 0; 
    int totalHeight = baseHeight + manualSectionHeight;
-   if(DashboardCollapsed) totalHeight = S_Dash(30);
+   if(DashboardCollapsed) totalHeight = S_Dash(30) + GetDashboardTopInset();
 
    // 1. Main Background Panel (Width 350)
    string bgName = "Dash_BG";
@@ -869,19 +893,19 @@ void CreateDashboard()
    }
    
    int dashboardBitmapSize = GetDashboardBitmapSize();
-   CreateBitmapObj("Dash_RobotPic", DashboardX + S_Dash(10), DashboardY + S_Dash(5), GetDashboardBitmapResource(), dashboardBitmapSize, dashboardBitmapSize);
+   CreateBitmapObj("Dash_RobotPic", DashboardX + S_Dash(10), DashboardY + S_Dash(5) + GetDashboardTopInset(), GetDashboardBitmapResource(), dashboardBitmapSize, dashboardBitmapSize);
    ApplyDashboardBitmapLayout(DashboardX, DashboardY);
    CreateLabelObj("Dash_Title", GetDashboardTitleX(), GetDashboardTitleY(), panelTitle, clrWhite);
-   CreateBtnObj("Btn_Collapse", DashboardX + S_Dash(320), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), DashboardCollapsed ? "+" : "-", clrDimGray);
-   CreateBtnObj("Btn_ToggleMan", DashboardX + S_Dash(295), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "M", ShowManualSection ? clrRoyalBlue : clrMidnightBlue);
+   CreateBtnObj("Btn_Collapse", DashboardX + S_Dash(320), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), DashboardCollapsed ? "+" : "-", clrDimGray);
+   CreateBtnObj("Btn_ToggleMan", DashboardX + S_Dash(295), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "M", ShowManualSection ? clrRoyalBlue : clrMidnightBlue);
    ObjectSetString(0, "Btn_ToggleMan", OBJPROP_TOOLTIP, "Toggle Manual Trading Section");
-   CreateBtnObj("Btn_ToggleList", DashboardX + S_Dash(270), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "L", ShowTradeList ? clrRoyalBlue : clrMidnightBlue);
+   CreateBtnObj("Btn_ToggleList", DashboardX + S_Dash(270), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "L", ShowTradeList ? clrRoyalBlue : clrMidnightBlue);
    ObjectSetString(0, "Btn_ToggleList", OBJPROP_TOOLTIP, "Toggle Trade List Visibility");
 
    // --- NEW: DASHBOARD SCALE BUTTONS ---
-   CreateBtnObj("Btn_Dash_Scale_P", DashboardX + S_Dash(245), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "+", clrDarkGray);
-   CreateBtnObj("Btn_Dash_Scale_M", DashboardX + S_Dash(220), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "-", clrDarkGray);
-   CreateBtnObj("Btn_Settings_Open", DashboardX + S_Dash(195), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "S", clrDarkSlateGray);
+   CreateBtnObj("Btn_Dash_Scale_P", DashboardX + S_Dash(245), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "+", clrDarkGray);
+   CreateBtnObj("Btn_Dash_Scale_M", DashboardX + S_Dash(220), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "-", clrDarkGray);
+   CreateBtnObj("Btn_Settings_Open", DashboardX + S_Dash(195), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "S", clrDarkSlateGray);
    ObjectSetString(0, "Btn_Settings_Open", OBJPROP_TOOLTIP, "Chart type settings");
 
    if(DashboardCollapsed) {
@@ -893,15 +917,17 @@ void CreateDashboard()
    // 3. Time Label
    MqlDateTime ny_time;
    ConvertToNYTime(TimeCurrent(), ny_time);
-   string timeStr = StringFormat("Time: %02d:%02d", ny_time.hour, ny_time.min);
-   CreateLabelObj("Dash_Time", DashboardX + S_Dash(10), DashboardY + S_Dash(25), timeStr, clrLime);
+   string timeStr = StringFormat("Time: %02d:%02d (%s)", ny_time.hour, ny_time.min, EnumToString((ENUM_DAY_OF_WEEK)ny_time.day_of_week));
+   CreateLabelObj("Dash_Time", DashboardX + S_Dash(10), DashboardY + S_Dash(25) + GetDashboardBodyOffset(), timeStr, clrLime);
+   CreateLabelObj("Dash_Gov", DashboardX + S_Dash(170), DashboardY + S_Dash(27) + GetDashboardBodyOffset(), MBP_Gov_StatusBadgeText(), GetDashboardGovColor());
+   ObjectSetInteger(0, "Dash_Gov", OBJPROP_FONTSIZE, MathMax(6, S_Dash(7)));
    if(ObjectFind(0, DASH_HEARTBEAT_DOT) < 0) ObjectCreate(0, DASH_HEARTBEAT_DOT, OBJ_RECTANGLE_LABEL, 0, 0, 0);
    CreateLabelObj(DASH_HEARTBEAT_TEXT, GetDashboardHeartbeatTextX(), GetDashboardHeartbeatTextY(), "", clrOrange);
    SyncDashboardHeartbeatLayout();
    SetDashboardHeartbeatVisible(false);
 
    // 4. Symbol Table Headers
-   int startY = DashboardY + S_Dash(45);
+   int startY = DashboardY + S_Dash(61) + GetDashboardBodyOffset();
    CreateLabelObj("Header_Sym",  DashboardX + S_Dash(10),  startY, "SYMBOL", clrGray);
    CreateLabelObj("Header_PL",   DashboardX + S_Dash(70),  startY, "P/L ($)", clrGray);
    CreateLabelObj("Header_Bank", DashboardX + S_Dash(130), startY, "BANK", clrGray);
@@ -927,10 +953,10 @@ void CreateDashboard()
    string chartModeName = MBP_DataModeToText(MBP_EffectiveDataMode());
    CreateLabelObj("Dash_Mode", DashboardX + S_Dash(10), indY, "Mode: " + chartModeName, clrCyan);
    
-   CreateLabelObj("Dash_MA", DashboardX + S_Dash(10), indY + S_Dash(15), "MA: --", clrGray);
-   CreateLabelObj("Dash_VWAP", DashboardX + S_Dash(10), indY + S_Dash(30), "VWAP: --", clrGray);
+   CreateLabelObj("Dash_MA", DashboardX + S_Dash(10), indY + S_Dash(17), "MA: --", clrGray);
+   CreateLabelObj("Dash_VWAP", DashboardX + S_Dash(10), indY + S_Dash(34), "VWAP: --", clrGray);
    
-   int btnY1 = indY + S_Dash(55); 
+   int btnY1 = indY + S_Dash(58); 
    CreateBtnObj("Btn_CloseAll", DashboardX + S_Dash(10), btnY1, S_Dash(160), S_Dash(22), "Close ALL", clrRed);
    CreateBtnObj("Btn_CloseChart", DashboardX + S_Dash(180), btnY1, S_Dash(160), S_Dash(22), "Close Chart", clrBlue);
 
@@ -1053,19 +1079,19 @@ void MoveDashboard(int x, int y, const bool fastDrag = false)
    
    // Controls
    ObjectSetInteger(0, "Btn_Collapse", OBJPROP_XDISTANCE, x + S_Dash(320));
-   ObjectSetInteger(0, "Btn_Collapse", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_Collapse", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Btn_ToggleMan", OBJPROP_XDISTANCE, x + S_Dash(295)); 
-   ObjectSetInteger(0, "Btn_ToggleMan", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_ToggleMan", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Btn_ToggleList", OBJPROP_XDISTANCE, x + S_Dash(270));
-   ObjectSetInteger(0, "Btn_ToggleList", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_ToggleList", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    
    // Scale Buttons
    ObjectSetInteger(0, "Btn_Dash_Scale_P", OBJPROP_XDISTANCE, x + S_Dash(245));
-   ObjectSetInteger(0, "Btn_Dash_Scale_P", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_Dash_Scale_P", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Btn_Dash_Scale_M", OBJPROP_XDISTANCE, x + S_Dash(220));
-   ObjectSetInteger(0, "Btn_Dash_Scale_M", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_Dash_Scale_M", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_XDISTANCE, x + S_Dash(195));
-   ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
 
    if(DashboardCollapsed) {
       ChartRedraw();
@@ -1074,12 +1100,17 @@ void MoveDashboard(int x, int y, const bool fastDrag = false)
 
    // Time
    ObjectSetInteger(0, "Dash_Time", OBJPROP_XDISTANCE, x + S_Dash(10));
-   ObjectSetInteger(0, "Dash_Time", OBJPROP_YDISTANCE, y + S_Dash(25));
+   ObjectSetInteger(0, "Dash_Time", OBJPROP_YDISTANCE, y + S_Dash(25) + GetDashboardBodyOffset());
+   if(ObjectFind(0, "Dash_Gov") >= 0)
+   {
+      ObjectSetInteger(0, "Dash_Gov", OBJPROP_XDISTANCE, x + S_Dash(170));
+      ObjectSetInteger(0, "Dash_Gov", OBJPROP_YDISTANCE, y + S_Dash(27) + GetDashboardBodyOffset());
+   }
    if(!fastDrag)
       SyncDashboardHeartbeatLayout();
 
    // Headers
-   int startY = y + S_Dash(45);
+   int startY = y + S_Dash(61) + GetDashboardBodyOffset();
    ObjectSetInteger(0, "Header_Sym",  OBJPROP_XDISTANCE, x + S_Dash(10));
    ObjectSetInteger(0, "Header_Sym",  OBJPROP_YDISTANCE, startY);
    ObjectSetInteger(0, "Header_PL",   OBJPROP_XDISTANCE, x + S_Dash(70));
@@ -1117,12 +1148,12 @@ void MoveDashboard(int x, int y, const bool fastDrag = false)
    ObjectSetInteger(0, "Dash_Mode", OBJPROP_XDISTANCE, x + S_Dash(10));
    ObjectSetInteger(0, "Dash_Mode", OBJPROP_YDISTANCE, indY);
    ObjectSetInteger(0, "Dash_MA", OBJPROP_XDISTANCE, x + S_Dash(10));
-   ObjectSetInteger(0, "Dash_MA", OBJPROP_YDISTANCE, indY + S_Dash(15));
+   ObjectSetInteger(0, "Dash_MA", OBJPROP_YDISTANCE, indY + S_Dash(17));
    ObjectSetInteger(0, "Dash_VWAP", OBJPROP_XDISTANCE, x + S_Dash(10));
-   ObjectSetInteger(0, "Dash_VWAP", OBJPROP_YDISTANCE, indY + S_Dash(30));
+   ObjectSetInteger(0, "Dash_VWAP", OBJPROP_YDISTANCE, indY + S_Dash(34));
    
    // Main Buttons
-   int btnY1 = indY + S_Dash(55); 
+   int btnY1 = indY + S_Dash(58); 
    ObjectSetInteger(0, "Btn_CloseAll", OBJPROP_XDISTANCE, x + S_Dash(10));
    ObjectSetInteger(0, "Btn_CloseAll", OBJPROP_YDISTANCE, btnY1);
    ObjectSetInteger(0, "Btn_CloseChart", OBJPROP_XDISTANCE, x + S_Dash(180));
@@ -1264,6 +1295,7 @@ void DestroyDashboard()
    ObjectDelete(0, "Dash_RobotPic");
    ObjectDelete(0, "Dash_Title");
    ObjectDelete(0, "Dash_Time");
+   ObjectDelete(0, "Dash_Gov");
    ObjectDelete(0, "Dash_Mode");
    ObjectDelete(0, "Dash_MA");
    ObjectDelete(0, "Dash_VWAP");
@@ -1346,13 +1378,29 @@ void UpdateDashboard(int dummyIndex)
    // 2. Update Time + Resource Governor Badge (dirty-checked to avoid redundant UI IPC)
    MqlDateTime ny_time;
    ConvertToNYTime(TimeCurrent(), ny_time);
-   string timeStr = StringFormat("Time: %02d:%02d (%s) | %s", ny_time.hour, ny_time.min, EnumToString((ENUM_DAY_OF_WEEK)ny_time.day_of_week), MBP_Gov_StatusBadgeText());
+   string timeStr = StringFormat("Time: %02d:%02d (%s)", ny_time.hour, ny_time.min, EnumToString((ENUM_DAY_OF_WEEK)ny_time.day_of_week));
    static string s_lastDashTimeStr = "";
    if(forceDashboardRefresh || timeStr != s_lastDashTimeStr)
    {
       if(ObjectFind(0, "Dash_Time") >= 0)
          ObjectSetString(0, "Dash_Time", OBJPROP_TEXT, timeStr);
       s_lastDashTimeStr = timeStr;
+      anyUiChanged = true;
+   }
+   string govStr = MBP_Gov_StatusBadgeText();
+   color  govClr = GetDashboardGovColor();
+   static string s_lastDashGovStr = "";
+   static color  s_lastDashGovClr = clrNONE;
+   if(forceDashboardRefresh || govStr != s_lastDashGovStr || govClr != s_lastDashGovClr)
+   {
+      if(ObjectFind(0, "Dash_Gov") >= 0)
+      {
+         ObjectSetString(0, "Dash_Gov", OBJPROP_TEXT, govStr);
+         ObjectSetInteger(0, "Dash_Gov", OBJPROP_COLOR, govClr);
+         ObjectSetInteger(0, "Dash_Gov", OBJPROP_FONTSIZE, MathMax(6, S_Dash(7)));
+      }
+      s_lastDashGovStr = govStr;
+      s_lastDashGovClr = govClr;
       anyUiChanged = true;
    }
    bool hbVisible = IsDashboardHeartbeatVisibleNow();
@@ -1746,16 +1794,16 @@ string TruncateString(string text, int length)
 int GetDashboardBottomY()
 {
    // 1. Collapsed State
-   if(DashboardCollapsed) return DashboardY + S_Dash(30);
+   if(DashboardCollapsed) return DashboardY + S_Dash(30) + GetDashboardTopInset();
 
    if(IsWorkerDashboardMode())
       return DashboardY + S_Dash(190);
 
    // 2. Base Height (Main Panel)
    int rowHeight = S_Dash(20);
-   int headerHeight = S_Dash(45); 
+   int headerHeight = S_Dash(61) + GetDashboardBodyOffset(); 
    int tableHeaderHeight = S_Dash(20);
-   int indicatorHeight = S_Dash(55); 
+   int indicatorHeight = S_Dash(58); 
    int buttonAreaHeight = S_Dash(60); 
    int bottomPadding = S_Dash(15);    
    
