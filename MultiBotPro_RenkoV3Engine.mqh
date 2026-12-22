@@ -56,7 +56,7 @@ private:
    void ReportWait(const string symbol, const string reason, const int error_code)
    {
       const ulong now = GetTickCount64();
-      if(m_last_diagnostic != 0 && now - m_last_diagnostic < 30000)
+      if(m_last_diagnostic != 0 && now - m_last_diagnostic < 15000)
          return;
       m_last_diagnostic = now;
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
@@ -144,6 +144,9 @@ public:
       MqlRates closed[1];
       if(!tick_history)
       {
+         SymbolSelect(source, true);
+         MqlRates m1Warm[];
+         CopyRates(source, PERIOD_M1, 0, 500, m1Warm);
          ResetLastError();
          if(CopyRates(source, PERIOD_M1, 1, 1, closed) != 1 || closed[0].time <= 0)
          {
@@ -330,13 +333,18 @@ public:
       if(m_use_minutes)
       {
          const bool minutes_done = m_reader.PumpMinutes(m_source, m_last_closed, m_feed, m_sizing);
+         const int minutes_err = GetLastError();
          if(!m_feed.Flush())
          {
             ReportWait(m_source, "could not publish the M1 brick batch", GetLastError());
             return;
          }
          if(!minutes_done)
+         {
+            if(m_reader.LastWaitReason() != "")
+               ReportWait(m_source, m_reader.LastWaitReason(), minutes_err);
             return;
+         }
          m_use_minutes = false;
       }
       if(m_feed.HasPendingDrain())
@@ -393,6 +401,7 @@ public:
          return;
       }
       const bool caught_up = m_reader.PumpTicks(m_source, quote.time_msc, m_feed, m_sizing);
+      const int ticks_err = GetLastError();
       if(!m_feed.Flush())
       {
          MarkUnready();
@@ -403,6 +412,8 @@ public:
       {
          if(!m_ready)
             MarkUnready();
+         if(m_reader.LastWaitReason() != "")
+            ReportWait(m_source, m_reader.LastWaitReason(), ticks_err);
          return;
       }
       // DLL history/tick inputs are asynchronous. Do not expose a ready
@@ -435,6 +446,7 @@ public:
       if(sequence <= 0)
       {
          MarkUnready();
+         ReportWait(m_source, "caught up with history/ticks but 0 completed bricks formed yet (check brick size vs recent price range)", GetLastError());
          return;
       }
       const bool was_ready = m_ready;

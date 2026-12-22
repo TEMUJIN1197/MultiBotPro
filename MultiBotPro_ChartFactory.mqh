@@ -218,7 +218,8 @@ public:
                      m_lastLevels(0), m_lastWorkerStartFailLogMs(0) {}
 
    void Init(const string symbol, const ENUM_MBP_CHART_MODE type,
-             const string suffix, const int value = 0, const int historyDays = 5)
+             const string suffix, const int value = 0, const int historyDays = 5,
+             const datetime fixedStart = 0)
    {
       m_symbol = symbol;
       m_chartType = type;
@@ -247,16 +248,18 @@ public:
          m_customSymbol = MBP_RenkoV3OutputSymbol(m_symbol);
 
       if(m_chartType == MBP_CHART_HEIKEN_ASHI)
-         m_heikenAshi.Init(m_symbol, m_customSymbol, PERIOD_M1, m_historyDays);
+         m_heikenAshi.Init(m_symbol, m_customSymbol, PERIOD_M1, m_historyDays, fixedStart);
       else if(m_chartType == MBP_CHART_CUSTOM_TIME)
-         m_customTime.Init(m_symbol, m_customSymbol, value, m_historyDays);
+         m_customTime.Init(m_symbol, m_customSymbol, value, m_historyDays, fixedStart);
    }
 
    bool EnsureStartupShell(const int openAttempts = 5, const bool openChart = true)
    {
       if(m_chartType == MBP_CHART_STANDARD)
          return true;
-      if(m_chartType == MBP_CHART_RENKO_V3 && IsParallelWorkerMode())
+      if((m_chartType == MBP_CHART_RENKO_V3 ||
+          m_chartType == MBP_CHART_CUSTOM_TIME ||
+          m_chartType == MBP_CHART_HEIKEN_ASHI) && IsParallelWorkerMode())
       {
          if(!EnsureCustomSymbol(m_symbol, m_customSymbol))
             return false;
@@ -264,8 +267,11 @@ public:
          if(m_chartID > 0 && !m_externalRenko)
          {
             ChartSetInteger(m_chartID, CHART_MODE, CHART_CANDLES);
+            ChartSetInteger(m_chartID, CHART_SHOW_BID_LINE, true);
+            ChartSetInteger(m_chartID, CHART_SHOW_ASK_LINE, true);
             ChartSetInteger(m_chartID, CHART_FOREGROUND, false);
          }
+         BindChartToEngine();
          return SymbolSelect(m_customSymbol, true);
       }
       if(!EnsureCustomSymbol(m_symbol, m_customSymbol))
@@ -335,9 +341,19 @@ public:
       if(m_chartType == MBP_CHART_STANDARD) return true;
       int historyDays = (daysBack > 0 ? daysBack : m_historyDays);
       if(m_chartType == MBP_CHART_HEIKEN_ASHI)
-         return m_heikenAshi.BuildHistory(historyDays);
+      {
+         if(!m_heikenAshi.Started())
+            m_heikenAshi.PrepareStartup(historyDays);
+         m_heikenAshi.Pump();
+         return m_heikenAshi.Ready();
+      }
       if(m_chartType == MBP_CHART_CUSTOM_TIME)
-         return m_customTime.BuildHistory(historyDays);
+      {
+         if(!m_customTime.Started())
+            m_customTime.PrepareStartup(historyDays);
+         m_customTime.Pump();
+         return m_customTime.Ready();
+      }
       if(m_chartType == MBP_CHART_RENKO_V3)
       {
          if(!OwnsRenkoV3Producer())
@@ -355,8 +371,76 @@ public:
    bool IsHistoryPending()
    {
       if(m_chartType == MBP_CHART_RENKO_V3) return !HasUsableHistory();
-      if(m_chartType == MBP_CHART_HEIKEN_ASHI) return m_heikenAshi.IsHistoryPending();
-      if(m_chartType == MBP_CHART_CUSTOM_TIME) return m_customTime.IsHistoryPending();
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI) return !m_heikenAshi.Ready();
+      if(m_chartType == MBP_CHART_CUSTOM_TIME) return !m_customTime.Ready();
+      return false;
+   }
+
+   bool OwnsSyntheticProducer() const
+   {
+      if(m_chartType == MBP_CHART_RENKO_V3) return OwnsRenkoV3Producer();
+      return (m_chartType == MBP_CHART_CUSTOM_TIME || m_chartType == MBP_CHART_HEIKEN_ASHI);
+   }
+
+   bool IsSyntheticReady() const
+   {
+      if(m_chartType == MBP_CHART_RENKO_V3) return IsRenkoV3Ready();
+      if(m_chartType == MBP_CHART_CUSTOM_TIME) return m_customTime.Ready();
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI) return m_heikenAshi.Ready();
+      return true;
+   }
+
+   void ProcessSyntheticPump()
+   {
+      if(m_chartType == MBP_CHART_RENKO_V3)
+      {
+         if(!OwnsRenkoV3Producer())
+            return;
+         SyncBrokerLevels();
+         if(m_renko.Started())
+            m_renko.Pump();
+         else
+            BuildHistory(m_historyDays);
+         return;
+      }
+      if(m_chartType == MBP_CHART_CUSTOM_TIME)
+      {
+         SyncBrokerLevels();
+         if(m_customTime.Started())
+            m_customTime.Pump();
+         else
+            BuildHistory(m_historyDays);
+         return;
+      }
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+      {
+         SyncBrokerLevels();
+         if(m_heikenAshi.Started())
+            m_heikenAshi.Pump();
+         else
+            BuildHistory(m_historyDays);
+         return;
+      }
+   }
+
+   bool ProcessSyntheticLiveTick(const MqlTick &tick)
+   {
+      if(m_chartType == MBP_CHART_RENKO_V3)
+         return ProcessLiveTick(tick);
+      if(m_chartType == MBP_CHART_CUSTOM_TIME)
+      {
+         SyncBrokerLevels();
+         if(!m_customTime.Started())
+            return false;
+         return m_customTime.ProcessLiveTick(tick);
+      }
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+      {
+         SyncBrokerLevels();
+         if(!m_heikenAshi.Started())
+            return false;
+         return m_heikenAshi.ProcessLiveTick(tick);
+      }
       return false;
    }
 
@@ -477,12 +561,28 @@ public:
             return;
          return;
       }
-      if(hasLiveTick)
-         ProcessTick(tick);
-      else if(m_chartType == MBP_CHART_HEIKEN_ASHI)
-         m_heikenAshi.ProcessTimer();
-      else if(m_chartType == MBP_CHART_CUSTOM_TIME)
-         m_customTime.ProcessTimer();
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI)
+      {
+         SyncBrokerLevels();
+         if(!m_heikenAshi.Started())
+            BuildHistory(m_historyDays);
+         else if(hasLiveTick && m_heikenAshi.Ready())
+            m_heikenAshi.ProcessLiveTick(tick);
+         else
+            m_heikenAshi.Pump();
+         return;
+      }
+      if(m_chartType == MBP_CHART_CUSTOM_TIME)
+      {
+         SyncBrokerLevels();
+         if(!m_customTime.Started())
+            BuildHistory(m_historyDays);
+         else if(hasLiveTick && m_customTime.Ready())
+            m_customTime.ProcessLiveTick(tick);
+         else
+            m_customTime.Pump();
+         return;
+      }
    }
 
    bool ProcessLiveTick(const MqlTick &tick)
@@ -508,6 +608,8 @@ public:
       if(m_chartType != MBP_CHART_STANDARD && m_chartID > 0)
       {
          if(m_chartType == MBP_CHART_RENKO_V3) ObjectsDeleteAll(m_chartID, "SP.V3.");
+         else if(m_chartType == MBP_CHART_CUSTOM_TIME || m_chartType == MBP_CHART_HEIKEN_ASHI)
+            ObjectsDeleteAll(m_chartID, "SP.V3.Live.");
          DestroyIndicatorOverlayForChart(m_chartID);
          DeleteBoxObjectsForChart(m_chartID);
       }
@@ -639,6 +741,10 @@ private:
       if(m_chartType == MBP_CHART_RENKO_V3 && OwnsRenkoV3Producer())
          return m_renko.Ready();
       if(m_chartType == MBP_CHART_RENKO_V3 && !m_externalRenko && !MBP_RenkoV3FeedReady(m_customSymbol))
+         return false;
+      if(m_chartType == MBP_CHART_CUSTOM_TIME && !m_customTime.Ready())
+         return false;
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI && !m_heikenAshi.Ready())
          return false;
       if(!SymbolInfoInteger(m_customSymbol, SYMBOL_CUSTOM)) return false;
       MqlRates rates[];

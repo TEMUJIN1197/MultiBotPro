@@ -455,10 +455,15 @@ bool EnsureAssociatedChartVisibleForSymbol(const int symbolIndex, const ENUM_MBP
 void RestoreMasterHostChartFocus();
 void Master_RefreshChartVisualPackages(const bool allowFullRedraw);
 void MasterPumpRuntimeServices();
+void MasterPumpSyntheticLiveFeeds();
 void MasterPumpRenkoV3LiveFeeds();
 bool Worker_EnsureRenkoV3CustomSymbolOnly(const string baseSym, const string customSym);
+bool Worker_EnsureSyntheticCustomSymbolOnly(const string baseSym, const string customSym, const ENUM_MBP_DATA_MODE mode);
+void Worker_InitSyntheticStandbyFactories();
 void Worker_InitRenkoV3StandbyFactories();
+void MasterPumpWorkerSyntheticLiveTick();
 void MasterPumpWorkerRenkoV3LiveTick();
+void MasterPumpWorkerSyntheticFeeds();
 void MasterPumpWorkerRenkoV3Feeds();
 long MBP_ResolveWorkerVisualChartId(const int symbolIndex, string &outSymbol, ENUM_TIMEFRAMES &outPeriod);
 void MasterHandoffRenkoV3ProducerToWorker(const string baseSym, const string customSym, const long workerChartId);
@@ -1046,6 +1051,7 @@ sinput string DIV_DATA_CUSTOM_TIME = "--- Custom Time Bars ---";
 input int    InpCustomTimeValue = 20; // Custom Bar Duration Value
 input bool   InpCustomTimeUseSeconds = true; // Bar Duration in Seconds (Off = Minutes)
 input int    InpCustomTimeHistoryDays = 5; // Custom-Time History Depth (Days)
+input datetime InpCustomTimeFixedStart = 0; // Custom-Time Fixed Start Date (0 = Use Days Back)
 input string InpCustomTimeSuffix = "CT"; // Custom-Time Symbol Suffix
 input group "14B. Renko Settings"
 input ENUM_MBP_RENKO_V3_SIZE InpRenkoV3Sizing = MBP_RENKO_V3_ATR_PERCENT; // Brick Size Mode (% ATR / Points / Pips)
@@ -1081,6 +1087,7 @@ string MBP_RenkoV3CheckpointPath(const string output, const int history_days)
 sinput string DIV_DATA_HEIKEN_ASHI = "--- Heiken Ashi ---";
 input string InpHeikenAshiSuffix = "HA"; // Heiken Ashi Custom Symbol Suffix
 input int    InpHeikenAshiHistoryDays = 5; // Heiken Ashi History Depth (Days)
+input datetime InpHeikenAshiFixedStart = 0; // Heiken Ashi Fixed Start Date (0 = Use Days Back)
 
 
 // ============================================================================
@@ -3688,7 +3695,9 @@ string MBP_BuildWorkerAssignmentSignature(const string primarySymbol,
 {
    string modeExtra = "";
    if(MBP_EffectiveDataMode() == MBP_DATA_CUSTOM_TIME)
-      modeExtra = "|" + IntegerToString(InpCustomTimeValue) + "|" + IntegerToString((int)InpCustomTimeUseSeconds);
+      modeExtra = "|" + IntegerToString(InpCustomTimeValue) + "|" + IntegerToString((int)InpCustomTimeUseSeconds) + "|" + IntegerToString((long)InpCustomTimeFixedStart);
+   else if(MBP_EffectiveDataMode() == MBP_DATA_HEIKEN_ASHI)
+      modeExtra = "|" + IntegerToString((long)InpHeikenAshiFixedStart);
    return MBP_SanitizeRuntimeToken(primarySymbol) + "|" +
           MBP_SanitizeRuntimeToken(chartSymbol) + "|" +
           MBP_SanitizeRuntimeToken(symbolsCsv) + "|" +
@@ -4885,7 +4894,9 @@ string MasterBuildWorkerTemplateSignature()
           IntegerToString(InpCustomTimeValue) + "|" +
           IntegerToString((int)InpCustomTimeUseSeconds) + "|" +
           IntegerToString(InpCustomTimeHistoryDays) + "|" +
+          IntegerToString((long)InpCustomTimeFixedStart) + "|" +
           IntegerToString(InpHeikenAshiHistoryDays) + "|" +
+          IntegerToString((long)InpHeikenAshiFixedStart) + "|" +
           renkoSettings + "|" +
           IntegerToString((int)InpPrimaryComputeBackend) + "|" +
           ManualSymbols + "|" +
@@ -5267,33 +5278,13 @@ void MasterEnsureRuntimeWorkers()
       }
       else if(MBP_IsSyntheticDataMode(workerDataMode) && workerDataMode != MBP_DATA_RENKO_V3 && !externalAnalysisFeed)
       {
-         bool customReady = (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM);
-         if(!customReady)
+         // Create and select the custom analysis symbol only (<1ms; no history
+         // seed dumped on the Coordinator). The Worker attached to this custom
+         // chart builds and pumps its own synthetic feed on its thread.
+         if(!Worker_EnsureSyntheticCustomSymbolOnly(baseSymbol, workerChartSymbol, workerDataMode))
          {
-            ResetLastError();
-            if(!CustomSymbolCreate(workerChartSymbol, MBP_TerminalCustomSymbolGroup(), baseSymbol))
-            {
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(), " Worker synthetic symbol create failed for ", workerChartSymbol, " Error=", _LastError);
-               G_WorkerSlots[i].lastLaunchAttemptMs = nowMs;
-               continue;
-            }
-         }
-
-         if(!MBP_OwnsCustomSymbol(workerChartSymbol)) continue;
-         CustomSymbolSetInteger(workerChartSymbol, SYMBOL_DIGITS, (int)SymbolInfoInteger(baseSymbol, SYMBOL_DIGITS));
-         CustomSymbolSetDouble(workerChartSymbol, SYMBOL_POINT, SymbolInfoDouble(baseSymbol, SYMBOL_POINT));
-         CustomSymbolSetDouble(workerChartSymbol, SYMBOL_TRADE_TICK_SIZE, SymbolInfoDouble(baseSymbol, SYMBOL_TRADE_TICK_SIZE));
-
-         // Ensure the synthetic symbol has seed history before ChartOpen
-         // so MT5 can open the chart and apply the template without failing/stalling
-         if(Bars(workerChartSymbol, PERIOD_M1) == 0)
-         {
-            MqlRates seedRates[];
-            int seedCount = CopyRates(baseSymbol, PERIOD_M1, 0, 100, seedRates);
-            if(seedCount > 0)
-            {
-               CustomRatesUpdate(workerChartSymbol, seedRates, seedCount);
-            }
+            G_WorkerSlots[i].lastLaunchAttemptMs = nowMs;
+            continue;
          }
       }
 
@@ -7645,13 +7636,16 @@ int Master_OnInit()
          EffectiveMasterRisk = InpMasterRisk;
       }
 
-      Worker_InitRenkoV3StandbyFactories();
+      Worker_InitSyntheticStandbyFactories();
       ShadowMaster_PollConfigUpdates(true);
       G_WorkerBootstrapCompleted = true;
       G_InitInProgress = false;
       MasterPublishWorkerHeartbeatState("RUNNING", true);
-      int workerTimerMs = (MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-                          ? (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
+      const ENUM_MBP_DATA_MODE workerDataMode = MBP_EffectiveDataMode();
+      int workerTimerMs = MBP_IsSyntheticDataMode(workerDataMode)
+                          ? ((workerDataMode == MBP_DATA_RENKO_V3)
+                             ? (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
+                             : (int)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50))))
                           : 125;
       EventSetMillisecondTimer(workerTimerMs);
       Comment("");
@@ -7846,10 +7840,12 @@ int Master_OnInit()
        MasterPublishBridgeState(true);
     int timerIntervalMs = IsParallelCoordinatorMode() ? 200 : 125;
     if(!IsParallelCoordinatorMode() && !IsParallelWorkerMode() &&
-       MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+       MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
     {
-       const int renkoCadenceMs = (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs));
-       timerIntervalMs = (int)MathMin(timerIntervalMs, renkoCadenceMs);
+       const int synCadenceMs = (MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+                                ? (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
+                                : (int)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50)));
+       timerIntervalMs = (int)MathMin(timerIntervalMs, synCadenceMs);
     }
     EventSetMillisecondTimer(timerIntervalMs);
    Comment("");
@@ -7861,13 +7857,155 @@ int Master_OnInit()
 void Master_OnDeinit(const int reason)
   {
     ulong deinitStartMs = GetTickCount64();
+    const long myChartId = ChartID();
+    const bool isCoordShutdown = IsParallelCoordinatorMode() &&
+                                 !MBP_ShouldMarkWorkerReloadingOnDeinit(reason);
+
+    // Coordinator MUST close all worker charts FIRST before tearing down its
+    // own analysis engine, dashboard, SQLite bridge, or objects.
+    // Coordinator's own chart window (myChartId) MUST remain open.
+    if(isCoordShutdown)
+    {
+       if(G_RuntimeCoordinatorKey != "")
+          GlobalVariableSet(MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey), (double)GetTickCount64());
+       MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
+
+       long workerCharts[];
+       ArrayResize(workerCharts, 0);
+
+       // 1. Collect every tracked worker chart from G_WorkerSlots[]
+       for(int s = 0; s < ArraySize(G_WorkerSlots); s++)
+       {
+          long slotChartId = G_WorkerSlots[s].chartId;
+          if(slotChartId <= 0 || slotChartId == myChartId)
+             continue;
+          bool exists = false;
+          for(int k = 0; k < ArraySize(workerCharts); k++)
+          {
+             if(workerCharts[k] == slotChartId)
+             {
+                exists = true;
+                break;
+             }
+          }
+          if(!exists)
+          {
+             int n = ArraySize(workerCharts);
+             ArrayResize(workerCharts, n + 1);
+             workerCharts[n] = slotChartId;
+          }
+       }
+
+       // 2. Scan all open charts whose assignment matches coordinator key or chart id
+       long scanChartId = ChartFirst();
+       while(scanChartId >= 0)
+       {
+          long nextChartId = ChartNext(scanChartId);
+          if(scanChartId > 0 && scanChartId != myChartId)
+          {
+             string assignedSymbol = "";
+             string assignedSymbolsCsv = "";
+             string assignedChartSymbol = "";
+             string assignedCoordinatorKey = "";
+             long assignedCoordinatorChartId = 0;
+             string assignedSignature = "";
+             datetime assignedAt = 0;
+             if(MBP_ReadWorkerAssignment(scanChartId,
+                                         assignedSymbol,
+                                         assignedSymbolsCsv,
+                                         assignedChartSymbol,
+                                         assignedCoordinatorKey,
+                                         assignedCoordinatorChartId,
+                                         assignedSignature,
+                                         assignedAt))
+             {
+                bool keyMatches = (G_RuntimeCoordinatorKey != "" &&
+                                   MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey));
+                bool chartMatches = (assignedCoordinatorChartId > 0 && assignedCoordinatorChartId == myChartId);
+                if(keyMatches || chartMatches)
+                {
+                   bool exists = false;
+                   for(int k = 0; k < ArraySize(workerCharts); k++)
+                   {
+                      if(workerCharts[k] == scanChartId)
+                      {
+                         exists = true;
+                         break;
+                      }
+                   }
+                   if(!exists)
+                   {
+                      int n = ArraySize(workerCharts);
+                      ArrayResize(workerCharts, n + 1);
+                      workerCharts[n] = scanChartId;
+                   }
+                }
+             }
+          }
+          scanChartId = nextChartId;
+       }
+
+       // 3. Delete assignment/launch markers and call ChartClose directly on every worker
+       int totalWorkers = ArraySize(workerCharts);
+       for(int w = 0; w < totalWorkers; w++)
+       {
+          long workerChartId = workerCharts[w];
+          if(workerChartId <= 0 || workerChartId == myChartId)
+             continue;
+          string assignmentFile = MBP_WorkerAssignmentFile(workerChartId);
+          if(FileIsExist(assignmentFile, FILE_COMMON))
+             FileDelete(assignmentFile, FILE_COMMON);
+          MBP_ClearWorkerLaunchMarker(workerChartId);
+          ResetLastError();
+          ChartClose(workerChartId);
+       }
+
+       // 4. Bounded verification wait loop (up to 1500ms in 25ms slices, 1 retry at 500ms)
+       int closedCount = 0;
+       if(totalWorkers > 0)
+       {
+          bool retriedClose = false;
+          while(true)
+          {
+             int aliveCount = 0;
+             ulong elapsedMs = GetTickCount64() - deinitStartMs;
+             bool doRetry = (!retriedClose && elapsedMs >= 500);
+             for(int w = 0; w < totalWorkers; w++)
+             {
+                long workerChartId = workerCharts[w];
+                if(workerChartId <= 0 || workerChartId == myChartId)
+                   continue;
+                if(MBP_IsChartAlive(workerChartId))
+                {
+                   aliveCount++;
+                   if(doRetry)
+                   {
+                      ResetLastError();
+                      ChartClose(workerChartId);
+                   }
+                }
+             }
+             if(doRetry)
+                retriedClose = true;
+             closedCount = totalWorkers - aliveCount;
+             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 1500)
+                break;
+             Sleep(25);
+          }
+       }
+
+       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+          PrintFormat("%s Coordinator closed %d/%d worker chart(s) before completing deinit; leaving coordinator chart %I64d open.",
+                      EmojiBrain(), closedCount, totalWorkers, myChartId);
+    }
+
     const bool closeWorkerChartOnDeinit =
        IsParallelWorkerMode() &&
        !MBP_ShouldMarkWorkerReloadingOnDeinit(reason) &&
        reason != REASON_CHARTCLOSE &&
        reason != REASON_CLOSE &&
-       (G_WorkerDetachingForShutdown || MBP_IsCoordinatorShutdownActiveForWorker()) &&
-       ChartID() != G_RuntimeAssignedCoordinatorChartId;
+       ChartID() != G_RuntimeAssignedCoordinatorChartId &&
+       ChartID() != G_MasterHostChartID;
     G_CoordinatorReloading = (IsParallelCoordinatorMode() &&
                               MBP_ShouldMarkWorkerReloadingOnDeinit(reason));
     ShutdownMasterAnalysisEngine();
@@ -8006,67 +8144,6 @@ void Master_OnDeinit(const int reason)
    if(IsParallelCoordinatorMode())
    {
       MBP_PurgeWorkerLaunchMarkers();
-
-      // Skip chart-cleanup on hot reloads so we don't tear the system down
-      // for a recompile/template reapply that will return immediately.
-      if(!MBP_ShouldMarkWorkerReloadingOnDeinit(reason))
-      {
-         // Publish fast shutdown signal so every worker removes itself and closes
-         // its own chart in parallel on its own thread (avoids MT5 3s OnDeinit limit).
-         if(G_RuntimeCoordinatorKey != "")
-            GlobalVariableSet(MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey), (double)GetTickCount64());
-         MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
-
-         int signaledWorkers = 0;
-         long chartId = ChartFirst();
-         while(chartId >= 0)
-         {
-            long nextChartId = ChartNext(chartId);
-            if(chartId != ChartID())
-            {
-               string assignedSymbol = "";
-               string assignedSymbolsCsv = "";
-               string assignedChartSymbol = "";
-               string assignedCoordinatorKey = "";
-               long assignedCoordinatorChartId = 0;
-               string assignedSignature = "";
-               datetime assignedAt = 0;
-               if(MBP_ReadWorkerAssignment(chartId,
-                                           assignedSymbol,
-                                           assignedSymbolsCsv,
-                                           assignedChartSymbol,
-                                           assignedCoordinatorKey,
-                                           assignedCoordinatorChartId,
-                                           assignedSignature,
-                                           assignedAt) &&
-                  MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey))
-               {
-                  if(MBP_ChartHasOwnExpertAttached(chartId))
-                  {
-                     signaledWorkers++;
-                  }
-                  else if(GetTickCount64() - deinitStartMs < 400)
-                  {
-                     ResetLastError();
-                     if(ChartClose(chartId) || _LastError == 4102)
-                     {
-                        string assignmentFile = MBP_WorkerAssignmentFile(chartId);
-                        if(FileIsExist(assignmentFile, FILE_COMMON))
-                           FileDelete(assignmentFile, FILE_COMMON);
-                        MBP_ClearWorkerLaunchMarker(chartId);
-                        if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-                           Print(EmojiBrain(), " Coordinator closed idle worker chart ", chartId, ".");
-                     }
-                  }
-               }
-            }
-            chartId = nextChartId;
-         }
-
-         if(signaledWorkers > 0 && MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-            PrintFormat("%s Signaled %d active worker(s) to remove themselves and close their charts.",
-                        EmojiBrain(), signaledWorkers);
-      }
    }
 
 // 2. Remove timer
@@ -8085,7 +8162,7 @@ void Master_OnDeinit(const int reason)
 // Final safety redraw
    ChartRedraw(0);
 
-   if(closeWorkerChartOnDeinit)
+   if(closeWorkerChartOnDeinit && !IsParallelCoordinatorMode())
    {
       ResetLastError();
       if(ChartClose(ChartID()))
@@ -8604,8 +8681,8 @@ void Master_OnTimer()
    }
    MasterPublishCoordinatorAliveHeartbeatFast();
    G_Coordinator.ProcessCycle();
-   if(!IsParallelWorkerMode() && MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-      MasterPumpRenkoV3LiveFeeds();
+   if(!IsParallelWorkerMode() && MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+      MasterPumpSyntheticLiveFeeds();
 }
 
 void MasterCheckDailyEquityRollover()
@@ -9100,12 +9177,15 @@ void Master_OnTick()
       IsPaused = coordPaused;
    }
 
-   if(MBP_EffectiveDataMode() != MBP_DATA_RENKO_V3 &&
+   if(!MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()) &&
       MBP_WorkerTradingPausedForCustomChartBuild())
    {
       MasterPublishWorkerHeartbeatState("BUILDING_CUSTOM_CHART", false);
       return;
    }
+
+   if(IsParallelWorkerMode() && MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+      MasterPumpWorkerSyntheticLiveTick();
 
    ulong tickStartMs = GetTickCount();
    bool uiPanelActive = (ShowManualSection || ShowTradeList || Panel_IsModifying ||
@@ -11093,11 +11173,11 @@ void OnTimer()
    // maintenance. MT5 queues timer work per EA, so the live feed gets first use
    // of each timer slice after any previous callback completes.
    if(!uiUrgent && !IsSlaveModeSelected() && !IsParallelWorkerMode() &&
-      MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-      MasterPumpRenkoV3LiveFeeds();
+      MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+      MasterPumpSyntheticLiveFeeds();
    else if(!uiUrgent && !IsSlaveModeSelected() && IsParallelWorkerMode() &&
-           MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-      MasterPumpWorkerRenkoV3Feeds();
+           MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+      MasterPumpWorkerSyntheticFeeds();
    static ulong lastLeaseHeartbeatMs = 0;
    ulong leaseNowMs = GetTickCount64();
    if(!uiUrgent && !crossUiBusy && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&

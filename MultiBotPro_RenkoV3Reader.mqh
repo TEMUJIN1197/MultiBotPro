@@ -22,12 +22,17 @@ private:
    int m_ordinal;
    bool m_pending_minute;
    int m_consecutive_tick_errors;
+   string m_last_wait_reason;
+   int m_minute_empty_retries;
 
 public:
    CRenkoV3Reader() : m_next_minute(0), m_next_tick(0), m_end_minute(0),
                       m_end_tick(0), m_index(0), m_count(0), m_ordinal_time(0),
                       m_ordinal(0), m_pending_minute(false),
-                      m_consecutive_tick_errors(0) {}
+                      m_consecutive_tick_errors(0),
+                      m_last_wait_reason(""), m_minute_empty_retries(0) {}
+
+   string LastWaitReason() const { return m_last_wait_reason; }
 
    void Start(const datetime history_start, const long tick_start)
    {
@@ -39,6 +44,8 @@ public:
       m_ordinal = 0;
       m_pending_minute = false;
       m_consecutive_tick_errors = 0;
+      m_last_wait_reason = "";
+      m_minute_empty_retries = 0;
    }
 
    void AdvanceLiveCursor(const long tick_msc)
@@ -55,45 +62,100 @@ public:
                     CRenkoV3Feed &feed, CRenkoV3Sizing &sizing)
    {
       if(m_next_minute > last_closed)
+      {
+         m_last_wait_reason = "";
          return true;
+      }
+      SymbolSelect(symbol, true);
       if(!m_pending_minute)
       {
          m_end_minute = (datetime)MathMin(last_closed, m_next_minute + 1439 * 60);
+         ResetLastError();
          m_count = CopyRates(symbol, PERIOD_M1, m_next_minute, m_end_minute, m_minutes);
-         if(m_count <= 0 && !SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SYNCHRONIZED))
-            return false;
-         if(m_count < 0)
+         const int err = GetLastError();
+         if(m_count <= 0)
          {
-            // CopyRates can report failure for an empty requested interval.
-            // Skip it only when synchronized series data proves there is
-            // no bar between the window boundaries.
-            const int nearest = iBarShift(symbol, PERIOD_M1, m_end_minute, false);
-            const datetime nearest_time = nearest >= 0 ? iTime(symbol, PERIOD_M1, nearest) : 0;
-            const datetime first = (datetime)SeriesInfoInteger(symbol, PERIOD_M1, SERIES_FIRSTDATE);
-            if(!(nearest_time > 0 && nearest_time < m_next_minute) &&
-               !(first > 0 && first > m_end_minute))
-               return false;
-            m_count = 0;
+            const bool synced = (bool)SeriesInfoInteger(symbol, PERIOD_M1, SERIES_SYNCHRONIZED);
+            // Skip weekend/holiday empty M1 windows (e.g., Sat/Sun on forex
+            // while last_closed is later) so warmup never deadlocks.
+            if(m_count == 0 && (err == 0 || err == 4401) && m_end_minute < last_closed &&
+               (synced || ++m_minute_empty_retries >= 10))
+            {
+               m_next_minute = m_end_minute + 60;
+               m_minute_empty_retries = 0;
+               m_pending_minute = false;
+               m_last_wait_reason = "";
+               return m_next_minute > last_closed;
+            }
+            if(m_count < 0 && synced)
+            {
+               // CopyRates can report failure for an empty requested interval.
+               // Skip it only when synchronized series data proves there is
+               // no bar between the window boundaries.
+               const int nearest = iBarShift(symbol, PERIOD_M1, m_end_minute, false);
+               const datetime nearest_time = nearest >= 0 ? iTime(symbol, PERIOD_M1, nearest) : 0;
+               const datetime first = (datetime)SeriesInfoInteger(symbol, PERIOD_M1, SERIES_FIRSTDATE);
+               if((nearest_time > 0 && nearest_time < m_next_minute) ||
+                  (first > 0 && first > m_end_minute))
+               {
+                  m_next_minute = m_end_minute + 60;
+                  m_minute_empty_retries = 0;
+                  m_pending_minute = false;
+                  m_last_wait_reason = "";
+                  return m_next_minute > last_closed;
+               }
+            }
+            if(m_count == 0 && (err == 0 || err == 4401) && m_end_minute >= last_closed && synced)
+            {
+               m_next_minute = m_end_minute + 60;
+               m_minute_empty_retries = 0;
+               m_pending_minute = false;
+               m_last_wait_reason = "";
+               return true;
+            }
+            MqlRates probe[];
+            CopyRates(symbol, PERIOD_M1, 0, 100, probe);
+            m_last_wait_reason = "waiting for M1 history sync (" + symbol + ")";
+            return false;
          }
+         m_minute_empty_retries = 0;
          m_index = 0;
          if(ArrayResize(m_minute_sizes, m_count) != m_count)
+         {
+            m_last_wait_reason = "failed to resize M1 sizing buffer (" + symbol + ")";
             return false;
+         }
          m_pending_minute = true;
       }
       const ulong deadline = GetMicrosecondCount() + 40000;
       for(int steps = 0; m_index < m_count && steps < 1440; ++steps)
       {
          if(steps > 0 && steps % 32 == 0 && GetMicrosecondCount() >= deadline)
+         {
+            m_last_wait_reason = "";
             return false;
+         }
          m_minute_sizes[m_index] = sizing.SizeAt(m_minutes[m_index].time);
          if(m_minute_sizes[m_index] <= 0)
+         {
+            m_last_wait_reason = "waiting for ATR brick sizing (" +
+                                 EnumToString(sizing.Timeframe()) + ": " +
+                                 sizing.LastReason() + ")";
             return false;
+         }
          ++m_index;
       }
       if(m_index < m_count)
+      {
+         m_last_wait_reason = "";
          return false;
+      }
       if(m_count > 0 && !feed.PushClosedMinuteBatch(m_minutes, m_minute_sizes, 0, m_count))
+      {
+         m_last_wait_reason = "waiting to push M1 brick batch (" + symbol + ")";
          return false;
+      }
+      m_last_wait_reason = "";
       m_pending_minute = false;
       m_next_minute = m_end_minute + 60;
       return m_next_minute > last_closed;
@@ -112,6 +174,7 @@ public:
             if(m_next_tick > through_msc)
             {
                m_consecutive_tick_errors = 0;
+               m_last_wait_reason = "";
                return true;
             }
             m_end_tick = (long)MathMin(through_msc, m_next_tick + window_msc - 1);
@@ -122,6 +185,7 @@ public:
             if(m_count > 0 && err == 0)
             {
                m_consecutive_tick_errors = 0;
+               m_last_wait_reason = "";
                m_index = 0;
                m_ordinal_time = 0;
                m_ordinal = 0;
@@ -130,6 +194,7 @@ public:
             if(m_count == 0 && (err == 0 || err == 4401))
             {
                m_consecutive_tick_errors = 0;
+               m_last_wait_reason = "";
                m_index = 0;
                if(m_end_tick >= through_msc)
                {
@@ -145,12 +210,15 @@ public:
             m_consecutive_tick_errors++;
             m_count = 0;
             m_index = 0;
+            m_last_wait_reason = "waiting for tick history sync (" + symbol +
+                                 ", err=" + IntegerToString(err) + ")";
             if(m_consecutive_tick_errors >= 40)
             {
                m_consecutive_tick_errors = 0;
                if(m_end_tick >= through_msc)
                {
                   m_next_tick = through_msc;
+                  m_last_wait_reason = "";
                   return true;
                }
                m_next_tick = m_end_tick + 1;
@@ -172,11 +240,20 @@ public:
          m_tick_ordinals[i] = ordinal;
          m_tick_sizes[i] = sizing.SizeAt(tick.time);
          if(m_tick_sizes[i] <= 0)
+         {
+            m_last_wait_reason = "waiting for ATR brick sizing (" +
+                                 EnumToString(sizing.Timeframe()) + ": " +
+                                 sizing.LastReason() + ")";
             return false;
+         }
       }
       if(!feed.PushRecordedTickBatch(m_ticks, m_tick_ordinals, m_tick_sizes,
                                      m_index, batch_count))
+      {
+         m_last_wait_reason = "waiting to push tick brick batch (" + symbol + ")";
          return false;
+      }
+      m_last_wait_reason = "";
       m_ordinal_time = ordinal_time;
       m_ordinal = ordinal;
       m_index += batch_count;
