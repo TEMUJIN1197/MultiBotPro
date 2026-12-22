@@ -352,7 +352,13 @@ public:
       return false;
    }
 
-   bool IsHistoryPending() { return m_chartType == MBP_CHART_RENKO_V3 && !HasUsableHistory(); }
+   bool IsHistoryPending()
+   {
+      if(m_chartType == MBP_CHART_RENKO_V3) return !HasUsableHistory();
+      if(m_chartType == MBP_CHART_HEIKEN_ASHI) return m_heikenAshi.IsHistoryPending();
+      if(m_chartType == MBP_CHART_CUSTOM_TIME) return m_customTime.IsHistoryPending();
+      return false;
+   }
 
    void ProcessTick(const MqlTick &tick)
    {

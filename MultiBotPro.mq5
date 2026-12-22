@@ -363,8 +363,9 @@ bool   G_WorkerConfigSignatureMismatch = false;
 string G_RuntimeAssignedSymbols[];
 
 #define MBP_WORKER_LAUNCH_GRACE_SEC      600
-#define MBP_WORKER_TEMPLATE_RETRY_MS     300000
-#define MBP_WORKER_CHART_OPEN_COOLDOWN_MS 300000
+#define MBP_WORKER_NO_EA_GRACE_SEC       20
+#define MBP_WORKER_TEMPLATE_RETRY_MS     30000
+#define MBP_WORKER_CHART_OPEN_COOLDOWN_MS 30000
 #define MBP_WORKER_ENSURE_INTERVAL_MS    2500
 #define MBP_WORKER_READY_STALE_SEC       30
 #define MBP_WORKER_GRACE_STALE_SEC       900
@@ -4142,6 +4143,17 @@ bool MBP_IsWorkerAssignmentInLaunchGrace(const datetime assignedAt,
            (nowMs - launchAttemptMs) <= MBP_WORKER_TEMPLATE_RETRY_MS);
 }
 
+bool MBP_IsWorkerNoEaInGrace(const datetime assignedAt, const ulong launchAttemptMs)
+{
+   datetime nowServer = MBP_RuntimeServerNow();
+   if(assignedAt > 0 && nowServer > 0 && nowServer >= assignedAt &&
+      (nowServer - assignedAt) <= MBP_WORKER_NO_EA_GRACE_SEC)
+      return true;
+   ulong nowMs = GetTickCount();
+   return (launchAttemptMs > 0 && nowMs >= launchAttemptMs &&
+           (nowMs - launchAttemptMs) <= (ulong)(MBP_WORKER_NO_EA_GRACE_SEC * 1000));
+}
+
 void MBP_RefreshWorkerAssignment()
 {
    if(!IsParallelWorkerMode())
@@ -5636,9 +5648,12 @@ void MasterEnsureRuntimeWorkers()
          bool targetInLaunchGrace = targetHadAssignment &&
                                     MBP_IsWorkerAssignmentInLaunchGrace(targetAssignedAt,
                                                                         G_WorkerSlots[i].lastLaunchAttemptMs);
+         bool targetNoEaInGrace = targetHadAssignment &&
+                                  MBP_IsWorkerNoEaInGrace(targetAssignedAt,
+                                                          G_WorkerSlots[i].lastLaunchAttemptMs);
          bool hasOwnEaOnTarget = MBP_ChartHasOwnExpertAttached(targetChartId);
 
-         if(!hasOwnEaOnTarget && !targetInLaunchGrace)
+         if(!hasOwnEaOnTarget && !targetNoEaInGrace)
          {
             if(workerChartSymbol != baseSymbol &&
                (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM) &&

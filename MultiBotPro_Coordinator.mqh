@@ -103,6 +103,24 @@ public:
       // bridge, and housekeeping work can lengthen the live quote interval.
       ProcessSyntheticPump(timerNowMs, coordinatorMode);
 
+      // Manage coordinator worker spawning/reconciliation BEFORE P4 dashboard visuals,
+      // with a guaranteed 2.5s floor so GOV:RED or slow redraws cannot starve new symbols/mode switches.
+      uint coordFloorMs = 2500;
+      uint coordCadenceMs = MathMin(coordFloorMs, MBP_Gov_ScaleIntervalMs(2000, MBP_PRIO_P3_IPC_SYNC));
+      bool coordFloorDue = (coordinatorMode &&
+                            (m_lastCoordinatorManageMs == 0 || timerNowMs < m_lastCoordinatorManageMs ||
+                             (timerNowMs - m_lastCoordinatorManageMs) >= coordFloorMs));
+      if(coordinatorMode &&
+         (coordFloorDue ||
+          (MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
+           ShouldRun(m_lastCoordinatorManageMs, timerNowMs, coordCadenceMs))))
+      {
+         m_lastCoordinatorManageMs = timerNowMs;
+         ulong s0 = GetTickCount64();
+         ManageCoordinatorMode();
+         dWorkers = GetTickCount64() - s0;
+      }
+
       bool uiPriority = MasterIsUiPriorityWindowActive();
 
       // Dashboard UI management (P4 Visuals: scaled by Governor, with guaranteed 2s floor on Master/Coordinator)
@@ -159,16 +177,6 @@ public:
          ulong s0 = GetTickCount64();
          SyncAccountState();
          dSync = GetTickCount64() - s0;
-      }
-
-      // Manage coordinator-specific logic (P3).
-      uint coordCadenceMs = MBP_Gov_ScaleIntervalMs(2000, MBP_PRIO_P3_IPC_SYNC);
-      if(coordinatorMode && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
-         ShouldRun(m_lastCoordinatorManageMs, timerNowMs, coordCadenceMs))
-      {
-         ulong s0 = GetTickCount64();
-         ManageCoordinatorMode();
-         dWorkers = GetTickCount64() - s0;
       }
 
       // Bridge processing (P3 IPC sync, respects InpV3_HeartbeatIntervalMs with guaranteed floor so Slave equity/PnL stays fresh under GOV:RED).

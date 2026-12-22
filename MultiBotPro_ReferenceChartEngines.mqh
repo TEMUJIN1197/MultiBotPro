@@ -36,6 +36,9 @@ protected:
    SMBPCustomBar             m_pending[];
    SMBPCustomBar             m_live;
    bool                      m_hasLive;
+   bool                      m_historyBuilt;
+   int                       m_historyRetries;
+   ulong                     m_lastHistoryTryMs;
 
 public:
    CReferenceChartEngine() : m_sourceSymbol(""), m_chartId(0),
@@ -44,7 +47,8 @@ public:
       m_point(0.0), m_tickSize(0.0), m_prevHAOpen(0.0),
       m_prevHAClose(0.0), m_rawHAOpen(0.0), m_rawHAHigh(0.0),
       m_rawHALow(0.0), m_rawHAClose(0.0), m_rawHAVolume(0),
-      m_rawHATime(0), m_lastClosedTime(0), m_liveInterval(0), m_liveBucket(0), m_hasLive(false)
+      m_rawHATime(0), m_lastClosedTime(0), m_liveInterval(0), m_liveBucket(0), m_hasLive(false),
+      m_historyBuilt(false), m_historyRetries(0), m_lastHistoryTryMs(0)
    {
       ArrayFree(m_closed);
       ArrayFree(m_pending);
@@ -67,6 +71,8 @@ public:
       m_point = MBP_GetSymbolPointSize(source);
       m_tickSize = SymbolInfoDouble(source, SYMBOL_TRADE_TICK_SIZE);
       if(m_tickSize <= 0.0) m_tickSize = m_point;
+      m_historyRetries = 0;
+      m_lastHistoryTryMs = 0;
       ResetBuildState();
    }
 
@@ -76,27 +82,75 @@ public:
       return BuildHistory(m_historyDays);
    }
 
-   bool IsHistoryPending() const { return false; }
+   bool IsHistoryPending() const { return !m_historyBuilt; }
 
    bool BuildHistory(const int daysBack = 0)
    {
       int days = (daysBack > 0 ? daysBack : m_historyDays);
       datetime endTime = TimeCurrent();
       datetime startTime = endTime - (datetime)days * 86400;
+      m_lastHistoryTryMs = GetTickCount64();
       ResetBuildState();
 
       if(m_engine == MBP_REF_CUSTOM_TIME && m_secondsPerBar < 60)
       {
+         long maxSubMinSpan = (long)MathMax(3600, m_secondsPerBar * 1500);
+         long spanSec = MathMin((long)days * 86400, maxSubMinSpan);
+         datetime tickStartTime = endTime - (datetime)spanSec;
          MqlTick ticks[];
          int copiedTicks = CopyTicksRange(m_sourceSymbol, ticks, COPY_TICKS_ALL,
-                                          (ulong)startTime * 1000,
+                                          (ulong)tickStartTime * 1000,
                                           (ulong)endTime * 1000);
          if(copiedTicks <= 0)
          {
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
-               Print("[ChartEngine] tick history unavailable for custom-time source ",
-                     m_sourceSymbol, " error=", GetLastError());
-            return false;
+            m_historyRetries++;
+            if(m_historyRetries < 3)
+            {
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                  Print("[ChartEngine] tick history syncing for ", m_sourceSymbol,
+                        " (attempt ", m_historyRetries, "/3, err=", GetLastError(), "); will retry.");
+               return false;
+            }
+            MqlRates fallbackRates[];
+            ArraySetAsSeries(fallbackRates, false);
+            int copiedFallback = CopyRates(m_sourceSymbol, PERIOD_M1, tickStartTime, endTime, fallbackRates);
+            if(copiedFallback <= 0)
+            {
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                  Print("[ChartEngine] fallback M1 history unavailable for custom-time source ",
+                        m_sourceSymbol, " error=", GetLastError());
+               return false;
+            }
+            datetime nowMin = endTime - (endTime % 60);
+            for(int i = 0; i < copiedFallback; i++)
+            {
+               const MqlRates bar = fallbackRates[i];
+               datetime slot = nowMin - (datetime)(copiedFallback - 1 - i) * 60;
+               if(i < copiedFallback - 1)
+               {
+                  SMBPCustomBar cb;
+                  cb.time = slot;
+                  cb.open = bar.open;
+                  cb.high = bar.high;
+                  cb.low = bar.low;
+                  cb.close = bar.close;
+                  cb.tick_volume = MathMax(1, bar.tick_volume);
+                  PushClosed(cb);
+               }
+               else
+               {
+                  m_liveBucket = bar.time - (bar.time % MathMax(1, m_secondsPerBar));
+                  m_liveInterval = slot;
+                  SetLive(slot, bar.open, bar.high, bar.low, bar.close, MathMax(1, bar.tick_volume));
+               }
+            }
+            bool fbOk = PublishFullHistory();
+            if(fbOk)
+            {
+               m_historyBuilt = true;
+               m_historyRetries = 0;
+            }
+            return fbOk;
          }
          for(int i = 0; i < copiedTicks; i++)
             ProcessTickInternal(ticks[i], false);
@@ -115,7 +169,13 @@ public:
                m_liveInterval = nowMin;
             }
          }
-         return PublishFullHistory();
+         bool ok = PublishFullHistory();
+         if(ok)
+         {
+            m_historyBuilt = true;
+            m_historyRetries = 0;
+         }
+         return ok;
       }
 
       if(m_engine == MBP_REF_CUSTOM_TIME)
@@ -125,9 +185,11 @@ public:
          int copied = CopyRates(m_sourceSymbol, PERIOD_M1, startTime, endTime, sourceRates);
          if(copied <= 0)
          {
+            m_historyRetries++;
             if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
                Print("[ChartEngine] source history unavailable for ", m_sourceSymbol,
-                     " timeframe=PERIOD_M1 error=", GetLastError());
+                     " timeframe=PERIOD_M1 attempt=", m_historyRetries,
+                     " error=", GetLastError(), "; will retry.");
             return false;
          }
 
@@ -154,7 +216,13 @@ public:
                        m_live.tick_volume + MathMax(1, bar.tick_volume));
             }
          }
-         return PublishFullHistory();
+         bool ok = PublishFullHistory();
+         if(ok)
+         {
+            m_historyBuilt = true;
+            m_historyRetries = 0;
+         }
+         return ok;
       }
 
       m_haTimeframe = PERIOD_M1;
@@ -163,9 +231,11 @@ public:
       int copied = CopyRates(m_sourceSymbol, PERIOD_M1, startTime, endTime, sourceRates);
       if(copied <= 0)
       {
+         m_historyRetries++;
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
             Print("[ChartEngine] source history unavailable for ", m_sourceSymbol,
-                  " timeframe=PERIOD_M1 error=", GetLastError());
+                  " timeframe=PERIOD_M1 attempt=", m_historyRetries,
+                  " error=", GetLastError(), "; will retry.");
          return false;
       }
 
@@ -184,7 +254,13 @@ public:
          }
          BuildHeikenAshi(bar, completed);
       }
-      return PublishFullHistory();
+      bool ok = PublishFullHistory();
+      if(ok)
+      {
+         m_historyBuilt = true;
+         m_historyRetries = 0;
+      }
+      return ok;
    }
 
    void SetChartID(const long chartId) { m_chartId = chartId; }
@@ -210,6 +286,14 @@ public:
 
    void ProcessTimer(const MqlTick &tick, const bool hasTick)
    {
+      if(!m_historyBuilt)
+      {
+         ulong nowMs = GetTickCount64();
+         if(m_lastHistoryTryMs == 0 || nowMs < m_lastHistoryTryMs || (nowMs - m_lastHistoryTryMs) >= 3000)
+            BuildHistory(m_historyDays);
+         if(!m_historyBuilt)
+            return;
+      }
       if(hasTick) ProcessTick(tick);
       else if(m_hasLive) PublishChanged();
    }
@@ -255,6 +339,7 @@ protected:
       m_liveInterval = 0;
       m_liveBucket = 0;
       m_hasLive = false;
+      m_historyBuilt = false;
    }
 
    double NormalizePrice(const double price) const
