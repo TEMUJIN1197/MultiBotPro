@@ -107,9 +107,9 @@ if ($SkipPythonBuild) {
         & $python -m PyInstaller @extra --clean --noconfirm --onefile --console --name $name --distpath $dist --workpath $work --specpath $spec $source
         if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for $name." }
     }
+    & (Join-Path $dist "ShadowMaster.exe") --check-runtime
+    if ($LASTEXITCODE -ne 0) { throw "Frozen ShadowMaster runtime check failed." }
 }
-& (Join-Path $dist "ShadowMaster.exe") --check-runtime
-if ($LASTEXITCODE -ne 0) { throw "Frozen ShadowMaster runtime check failed." }
 if (Test-Path -LiteralPath $StageRoot) {
     $resolved = (Resolve-Path -LiteralPath $StageRoot).Path
     if ($resolved -ne (Join-Path $PSScriptRoot "PackageStage") -or ((Get-Item -LiteralPath $resolved).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
