@@ -1552,7 +1552,7 @@ void ProcessBridgePendingRequest()
       return;
    }
 
-   int pollMs = (InpV3_HandshakePollMs > 0) ? InpV3_HandshakePollMs : 100;
+   int pollMs = MBP_Speed_HandshakePollMs();
    ulong nowMs = GetTickCount();
    if((nowMs - G_BridgePending.lastExecAttemptMs) < (ulong)MathMax(50, pollMs))
       return;

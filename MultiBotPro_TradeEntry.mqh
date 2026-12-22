@@ -949,7 +949,7 @@ bool CheckSpread(int symbolIndex, const bool forceRefresh=false)
    long nowMs = (long)GetTickCount();
    if(symbolIndex < 200 && !forceRefresh)
      {
-      int intervalMs = (InpV3_SpreadCheckMs > 0) ? InpV3_SpreadCheckMs : 1000;
+      int intervalMs = MBP_Speed_SpreadCheckMs();
       if((nowMs - s_lastSpreadCheckMs[symbolIndex]) < intervalMs)
          return s_lastSpreadPass[symbolIndex];
       s_lastSpreadCheckMs[symbolIndex] = nowMs;

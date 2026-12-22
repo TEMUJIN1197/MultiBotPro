@@ -46,7 +46,7 @@ ENUM_MBP_SLAVE_MASTER_STATE_SOURCE g_SlavePreferredMasterStateSource = MBP_SLAVE
 #define MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER   4
 #define MBP_SLAVE_MAX_TRADE_LINKS              4096
 #define MBP_SLAVE_MAX_ACTIVE_TICKETS           4096
-#define MBP_SLAVE_MIN_TIMER_MS                 100
+#define MBP_SLAVE_MIN_TIMER_MS                 50
 #define MBP_SLAVE_DEFAULT_TIMER_MS             250
 #define MBP_SLAVE_PANEL_REFRESH_MS             250
 #define MBP_FEEDBACK_ACTION_FAIL 1
@@ -442,7 +442,7 @@ int Slave_OnInit()
    g_SlavePanel.SetStatusText(BuildSlavePanelStatusText());
 
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
-   int slaveTimerMs = (Slave_InpHeartbeat > 0) ? Slave_InpHeartbeat : MBP_SLAVE_DEFAULT_TIMER_MS;
+   int slaveTimerMs = MBP_Speed_SlaveTimerMs();
    if(slaveTimerMs < MBP_SLAVE_MIN_TIMER_MS)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(EmojiWarning(), " Slave heartbeat clamped from ", slaveTimerMs,

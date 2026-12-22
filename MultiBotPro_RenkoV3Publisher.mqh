@@ -352,8 +352,7 @@ public:
       if(m_chart_id > 0 && (rateChanged || tickChanged) && !MBP_IsTerminalUiPriorityActive())
       {
          ulong nowMs = GetTickCount64();
-         int p = MBP_Gov_PressureState();
-         ulong redrawMinMs = (p >= MBP_GOV_PRESSURE_RED) ? 1000 : ((p == MBP_GOV_PRESSURE_ORANGE) ? 500 : 250);
+         ulong redrawMinMs = (ulong)MBP_Speed_PreviewRedrawMs();
          if(m_last_preview_redraw_ms == 0 || nowMs < m_last_preview_redraw_ms ||
             (nowMs - m_last_preview_redraw_ms) >= redrawMinMs)
          {

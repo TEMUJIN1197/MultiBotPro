@@ -1360,7 +1360,11 @@ void UpdateDashboard(int dummyIndex)
 
    // Throttle redraws internally if called from multiple sources
    static uint lastDraw = 0;
-   uint redrawThrottleMs = IsWorkerDashboardMode() ? 1000 : ((ShowManualSection || ShowTradeList || Panel_IsModifying) ? 150 : 500);
+   uint redrawThrottleMs = IsWorkerDashboardMode()
+                           ? MBP_Speed_WorkerDashboardMs()
+                           : ((ShowManualSection || ShowTradeList || Panel_IsModifying)
+                              ? (uint)150
+                              : (uint)MathMax(150, (long)(MBP_Speed_DashboardMs() / 2)));
    if(!G_ForceDashboardRefresh && GetTickCount() - lastDraw < redrawThrottleMs) return;
    bool forceDashboardRefresh = G_ForceDashboardRefresh;
    G_ForceDashboardRefresh = false;

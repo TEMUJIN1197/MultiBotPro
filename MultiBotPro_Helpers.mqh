@@ -536,7 +536,7 @@ double GetPositionCommission(ulong pos_id)
    {
       if(g_PosCommCache[c].posId == pos_id)
       {
-         if((nowMs - g_PosCommCache[c].cachedAtMs) < 60000)
+         if((nowMs - g_PosCommCache[c].cachedAtMs) < MBP_Speed_CommissionCacheMs())
             return g_PosCommCache[c].commission;
          break;
       }
@@ -2485,9 +2485,9 @@ void V3_PumpBridgeService()
       schemaReady = V3_EnsureRuntimeSchema(InpV3_SQLitePath);
 
    static ulong lastHbMs = 0;
-   int intervalMs = (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000;
+   uint intervalMs = MBP_Speed_BridgeKeepaliveMs();
    ulong nowMs = GetTickCount();
-   if(nowMs - lastHbMs < (ulong)intervalMs) return;
+   if(nowMs - lastHbMs < intervalMs) return;
    lastHbMs = nowMs;
 
    string primaryCh = MBP_GetPrimaryBridgeChannel();

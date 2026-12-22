@@ -1010,8 +1010,16 @@ int MBP_ShadowLaunchStatus(long thread,bool release);
 #import
 
 //+------------------------------------------------------------------+
+//| Forward Declarations: Unified 7-Gear Speed Profile               |
+//+------------------------------------------------------------------+
+int  MBP_Speed_BaseGear();
+uint MBP_Speed_RedrawMinMs();
+int  MBP_Speed_SlaveTimerMs();
+uint MBP_Speed_HeartbeatBlinkMs();
+
+//+------------------------------------------------------------------+
 //| High-Performance Global Redraw Gatekeeper                        |
-//| Caps UI redraw frequency to ~6.7 FPS (150ms) per chart ID        |
+//| Caps UI redraw frequency per chart ID via InpBotSpeed (1..7)     |
 //+------------------------------------------------------------------+
 inline void RequestChartRedraw(const long chartId = 0, const bool force = false)
 {
@@ -1043,7 +1051,7 @@ inline void RequestChartRedraw(const long chartId = 0, const bool force = false)
       }
    }
    if(!force && s_lastRedrawMs[slot] > 0 && now >= s_lastRedrawMs[slot] &&
-      (now - s_lastRedrawMs[slot]) < 150)
+      (now - s_lastRedrawMs[slot]) < MBP_Speed_RedrawMinMs())
       return;
    s_lastRedrawMs[slot] = now;
    ChartRedraw(chartId);

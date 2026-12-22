@@ -118,8 +118,8 @@ public:
             break;
          }
       }
-      uint coordFloorMs = hasUnreadySlot ? 2500 : 5000;
-      uint coordCadenceMs = MathMin(coordFloorMs, MBP_Gov_ScaleIntervalMs(hasUnreadySlot ? 2000 : 4000, MBP_PRIO_P3_IPC_SYNC));
+      uint coordFloorMs = hasUnreadySlot ? 2500 : MBP_Speed_CoordEnsureSteadyMs();
+      uint coordCadenceMs = MathMin(coordFloorMs, hasUnreadySlot ? (uint)2000 : MBP_Speed_CoordEnsureSteadyMs());
       bool coordFloorDue = (coordinatorMode &&
                             (m_lastCoordinatorManageMs == 0 || timerNowMs < m_lastCoordinatorManageMs ||
                              (timerNowMs - m_lastCoordinatorManageMs) >= coordFloorMs));
@@ -136,12 +136,8 @@ public:
 
       bool uiPriority = MasterIsUiPriorityWindowActive();
 
-      // Dashboard UI management (P4 Visuals: scaled by Governor with bounded floor)
-      int dashPressure = MBP_Gov_PressureState();
-      uint dashFloorMs = (dashPressure >= MBP_GOV_PRESSURE_RED) ? 3000 : ((dashPressure == MBP_GOV_PRESSURE_ORANGE) ? 2000 : 1000);
-      uint dashboardCadenceMs = uiPriority
-                                ? 150
-                                : MathMin(dashFloorMs, MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P4_VISUAL_DIAG));
+      // Dashboard UI management (P4 Visuals: governed by unified InpBotSpeed gear)
+      uint dashboardCadenceMs = uiPriority ? 150 : MBP_Speed_DashboardMs();
       bool runDashboardUi = false;
       if(G_ForceDashboardRefresh)
       {
@@ -172,8 +168,7 @@ public:
       // without starving worker spawning or bridge equity publishing on its floor.
       if(uiInteractionBurst)
       {
-         uint configuredBridgeMsBurst = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
-         uint bridgeFloorMsBurst = MathMax(configuredBridgeMsBurst, (uint)2000);
+         uint bridgeFloorMsBurst = MathMax((uint)2000, MBP_Speed_BridgeKeepaliveMs());
          if(!workerMode && !IsDragging && !G_DashboardDragArmed && !MasterHasPendingTradeControlJob() &&
             (m_lastBridgeProcessMs == 0 || timerNowMs < m_lastBridgeProcessMs ||
              (timerNowMs - m_lastBridgeProcessMs) >= bridgeFloorMsBurst))
@@ -185,7 +180,7 @@ public:
       }
 
       // Sync system state with current account after urgent UI control work (P3).
-      uint syncCadenceMs = MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC);
+      uint syncCadenceMs = MBP_Speed_AccountSyncMs();
       if(MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
          ShouldRun(m_lastAccountSyncMs, timerNowMs, syncCadenceMs))
       {
@@ -194,13 +189,11 @@ public:
          dSync = GetTickCount64() - s0;
       }
 
-      // Bridge processing (P3 IPC sync, respects InpV3_HeartbeatIntervalMs with guaranteed floor so Slave equity/PnL stays fresh under GOV:RED).
-      uint configuredBridgeMs = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
-      uint bridgeFloorMs = MathMax(configuredBridgeMs, (uint)2000);
-      uint bridgeCadenceMs = MathMin(bridgeFloorMs, MBP_Gov_ScaleIntervalMs(configuredBridgeMs, MBP_PRIO_P3_IPC_SYNC));
+      // Bridge processing (P3 IPC sync, respects InpBotSpeed keepalive capped safely inside Slave failsafe).
+      uint bridgeCadenceMs = MBP_Speed_BridgeKeepaliveMs();
       bool bridgeFloorDue = (!workerMode &&
                              (m_lastBridgeProcessMs == 0 || timerNowMs < m_lastBridgeProcessMs ||
-                              (timerNowMs - m_lastBridgeProcessMs) >= bridgeFloorMs));
+                              (timerNowMs - m_lastBridgeProcessMs) >= bridgeCadenceMs));
       if(bridgeFloorDue ||
          (MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
           ShouldRun(m_lastBridgeProcessMs, timerNowMs, bridgeCadenceMs)))
@@ -420,7 +413,7 @@ private:
    void PerformMaintenance(ulong timerNowMs)
    {
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
-      uint bankSaveIntervalMs = 60000;
+      uint bankSaveIntervalMs = MBP_Speed_BankSaveMs();
 
       if(timerNowMs - m_lastBankSaveMs >= bankSaveIntervalMs)
       {
@@ -428,7 +421,7 @@ private:
          m_lastBankSaveMs = timerNowMs;
       }
 
-      uint housekeepingIntervalMs = MBP_Gov_ScaleIntervalMs(uiPriorityActive ? 15000 : 10000, MBP_PRIO_P5_BACKGROUND);
+      uint housekeepingIntervalMs = uiPriorityActive ? MathMax((uint)15000, MBP_Speed_HousekeepingMs()) : MBP_Speed_HousekeepingMs();
       if(m_lastDeferredHousekeepingMs == 0 || timerNowMs < m_lastDeferredHousekeepingMs ||
          (timerNowMs - m_lastDeferredHousekeepingMs) >= housekeepingIntervalMs)
       {
@@ -456,8 +449,7 @@ private:
       }
 
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
-      int configuredPumpMs = InpSyntheticPumpIntervalMs;
-      uint syntheticPumpIntervalMs = (configuredPumpMs <= 0) ? 0 : (uint)configuredPumpMs;
+      uint syntheticPumpIntervalMs = MBP_Speed_SyntheticPumpMs();
       uint effectivePumpIntervalMs = syntheticPumpIntervalMs;
 
       if(uiPriorityActive)

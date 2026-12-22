@@ -19,8 +19,12 @@
 
 #define MBP_GOV_PRESSURE_GREEN   0
 #define MBP_GOV_PRESSURE_YELLOW  1
+#ifndef MBP_GOV_PRESSURE_ORANGE
 #define MBP_GOV_PRESSURE_ORANGE  2
+#endif
+#ifndef MBP_GOV_PRESSURE_RED
 #define MBP_GOV_PRESSURE_RED     3
+#endif
 
 #define MBP_GOV_MODE_AUTO        0
 #define MBP_GOV_MODE_ECO         1
@@ -134,7 +138,7 @@ void MBP_Gov_RefreshTelemetry(const bool force = false)
 {
    ulong nowMs = GetTickCount64();
    if(!force && g_SrgLastTelemetryPollMs > 0 && nowMs >= g_SrgLastTelemetryPollMs &&
-      (nowMs - g_SrgLastTelemetryPollMs) < 500)
+      (nowMs - g_SrgLastTelemetryPollMs) < MBP_Speed_GovTelemetryMs())
       return;
    g_SrgLastTelemetryPollMs = nowMs;
 
@@ -307,7 +311,7 @@ bool MBP_Gov_IsCurrentChartDegraded()
 
    ulong nowMs = GetTickCount64();
    if(g_SrgLastDegradedCheckMs > 0 && nowMs >= g_SrgLastDegradedCheckMs &&
-      (nowMs - g_SrgLastDegradedCheckMs) < 1000)
+      (nowMs - g_SrgLastDegradedCheckMs) < MBP_Speed_GovDegradedMs())
       return g_SrgCurrentChartDegraded;
    g_SrgLastDegradedCheckMs = nowMs;
 
@@ -436,7 +440,7 @@ void MBP_Sched_BeginFrame(const bool isWorker)
    }
 
    MBP_Gov_RefreshTelemetry(false);
-   ulong configuredMs = (ulong)MathMax(2, isWorker ? InpGovWorkerFrameBudgetMs : InpGovCoordinatorFrameBudgetMs);
+   ulong configuredMs = (ulong)MathMax(2, isWorker ? MBP_Speed_WorkerFrameBudgetMs() : MBP_Speed_CoordFrameBudgetMs());
    ulong baseUs = configuredMs * 1000;
    ulong dllUs = (g_SrgTelemetry[5] > 0) ? (ulong)g_SrgTelemetry[5] : baseUs;
    g_SrgFrameBudgetUs = MathMin(baseUs, dllUs);
@@ -600,7 +604,7 @@ void MBP_Gov_GovernExternalWorkers()
 
    static ulong s_lastGovMs = 0;
    ulong nowMs = GetTickCount64();
-   if(s_lastGovMs > 0 && nowMs >= s_lastGovMs && (nowMs - s_lastGovMs) < 10000)
+   if(s_lastGovMs > 0 && nowMs >= s_lastGovMs && (nowMs - s_lastGovMs) < MBP_Speed_GovExternalMs())
       return;
    s_lastGovMs = nowMs;
 

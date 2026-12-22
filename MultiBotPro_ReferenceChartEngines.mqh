@@ -900,8 +900,7 @@ protected:
       m_lastPreviewPublishMs = nowMs;
       if(m_chartId > 0 && (barCompleted || rateChanged || tickChanged) && !MBP_IsTerminalUiPriorityActive())
       {
-         int p = MBP_Gov_PressureState();
-         ulong redrawMinMs = (p >= MBP_GOV_PRESSURE_RED) ? 1000 : ((p == MBP_GOV_PRESSURE_ORANGE) ? 500 : 250);
+         ulong redrawMinMs = (ulong)MBP_Speed_PreviewRedrawMs();
          if(barCompleted || m_lastPreviewRedrawMs == 0 || nowMs < m_lastPreviewRedrawMs ||
             (nowMs - m_lastPreviewRedrawMs) >= redrawMinMs)
          {
@@ -923,7 +922,7 @@ protected:
             m_announcedSeq = m_committedSeq;
       }
       ulong nowMs = GetTickCount64();
-      if(forceHeartbeat || m_lastHeartbeatMs == 0 || nowMs < m_lastHeartbeatMs || (nowMs - m_lastHeartbeatMs) >= 3000)
+      if(forceHeartbeat || m_lastHeartbeatMs == 0 || nowMs < m_lastHeartbeatMs || (nowMs - m_lastHeartbeatMs) >= MBP_Speed_ReadyHeartbeatMs())
       {
          if(GlobalVariableSet(MBP_SyntheticReadyKey(m_customSymbol), (double)nowMs) != 0)
             m_lastHeartbeatMs = nowMs;
@@ -1457,7 +1456,7 @@ public:
       ResetBuildState();
       ClearReadyKeys();
       RefreshSymbolMetrics();
-      m_previewIntervalMs = (ulong)MathMax(25, MathMin(1000, InpRenkoV3LivePublishMs));
+      m_previewIntervalMs = (ulong)MBP_Speed_PreviewPublishMs();
       m_warmupStartMs = GetTickCount64();
       m_started = true;
 
@@ -1682,12 +1681,7 @@ public:
       m_lastSpread = spread;
 
       ulong nowMs = GetTickCount64();
-      int pressure = MBP_Gov_PressureState();
-      ulong effPreviewMs = (ulong)MathMax(150, MathMin(1000, (long)m_previewIntervalMs));
-      if(pressure >= MBP_GOV_PRESSURE_RED)
-         effPreviewMs = (ulong)MathMax(600, (long)(effPreviewMs * 3));
-      else if(pressure == MBP_GOV_PRESSURE_ORANGE)
-         effPreviewMs = (ulong)MathMax(350, (long)(effPreviewMs * 2));
+      ulong effPreviewMs = (ulong)MBP_Speed_PreviewPublishMs();
       bool previewDue = (m_lastPreviewPublishMs == 0 ||
                          nowMs < m_lastPreviewPublishMs ||
                          (nowMs - m_lastPreviewPublishMs) >= effPreviewMs);

@@ -820,15 +820,7 @@ void MasterPumpSyntheticLiveFeeds()
    static ulong lastPumpMs = 0;
    static int directRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
-   const int pressure = MBP_Gov_PressureState();
-   ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
-                     ? (ulong)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
-                     : (ulong)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 150)));
-   if(!anyWarmingUp)
-   {
-      if(pressure >= MBP_GOV_PRESSURE_RED) cadenceMs = MathMax(cadenceMs, (ulong)350);
-      else if(pressure == MBP_GOV_PRESSURE_ORANGE) cadenceMs = MathMax(cadenceMs, (ulong)200);
-   }
+   ulong cadenceMs = anyWarmingUp ? (ulong)MathMin((uint)100, MBP_Speed_SyntheticPumpMs()) : MBP_Speed_SyntheticPumpMs();
 
    // Always service already-ready synthetic symbols first so a slow warming
    // symbol never starves live charts from updating.
@@ -1117,15 +1109,7 @@ void MasterPumpWorkerSyntheticFeeds()
    static ulong lastSweepMs = 0;
    static int workerRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
-   const int pressure = MBP_Gov_PressureState();
-   ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
-                     ? (ulong)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
-                     : (ulong)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 150)));
-   if(!anyWarmingUp)
-   {
-      if(pressure >= MBP_GOV_PRESSURE_RED) cadenceMs = MathMax(cadenceMs, (ulong)350);
-      else if(pressure == MBP_GOV_PRESSURE_ORANGE) cadenceMs = MathMax(cadenceMs, (ulong)200);
-   }
+   ulong cadenceMs = anyWarmingUp ? (ulong)MathMin((uint)100, MBP_Speed_SyntheticPumpMs()) : MBP_Speed_SyntheticPumpMs();
 
    // Always service ready synthetic feeds first so a warming symbol never starves them.
    if(lastSweepMs == 0 || nowMs < lastSweepMs || (nowMs - lastSweepMs) >= cadenceMs)

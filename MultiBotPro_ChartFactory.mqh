@@ -33,7 +33,7 @@ private:
       const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
                              : (datetime)(now - (long)daysBack * 86400);
       m_renko.SetChartId(m_chartID);
-      m_renko.SetPreviewIntervalMs((ulong)MathMax(25, MathMin(1000, InpRenkoV3LivePublishMs)));
+      m_renko.SetPreviewIntervalMs((ulong)MBP_Speed_PreviewPublishMs());
       return (start < now &&
               m_renko.Start(m_symbol, m_customSymbol, key, start,
                             InpRenkoV3TickHistory, rebuild, InpRenkoV3Wicks,

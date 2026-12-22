@@ -764,8 +764,6 @@ input double          TrailATR_Multiplier = 0.4; // Trail Distance & Tight Floor
 input double          TrailATR_Update = 1.2; // Trail Step & Starting Gap (x ATR)
 input double          TrailPoints = 500.0; // Fixed Trail Distance (Points, Normal Only)
 input double          TrailPointsStep = 250.0; // Fixed Trail Update Step (Points, Normal)
-input int             TrailBox_Levels = 2; // [Unused] Box Trail Uses ATR Mult x 0.5
-input int             TrailBox_StepLevels = 1; // [Unused] Box Step Uses ATR Step x 0.5
 
 
 // ============================================================================
@@ -833,14 +831,6 @@ sinput string DIV_GRID_CONS = "--- Conservative Grid Multiplier ---";
 input double GridStakeMultiplier = 1.25; // Lot Multiplier Per Conservative Level
 input int    GridStakeStartLevel = 2; // Level Where Stake Multiplier Starts
 input double GridMaxStake = 0.0; // Max Lot Cap Per Grid/Stack Order (0 = Off)
-
-sinput string DIV_FRACTAL_GRID = "--- Fractal Elastic Grid (Hurst) ---";
-input bool   InpUseFractalGrid = false; // Adapt Grid Spacing by Hurst Exponent
-input int    InpHurstPeriod = 30; // Hurst Lookback Window (Bars)
-input double InpHurstTrendingThreshold = 0.6; // Trending Threshold (Stretches Spacing)
-input double InpHurstRangingThreshold = 0.4; // Ranging Threshold (Shrinks Spacing)
-input double InpHurstStretchMult = 1.5; // Spacing Multiplier in Trending Market
-input double InpHurstContractMult = 0.8; // Spacing Multiplier in Ranging Market
 
 
 // ============================================================================
@@ -971,13 +961,6 @@ input int               Filter_MaxWinStreak = 0; // Stop After N Win Streak (0 =
 input int               Filter_MaxLossStreak = 0; // Stop After N Loss Streak (0 = Off)
 input double            Filter_MaxPctLoss = 0.0; // Stop at Session Drawdown % (0 = Off)
 input double            Filter_MaxPctGain = 0.0; // Stop at Session Gain % (0 = Off)
-input int               Filter_BlockWins = 0; // Max Wins Per Block Window (0 = Off)
-input int               Filter_BlockLosses = 0; // Max Losses Per Block Window (0 = Off)
-
-sinput string DIV_VELOCITY_PAUSE = "--- Tick Velocity Pause ---";
-input bool InpUseVelocityPause = true; // Pause New Entries During Tick Spikes
-input int  InpVelocityTicksPerSec = 80; // Tick Spike Threshold (Ticks/Sec)
-input int  InpVelocityPauseSeconds = 10; // Pause Duration After Spike (Seconds)
 
 
 // ============================================================================
@@ -992,12 +975,8 @@ input bool   InpV3_EnableSQLiteBridge = true; // Use SQLite DB for Master<->Slav
 input string InpV3_SQLitePath = "MultiBotPro_v3.db"; // SQLite DB Filename (Shared by Channel)
 input bool   InpV3_AsyncHandshake = true; // Require Async Slave Approval Before Entry
 input int    InpV3_HandshakeTimeoutMs = 3000; // Max Wait for Slave Approval (ms)
-input int    InpV3_HandshakePollMs = 100; // Slave Approval Poll Interval (ms)
 input int    InpV3_AsyncExecTimeoutSec = 5; // Async Execution Timeout (Seconds)
 input int    InpV3_PauseCooldownMinutes = 2; // Cooldown After Bridge Stop Event (Minutes)
-input int    InpV3_SpreadCheckMs = 1000; // Master Bridge Spread Check Interval (ms)
-input int    InpV3_HeartbeatIntervalMs = 1000; // Master State Publish Interval (ms)
-input int    InpSlaveMirrorGraceSec = 60; // Slave Mirror Check Grace Window (Sec)
 
 sinput string DIV_HEDGE_MAIN = "--- Master Risk & Targets ---";
 input ENUM_RISK_MODE_MASTER InpMasterRiskMode = RISK_TRAILING; // Master Risk Mode (Static / Trailing)
@@ -1023,7 +1002,6 @@ sinput string DIV_SLAVE_CORE = "--- Slave Channel & Clock ---";
 input string Slave_InpChannelName = "HEDGE_A"; // Bridge Channel ID (Matches Master)
 input string Slave_InpSymbolMap = ""; // Symbol Map (e.g. USTEC=NAS100)
 input long   Slave_InpSlaveMagic = 123456; // Slave Hedge Order Magic Number
-input int    Slave_InpHeartbeat = 250; // Slave Timer Cadence (ms, Min 100)
 input int    Slave_FailsafeTimeoutSeconds = 30; // Stale Master Heartbeat Timeout (Seconds)
 input int    Slave_InpNYManualShift = 2; // Slave New York Clock Shift (Hours)
 
@@ -1046,7 +1024,6 @@ input group "14. Price Engine & Custom Charts"
 
 sinput string DIV_DATA_ENGINE = "--- Price Feed Mode ---";
 input ENUM_MBP_DATA_MODE InpDataMode = MBP_DATA_RENKO_V3; // Price Feed (Live / HA / Custom Time / Renko)
-input int                InpSyntheticPumpIntervalMs = 100; // Synthetic Tick Pump Interval (ms, 0 = Max)
 
 sinput string DIV_DATA_CUSTOM_TIME = "--- Custom Time Bars ---";
 input int    InpCustomTimeValue = 20; // Custom Bar Duration Value
@@ -1060,7 +1037,6 @@ input double InpRenkoV3Size = 2.5; // Brick Size Value (% ATR / Points / Pips)
 input ENUM_TIMEFRAMES InpRenkoV3ATRTimeframe = PERIOD_D1; // ATR Timeframe For Dynamic Brick Sizing
 input int InpRenkoV3ATRPeriod = 14; // ATR Period For Dynamic Brick Sizing (Bars)
 input int InpRenkoV3HistoryDays = 3; // Renko History Lookback (Days)
-input int InpRenkoV3LivePublishMs = 100; // Live Feed Publish Cadence (50..1000 ms)
 input datetime InpRenkoV3FixedStart = 0; // Fixed History Start Date (0 = Use Days Back)
 input bool InpRenkoV3TickHistory = false; // Build History From Broker Ticks (Off=M1)
 input bool InpRenkoV3ForceRebuild = false; // Force Full Brick Rebuild on Startup
@@ -1100,7 +1076,6 @@ sinput string DIV_DASHBOARD = "--- Dashboard & Refresh ---";
 input bool ShowDashboard = true; // Show Interactive EA Panel on Chart
 input bool InpShowWorkerPanels = false; // Show Panels on Spawned Worker Charts
 input bool InpLiveDragging = true; // Move Full Panel Live While Dragging
-input bool InpOpaquePanel = true; // Opaque Panel (Blocks Chart Bleed-Through)
 input bool InpRefreshVisualsPerBar = true; // Refresh Overlays Once Per Bar (Saves CPU)
 
 sinput string DIV_BOX_VISUALS = "--- Swing Box Lines ---";
@@ -1191,9 +1166,7 @@ input bool InpLogEntrySignalDiagnostics = false; // Log Per-Bar Indicators & Pas
 sinput string DIV_COORDINATOR_BACKEND = "--- Coordinator & Compute Engine ---";
 input bool                 InpEnableCoordinator = true; // Run as Coordinator & Spawn Worker Charts
 input int                  InpParallelMaxWorkerCharts = 8; // Max Spawned Worker Charts Per Terminal
-input int                  InpParallelWorkerHeartbeatMs = 1000; // Worker Heartbeat Publish Cadence (ms)
 input ENUM_COMPUTE_BACKEND InpPrimaryComputeBackend = COMPUTE_BACKEND_DLL; // Compute Backend (C++ DLL / Python / MQL5)
-input bool                 InpAutoFailoverToPython = true; // Failover to Python if Primary DLL Fails
 input bool                 ForceTimerExecution = true; // Run Trading Loop on Timer (Low-Tick Mode)
 
 sinput string DIV_SHADOW_AI = "--- Shadow Master AI Engine ---";
@@ -1201,10 +1174,9 @@ input bool   InpEnableShadowMaster = true; // Enable Shadow Master AI Optimizati
 input int    InpShadowMasterCycleHours = 6; // Shadow Master Re-Optimization Cycle (Hours)
 input string InpShadowConfigName = "ShadowConfig"; // Shadow Master Config Filename Prefix
 
-input group "17. Resource Governor & Priority"
+input group "17. Performance & Resource Governor"
+input int    InpBotSpeed = 3; // Bot Speed (1=Ultra-Eco, 3=Light, 4=Balanced, 7=Max)
 input bool   InpEnableResourceGovernor = true; // Enable Smart Resource & Priority Governor
-input int    InpGovCoordinatorFrameBudgetMs = 8; // Coordinator Frame Time Budget (ms)
-input int    InpGovWorkerFrameBudgetMs = 12; // Worker Frame Time Budget (ms)
 input int    InpGovShadowMasterMemCapMB = 1024; // Max ShadowMaster RAM Cap (MB)
 input int    InpGovCpuYellowPct = 65; // CPU % Threshold For YELLOW Throttling
 input int    InpGovCpuOrangePct = 82; // CPU % Threshold For ORANGE Throttling
@@ -2070,7 +2042,9 @@ bool IsDashboardHeartbeatVisibleNow()
    if(cycleOffset >= DASH_HEARTBEAT_ACTIVE_MS)
       return false;
 
-   uint blinkPhase = cycleOffset / DASH_HEARTBEAT_BLINK_MS;
+   uint blinkMs = MBP_Speed_HeartbeatBlinkMs();
+   if(blinkMs < 100) blinkMs = 100;
+   uint blinkPhase = cycleOffset / blinkMs;
    return ((blinkPhase % 2) == 0);
 }
 
@@ -2117,6 +2091,7 @@ bool MBP_LogTierEnabled(const ENUM_MBP_LOG_TIER tier)
 
 // 2. INCLUDE DASHBOARD ELEMENTS
 #include "MultiBotPro_SymbolContext.mqh"
+#include "MultiBotPro_SpeedProfile.mqh"
 #include "MultiBotPro_Scheduler.mqh"
 #include "MultiBotPro_BundleHelpers.mqh"
 #include "MultiBotPro_AIBridge.mqh"
@@ -2788,7 +2763,7 @@ bool MBP_WriteWorkerHeartbeatRecord(const string workerSymbol,
    const bool sqlitePosChanged = (linkedPositions != s_lastSqliteHbPos);
    const bool sqliteDue = (sqliteStateChanged || sqlitePosChanged || s_lastSqliteHbMs == 0 ||
                            sqliteNowMs < s_lastSqliteHbMs ||
-                           (sqliteNowMs - s_lastSqliteHbMs) >= 15000);
+                           (sqliteNowMs - s_lastSqliteHbMs) >= MBP_Speed_WorkerHbSqliteMs());
    bool sqlitePublished = false;
    if(sqliteDue && (sqliteStateChanged || !MBP_IsTerminalUiPriorityActive()) &&
       InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
@@ -2826,7 +2801,7 @@ bool MBP_WriteWorkerHeartbeatRecord(const string workerSymbol,
    static string lastWorkerFileState = "";
    ulong nowMs = GetTickCount();
    bool stateChanged = (state != lastWorkerFileState);
-   bool fileCadenceDue = (lastWorkerFileWriteMs == 0 || (nowMs - lastWorkerFileWriteMs) >= 10000);
+   bool fileCadenceDue = (lastWorkerFileWriteMs == 0 || (nowMs - lastWorkerFileWriteMs) >= MBP_Speed_WorkerHbFileMs());
 
    if(!stateChanged && !fileCadenceDue)
       return (sqlitePublished || globalPublished);
@@ -4845,7 +4820,7 @@ void ShadowMaster_PollConfigUpdates(const bool forcePoll)
       return;
 
    ulong nowMs = GetTickCount64();
-   if(!forcePoll && G_LastShadowConfigPollMs > 0 && (nowMs - G_LastShadowConfigPollMs) < 60000)
+   if(!forcePoll && G_LastShadowConfigPollMs > 0 && (nowMs - G_LastShadowConfigPollMs) < MBP_Speed_ShadowPollMs())
       return;
    G_LastShadowConfigPollMs = nowMs;
 
@@ -4903,6 +4878,7 @@ string MasterBuildWorkerTemplateSignature()
           IntegerToString((long)InpHeikenAshiFixedStart) + "|" +
           renkoSettings + "|" +
           IntegerToString((int)InpPrimaryComputeBackend) + "|" +
+          IntegerToString(MBP_Speed_BaseGear()) + "|" +
           ManualSymbols + "|" +
           IntegerToString((int)TradeAllMarketWatch) + "|" +
           IntegerToString((int)UseChartSymbol) + "|" +
@@ -4990,7 +4966,7 @@ bool MasterPublishWorkerHeartbeatState(const string runtimeState, const bool for
       return false;
 
    ulong nowMs = GetTickCount();
-   uint heartbeatIntervalMs = (uint)MathMax(250, InpParallelWorkerHeartbeatMs);
+   uint heartbeatIntervalMs = MBP_Speed_WorkerHeartbeatMs();
    if(!forcePublish &&
       G_WorkerBootstrapCompleted &&
       (nowMs - G_LastWorkerHeartbeatPublishMs) < heartbeatIntervalMs)
@@ -7647,10 +7623,8 @@ int Master_OnInit()
       MasterPublishWorkerHeartbeatState("RUNNING", true);
       const ENUM_MBP_DATA_MODE workerDataMode = MBP_EffectiveDataMode();
       int workerTimerMs = MBP_IsSyntheticDataMode(workerDataMode)
-                          ? ((workerDataMode == MBP_DATA_RENKO_V3)
-                             ? (int)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
-                             : (int)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 100))))
-                          : 125;
+                          ? MBP_Speed_WorkerTimerMs()
+                          : MathMax(125, MBP_Speed_WorkerTimerMs());
       EventSetMillisecondTimer(workerTimerMs);
       Comment("");
       return INIT_SUCCEEDED;
@@ -7842,15 +7816,10 @@ int Master_OnInit()
     G_InitInProgress = false;
     if(IsBridgeRuntimeEnabled() && !IsParallelWorkerMode())
        MasterPublishBridgeState(true);
-    int timerIntervalMs = IsParallelCoordinatorMode() ? 250 : 125;
+    int timerIntervalMs = IsParallelCoordinatorMode() ? MBP_Speed_CoordinatorTimerMs() : MBP_Speed_WorkerTimerMs();
     if(!IsParallelCoordinatorMode() && !IsParallelWorkerMode() &&
-       MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
-    {
-       const int synCadenceMs = (MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-                                ? (int)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
-                                : (int)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 100)));
-       timerIntervalMs = (int)MathMin(timerIntervalMs, synCadenceMs);
-    }
+       !MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+       timerIntervalMs = MathMax(125, timerIntervalMs);
     EventSetMillisecondTimer(timerIntervalMs);
    Comment("");
    return INIT_SUCCEEDED;
@@ -8638,7 +8607,7 @@ void Master_OnTimer()
       static ulong s_lastWorkerShadowPollMs = 0;
       if(!terminalUiBusy &&
          (s_lastWorkerShadowPollMs == 0 || workerNowMs < s_lastWorkerShadowPollMs ||
-          (workerNowMs - s_lastWorkerShadowPollMs) >= 30000))
+          (workerNowMs - s_lastWorkerShadowPollMs) >= MBP_Speed_ShadowPollMs()))
       {
          s_lastWorkerShadowPollMs = workerNowMs;
          ShadowMaster_PollConfigUpdates(false);
@@ -8660,8 +8629,7 @@ void Master_OnTimer()
 
       static ulong lastWorkerDashMs = 0;
       ulong workerDashNowMs = GetTickCount64();
-      int workerPressure = MBP_Gov_PressureState();
-      ulong workerDashCadenceMs = (workerPressure >= MBP_GOV_PRESSURE_ORANGE) ? 2000 : 1000;
+      ulong workerDashCadenceMs = MBP_Speed_WorkerDashboardMs();
       bool p4VisualAllowed = (!MBP_Gov_IsSlaveExecLeaseActive() &&
                               !MBP_Gov_IsCurrentChartDegraded() &&
                               MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG));
@@ -8669,7 +8637,7 @@ void Master_OnTimer()
          (G_ForceDashboardRefresh ||
           (!terminalUiBusy &&
            (lastWorkerDashMs == 0 || workerDashNowMs < lastWorkerDashMs ||
-            (workerDashNowMs - lastWorkerDashMs) >= (p4VisualAllowed ? workerDashCadenceMs : 2000)))))
+            (workerDashNowMs - lastWorkerDashMs) >= (p4VisualAllowed ? workerDashCadenceMs : MathMax((uint)2000, workerDashCadenceMs))))))
       {
          lastWorkerDashMs = workerDashNowMs;
          UpdateDashboard(0);
@@ -9446,7 +9414,7 @@ if(G_Cache_IsHardBlock)
             static ulong s_lastFlatPosSyncMs = 0;
             ulong flatNowMs = GetTickCount64();
             if(s_lastFlatPosSyncMs == 0 || flatNowMs < s_lastFlatPosSyncMs ||
-               (flatNowMs - s_lastFlatPosSyncMs) >= 2000)
+               (flatNowMs - s_lastFlatPosSyncMs) >= MBP_Speed_FlatPosSyncMs())
             {
                s_lastFlatPosSyncMs = flatNowMs;
                UpdatePositionTracking(symbolIndex);
@@ -10908,7 +10876,7 @@ void MasterPublishBridgeState(const bool forcePublish = false)
                                  s_lastTotalStop != m_total_stop_hit ||
                                  s_lastResetId != CurrentResetID);
 
-   uint keepaliveMs = (uint)MathMax(5000, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs * 5 : 5000));
+   uint keepaliveMs = MBP_Speed_BridgeKeepaliveMs();
    static ulong lastStatePublishMs = 0;
    ulong nowMs = GetTickCount64();
    bool equityChanged = (!s_bridgeStateInit || MathAbs(currentEquity - s_lastPublishedEquity) >= 0.05);
@@ -10929,7 +10897,7 @@ void MasterPublishBridgeState(const bool forcePublish = false)
    int chCount = MBP_ParseMasterBridgeChannels(channels);
    ulong hbNow = (ulong)TimeGMT();
    bool refreshSlaveFile = (forcePublish || s_lastSlaveReadMs == 0 || nowMs < s_lastSlaveReadMs ||
-                            (nowMs - s_lastSlaveReadMs) >= 2000);
+                            (nowMs - s_lastSlaveReadMs) >= MBP_Speed_SlaveFileReadMs());
    if(refreshSlaveFile)
       s_lastSlaveReadMs = nowMs;
 
@@ -11263,7 +11231,7 @@ void OnTimer()
    static ulong lastLeaseHeartbeatMs = 0;
    ulong leaseNowMs = GetTickCount64();
    if(!uiUrgent && !crossUiBusy && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
-      (lastLeaseHeartbeatMs == 0 || leaseNowMs < lastLeaseHeartbeatMs || leaseNowMs-lastLeaseHeartbeatMs >= 25000))
+      (lastLeaseHeartbeatMs == 0 || leaseNowMs < lastLeaseHeartbeatMs || leaseNowMs-lastLeaseHeartbeatMs >= MBP_Speed_InstanceLeaseMs()))
    {
       MBP_WriteInstanceLease();
       lastLeaseHeartbeatMs = leaseNowMs;
@@ -11284,7 +11252,7 @@ void OnTimer()
          static ulong s_lastAiPollMs = 0;
          ulong svcNowMs = GetTickCount64();
          if(!IsParallelCoordinatorMode() &&
-            (s_lastStableAtrAllMs == 0 || svcNowMs < s_lastStableAtrAllMs || (svcNowMs - s_lastStableAtrAllMs) >= 1000))
+            (s_lastStableAtrAllMs == 0 || svcNowMs < s_lastStableAtrAllMs || (svcNowMs - s_lastStableAtrAllMs) >= MBP_Speed_StableAtrMs()))
          {
             s_lastStableAtrAllMs = svcNowMs;
             RefreshStableATRCacheAll();
@@ -11303,7 +11271,7 @@ void OnTimer()
                   }
                }
             }
-            ulong dailyCadenceMs = anyDailyMissing ? 2000 : 10000;
+            ulong dailyCadenceMs = anyDailyMissing ? (uint)2000 : MBP_Speed_DailyAtrMs();
             if(s_lastDailyAtrAllMs == 0 || svcNowMs < s_lastDailyAtrAllMs || (svcNowMs - s_lastDailyAtrAllMs) >= dailyCadenceMs)
             {
                s_lastDailyAtrAllMs = svcNowMs;
@@ -11311,7 +11279,7 @@ void OnTimer()
             }
          }
          if(!IsParallelWorkerMode() &&
-            (s_lastAiPollMs == 0 || svcNowMs < s_lastAiPollMs || (svcNowMs - s_lastAiPollMs) >= 2000))
+            (s_lastAiPollMs == 0 || svcNowMs < s_lastAiPollMs || (svcNowMs - s_lastAiPollMs) >= MBP_Speed_AiPollMs()))
          {
             s_lastAiPollMs = svcNowMs;
             G_AIBridge.PollLaunch();
