@@ -31,6 +31,7 @@ protected:
    datetime                  m_rawHATime;
    datetime                  m_lastClosedTime;
    datetime                  m_liveInterval;
+   datetime                  m_liveBucket;
    SMBPCustomBar             m_closed[];
    SMBPCustomBar             m_pending[];
    SMBPCustomBar             m_live;
@@ -43,7 +44,7 @@ public:
       m_point(0.0), m_tickSize(0.0), m_prevHAOpen(0.0),
       m_prevHAClose(0.0), m_rawHAOpen(0.0), m_rawHAHigh(0.0),
       m_rawHALow(0.0), m_rawHAClose(0.0), m_rawHAVolume(0),
-      m_rawHATime(0), m_lastClosedTime(0), m_liveInterval(0), m_hasLive(false)
+      m_rawHATime(0), m_lastClosedTime(0), m_liveInterval(0), m_liveBucket(0), m_hasLive(false)
    {
       ArrayFree(m_closed);
       ArrayFree(m_pending);
@@ -99,35 +100,89 @@ public:
          }
          for(int i = 0; i < copiedTicks; i++)
             ProcessTickInternal(ticks[i], false);
+
+         int closedCount = ArraySize(m_closed);
+         int totalBars = closedCount + (m_hasLive ? 1 : 0);
+         if(totalBars > 0)
+         {
+            datetime nowMin = endTime - (endTime % 60);
+            for(int k = 0; k < closedCount; k++)
+               m_closed[k].time = nowMin - (datetime)(totalBars - 1 - k) * 60;
+            m_lastClosedTime = (closedCount > 0 ? m_closed[closedCount - 1].time : 0);
+            if(m_hasLive)
+            {
+               m_live.time = nowMin;
+               m_liveInterval = nowMin;
+            }
+         }
          return PublishFullHistory();
       }
 
-      ENUM_TIMEFRAMES timeframe = (m_engine == MBP_REF_HEIKEN_ASHI
-                                   ? m_haTimeframe : PERIOD_M1);
-      if(timeframe == PERIOD_CURRENT) timeframe = PERIOD_M1;
+      if(m_engine == MBP_REF_CUSTOM_TIME)
+      {
+         MqlRates sourceRates[];
+         ArraySetAsSeries(sourceRates, false);
+         int copied = CopyRates(m_sourceSymbol, PERIOD_M1, startTime, endTime, sourceRates);
+         if(copied <= 0)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+               Print("[ChartEngine] source history unavailable for ", m_sourceSymbol,
+                     " timeframe=PERIOD_M1 error=", GetLastError());
+            return false;
+         }
+
+         int period = MathMax(60, m_secondsPerBar);
+         for(int i = 0; i < copied; i++)
+         {
+            const MqlRates bar = sourceRates[i];
+            datetime bucket = bar.time - (bar.time % period);
+            if(!m_hasLive || bucket > m_liveBucket)
+            {
+               if(m_hasLive) PushClosed(m_live);
+               datetime slot = bucket - (bucket % 60);
+               if(slot <= m_lastClosedTime) slot = m_lastClosedTime + 60;
+               m_liveBucket = bucket;
+               m_liveInterval = slot;
+               SetLive(slot, bar.open, bar.high, bar.low, bar.close, MathMax(1, bar.tick_volume));
+            }
+            else
+            {
+               SetLive(m_liveInterval, m_live.open,
+                       MathMax(m_live.high, bar.high),
+                       MathMin(m_live.low, bar.low),
+                       bar.close,
+                       m_live.tick_volume + MathMax(1, bar.tick_volume));
+            }
+         }
+         return PublishFullHistory();
+      }
+
+      m_haTimeframe = PERIOD_M1;
       MqlRates sourceRates[];
       ArraySetAsSeries(sourceRates, false);
-      int copied = CopyRates(m_sourceSymbol, timeframe, startTime, endTime, sourceRates);
+      int copied = CopyRates(m_sourceSymbol, PERIOD_M1, startTime, endTime, sourceRates);
       if(copied <= 0)
       {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
             Print("[ChartEngine] source history unavailable for ", m_sourceSymbol,
-                  " timeframe=", EnumToString(timeframe), " error=", GetLastError());
+                  " timeframe=PERIOD_M1 error=", GetLastError());
          return false;
       }
 
       for(int i = 0; i < copied; i++)
       {
          const MqlRates bar = sourceRates[i];
-         if(m_engine == MBP_REF_HEIKEN_ASHI)
-            BuildHeikenAshi(bar, i < copied - 1);
-         else
+         bool completed = (i < copied - 1);
+         if(!completed)
          {
-            ProcessTimedPrice(bar.open, bar.time, bar.tick_volume);
-            ProcessTimedPrice(bar.high, bar.time + 20, bar.tick_volume);
-            ProcessTimedPrice(bar.low, bar.time + 40, bar.tick_volume);
-            ProcessTimedPrice(bar.close, bar.time + 59, bar.tick_volume);
+            m_rawHATime = bar.time - (bar.time % 60);
+            m_rawHAOpen = bar.open;
+            m_rawHAHigh = bar.high;
+            m_rawHALow = bar.low;
+            m_rawHAClose = bar.close;
+            m_rawHAVolume = MathMax(1, bar.tick_volume);
          }
+         BuildHeikenAshi(bar, completed);
       }
       return PublishFullHistory();
    }
@@ -198,6 +253,7 @@ protected:
       m_rawHATime = 0;
       m_lastClosedTime = 0;
       m_liveInterval = 0;
+      m_liveBucket = 0;
       m_hasLive = false;
    }
 
@@ -211,8 +267,10 @@ protected:
    void PushClosed(const SMBPCustomBar &inputBar)
    {
       SMBPCustomBar bar = inputBar;
+      if(bar.time % 60 != 0)
+         bar.time -= (bar.time % 60);
       if(bar.time <= m_lastClosedTime)
-         bar.time = m_lastClosedTime + 1;
+         bar.time = m_lastClosedTime + 60;
       int closedCount = ArraySize(m_closed);
       ArrayResize(m_closed, closedCount + 1, 512);
       m_closed[closedCount] = bar;
@@ -242,7 +300,8 @@ protected:
                      : (m_prevHAOpen + m_prevHAClose) / 2.0);
       SMBPCustomBar bar;
       bar.time = source.time;
-      if(bar.time <= m_lastClosedTime) bar.time = m_lastClosedTime + 1;
+      if(bar.time % 60 != 0) bar.time -= (bar.time % 60);
+      if(bar.time <= m_lastClosedTime) bar.time = m_lastClosedTime + 60;
       bar.open = NormalizePrice(open);
       bar.close = NormalizePrice(close);
       bar.high = NormalizePrice(MathMax(source.high, MathMax(bar.open, bar.close)));
@@ -261,13 +320,21 @@ protected:
    {
       if(price <= 0.0) return;
       int period = MathMax(1, m_secondsPerBar);
-      datetime interval = time - (time % period);
-      if(!m_hasLive || interval > m_liveInterval)
+      datetime bucket = time - (time % period);
+      if(!m_hasLive || bucket > m_liveBucket)
       {
          if(m_hasLive) PushClosed(m_live);
-         if(interval <= m_lastClosedTime) interval = m_lastClosedTime + period;
-         m_liveInterval = interval;
-         SetLive(interval, price, price, price, price, volume);
+         datetime nextSlot;
+         if(period < 60)
+            nextSlot = (m_lastClosedTime > 0 ? m_lastClosedTime + 60 : (time - (time % 60)));
+         else
+         {
+            nextSlot = bucket - (bucket % 60);
+            if(nextSlot <= m_lastClosedTime) nextSlot = m_lastClosedTime + 60;
+         }
+         m_liveBucket = bucket;
+         m_liveInterval = nextSlot;
+         SetLive(nextSlot, price, price, price, price, MathMax(1, volume));
       }
       else
       {
@@ -322,11 +389,14 @@ protected:
          BuildHeikenAshi(raw, false);
       }
 
-      if(publish)
+      if(publish && m_hasLive)
       {
          PublishChanged();
-         long msc = (tick.time_msc > 0 ? tick.time_msc : (long)time * 1000);
-         PublishLiveStateTick(time, msc, tick.bid, tick.ask, price, true);
+         double spread = (tick.ask > tick.bid && tick.bid > 0.0) ? (tick.ask - tick.bid) : 0.0;
+         PublishLiveStateTick(m_live.time, (long)m_live.time * 1000,
+                              m_live.close, m_live.close + spread, m_live.close, true);
+         if(m_chartId > 0 && !MBP_IsTerminalUiPriorityActive())
+            ChartRedraw(m_chartId);
       }
    }
 
@@ -355,8 +425,15 @@ protected:
       for(int i = 0; i < closedCount; i++)
          ToRate(m_closed[i], output[i]);
       if(m_hasLive) ToRate(m_live, output[total - 1]);
+      ResetLastError();
+      CustomRatesDelete(m_customSymbol, 0, LONG_MAX);
+      CustomTicksDelete(m_customSymbol, 0, LONG_MAX);
       bool updated = SafeCustomRatesUpdate(output, total);
-      if(updated) ArrayFree(m_pending);
+      if(updated)
+      {
+         ArrayFree(m_pending);
+         if(m_chartId > 0) ChartRedraw(m_chartId);
+      }
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print("[ChartEngine] published ", total, " transformed bars to ",
                m_customSymbol, " from ", m_sourceSymbol);

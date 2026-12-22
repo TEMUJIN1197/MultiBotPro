@@ -583,7 +583,7 @@ sinput string DIV_LICENSE = "--- License ---";
 input string InpLicenseKey = "testkey1"; // License Key
 
 sinput string DIV_CORE_MODES = "--- Operating Modes ---";
-input ENUM_BOT_MODE BotSystemMode = BOT_MODE_STANDALONE; // Bridge Role (Standalone / Master / Slave)
+input ENUM_BOT_MODE BotSystemMode = BOT_MODE_MASTER; // Bridge Role (Standalone / Master / Slave)
 input ENUM_OP_MODE OperationMode = MODE_MIXED; // Trading Control (Auto / Manual / Mixed)
 input ENUM_RISK_MODE RiskMode = RISK_MODE_GRID; // Recovery Mode (Normal / Grid / Zone)
 input bool ReverseStrategy = false; // Invert Signals (Buy <-> Sell)
@@ -600,7 +600,7 @@ input int    Slippage = 3; // Max Order Slippage (Points)
 input group "02. Markets, Timeframes & Baskets"
 
 sinput string DIV_SYMBOLS = "--- Traded Symbols ---";
-input string ManualSymbols = "AUDNZD,CHFJPY,EURGBP,USDCAD"; // Symbols List (Comma-Separated)
+input string ManualSymbols = "BTCUSD,ETHUSD"; // Symbols List (Comma-Separated)
 input bool   TradeAllMarketWatch = false; // Trade All Market Watch Symbols
 input bool   UseChartSymbol = false; // Include Current Chart Symbol
 input string ExcludeSymbols = ""; // Symbols to Exclude (Comma-Separated)
@@ -721,7 +721,7 @@ input double lotCap = 50.0; // Max Lot Cap Multiplier vs Base Size
 sinput string DIV_SAFETY_CAPS = "--- Order & Spread Limits ---";
 input double MaxLotSizePerTrade = 50.0; // Max Lot Volume Per Single Order Ticket
 input int    MaxSplitTrades = 10; // Max Split Tickets Per Logical Order
-input double MaxSpreadATR = 0.5; // Max Spread Allowed (x ATR, 0 = Off)
+input double MaxSpreadATR = 2.0; // Max Spread Allowed (x ATR, 0 = Off)
 
 
 // ============================================================================
@@ -753,8 +753,8 @@ sinput string DIV_TRAIL_STOP = "--- Trailing Stop (All Modes) ---";
 input bool            UseTrailing = true; // Enable Trailing Stop (Normal & Phase 2)
 input ENUM_TRAIL_TYPE TrailType = TRAIL_ATR; // Trailing Mode (ATR, Box, or Points)
 input ENUM_LOCK_TRAIL LockTrail = LOCK_TRAIL_TP_HIT; // Normal Trail Lock (Immediate / BE / TP Hit)
-input double          TrailATR_Multiplier = 1.2; // Trail Distance & Tight Floor (x ATR)
-input double          TrailATR_Update = 3.6; // Trail Step & Starting Gap (x ATR)
+input double          TrailATR_Multiplier = 0.4; // Trail Distance & Tight Floor (x ATR)
+input double          TrailATR_Update = 1.2; // Trail Step & Starting Gap (x ATR)
 input double          TrailPoints = 500.0; // Fixed Trail Distance (Points, Normal Only)
 input double          TrailPointsStep = 250.0; // Fixed Trail Update Step (Points, Normal)
 input int             TrailBox_Levels = 2; // [Unused] Box Trail Uses ATR Mult x 0.5
@@ -770,7 +770,7 @@ sinput string DIV_STACK_CORE = "--- Stack Trigger & Spacing ---";
 input bool   StackMode = true; // Add Stack Orders in Winning Trends
 input int    StackStart = 1; // Profitable SL Moves Before 1st Stack
 input bool   UseStackMinSpacing = true; // Require Min Travel Between Stack Entries
-input double StackMinSpacingATR = 3.0; // Min Gap Between Stacks (x ATR)
+input double StackMinSpacingATR = 1.8; // Min Gap Between Stacks (x ATR)
 
 sinput string DIV_STACK_LOTS = "--- Stack Lot Progression ---";
 input double StackInitial = 1.0; // 1st Stack Lot (x Initial Basket Lot)
@@ -792,10 +792,10 @@ sinput string DIV_GRID_CORE = "--- Strategy & Phase 2 Transition ---";
 input ENUM_GRID_STRATEGY      GridStrategy = GRID_STRAT_CONSERVATIVE; // Grid Math (Conservative / Aggressive)
 input bool                    GridCloseOnTP = false; // Close Grid at Target (Off = Lock & Trail)
 input ENUM_TARGET_PROFIT_TYPE GridTargetType = TARGET_PROFIT_ATR; // Multi-Leg Phase 1 Target Unit ($ / ATR)
-input double                  GridTP_Amount = 5.0; // Multi-Leg Profit Target ($)
-input double                  GridTargetATR = 1.0; // Phase 1 Target Move (x ATR)
+input double                  GridTP_Amount = 10.0; // Multi-Leg Profit Target ($)
+input double                  GridTargetATR = 4.0; // Phase 1 Target Move (x ATR)
 input bool                    UseDynamicProfitScaling = true; // Scale Dollar Target by Grid Level Count
-input double                  GridImpulseATR = 2.0; // Single-Leg Impulse Target (x ATR)
+input double                  GridImpulseATR = 4.0; // Single-Leg Impulse Target (x ATR)
 input ENUM_GRID_DISTANCE_TYPE GridTransitionType = GRID_DIST_ATR; // Phase 2 Buffer Unit (ATR / Points)
 input double                  GridTransitionDist = 1.0; // Extra Buffer Past Target Before Phase 2
 
@@ -804,15 +804,15 @@ input bool           UseGridLotPerEquity = false; // Scale Opening Grid Lot by B
 input double         GridLot_Per_Equity_Size = 0.01; // Lot Size Per Balance Step
 input double         GridLot_Per_Equity_Step = 10000.0; // Account Balance Step Size ($)
 input ENUM_RISK_TYPE GridRiskType = RISK_FIXED_MONEY; // Grid Leg Sizing Method (Fallback/Default)
-input double         GridRiskMoney = 10.0; // Risk Per Opening Grid Leg ($)
+input double         GridRiskMoney = 20.0; // Risk Per Opening Grid Leg ($)
 input double         GridRiskPercent = 0.2; // Risk Per Opening Grid Leg (% Account)
 input double         GridFixedLot = 0.01; // Fixed Lot For Opening Grid Leg
 
 sinput string DIV_GRID_DIST = "--- Grid Level Spacing & Caps ---";
 input ENUM_GRID_DISTANCE_TYPE GridDistanceType = GRID_DIST_ATR; // Grid Level Spacing Unit (ATR / Points)
-input double                  GridDistance = 5.0; // Base Distance Between Grid Levels
+input double                  GridDistance = 3.6; // Base Distance Between Grid Levels
 input double                  GridMultiplier = 1.5; // Spacing Multiplier Per Grid Level
-input int                     GridDistanceStartLevel = 3; // Grid Level Where Spacing Scaling Starts
+input int                     GridDistanceStartLevel = 2; // Grid Level Where Spacing Scaling Starts
 input double                  MinGridDistance = 20.0; // Min Floor Between Grid Levels (Points)
 input int                     MaxGridDistanceATRPeriod = 14; // Daily (D1) ATR Period For Spacing Cap
 input double                  MaxGridDistanceDailyATR = 5.0; // Max Grid Spacing Cap (x D1 ATR, 0 = Off)
@@ -824,7 +824,7 @@ input double                  GridAggressiveRecovMult = 1.2; // Recovery Distanc
 
 sinput string DIV_GRID_CONS = "--- Conservative Grid Multiplier ---";
 input double GridStakeMultiplier = 1.25; // Lot Multiplier Per Conservative Level
-input int    GridStakeStartLevel = 1; // Level Where Stake Multiplier Starts
+input int    GridStakeStartLevel = 2; // Level Where Stake Multiplier Starts
 input double GridMaxStake = 0.0; // Max Lot Cap Per Grid/Stack Order (0 = Off)
 
 sinput string DIV_FRACTAL_GRID = "--- Fractal Elastic Grid (Hurst) ---";
@@ -1038,20 +1038,20 @@ input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 
 input group "14. Price Engine & Custom Charts"
 
 sinput string DIV_DATA_ENGINE = "--- Price Feed Mode ---";
-input ENUM_MBP_DATA_MODE InpDataMode = MBP_DATA_LIVE; // Price Feed (Live / HA / Custom Time / Renko)
+input ENUM_MBP_DATA_MODE InpDataMode = MBP_DATA_RENKO_V3; // Price Feed (Live / HA / Custom Time / Renko)
 input int                InpSyntheticPumpIntervalMs = 100; // Synthetic Tick Pump Interval (ms, 0 = Max)
 
 sinput string DIV_DATA_CUSTOM_TIME = "--- Custom Time Bars ---";
-input int    InpCustomTimeValue = 45; // Custom Bar Duration Value
+input int    InpCustomTimeValue = 20; // Custom Bar Duration Value
 input bool   InpCustomTimeUseSeconds = true; // Bar Duration in Seconds (Off = Minutes)
 input int    InpCustomTimeHistoryDays = 5; // Custom-Time History Depth (Days)
 input string InpCustomTimeSuffix = "CT"; // Custom-Time Symbol Suffix
-input group "14B. Renko V3 Settings"
+input group "14B. Renko Settings"
 input ENUM_MBP_RENKO_V3_SIZE InpRenkoV3Sizing = MBP_RENKO_V3_ATR_PERCENT; // Brick Size Mode (% ATR / Points / Pips)
-input double InpRenkoV3Size = 2.0; // Brick Size Value (% ATR / Points / Pips)
+input double InpRenkoV3Size = 2.5; // Brick Size Value (% ATR / Points / Pips)
 input ENUM_TIMEFRAMES InpRenkoV3ATRTimeframe = PERIOD_D1; // ATR Timeframe For Dynamic Brick Sizing
 input int InpRenkoV3ATRPeriod = 14; // ATR Period For Dynamic Brick Sizing (Bars)
-input int InpRenkoV3HistoryDays = 5; // Renko History Lookback (Days)
+input int InpRenkoV3HistoryDays = 3; // Renko History Lookback (Days)
 input int InpRenkoV3LivePublishMs = 100; // Live Feed Publish Cadence (50..1000 ms)
 input datetime InpRenkoV3FixedStart = 0; // Fixed History Start Date (0 = Use Days Back)
 input bool InpRenkoV3TickHistory = false; // Build History From Broker Ticks (Off=M1)
@@ -1090,7 +1090,7 @@ input group "15. Dashboard & Visuals"
 sinput string DIV_DASHBOARD = "--- Dashboard & Refresh ---";
 input bool ShowDashboard = true; // Show Interactive EA Panel on Chart
 input bool InpShowWorkerPanels = false; // Show Panels on Spawned Worker Charts
-input bool InpLiveDragging = false; // Move Full Panel Live While Dragging
+input bool InpLiveDragging = true; // Move Full Panel Live While Dragging
 input bool InpOpaquePanel = true; // Opaque Panel (Blocks Chart Bleed-Through)
 input bool InpRefreshVisualsPerBar = true; // Refresh Overlays Once Per Bar (Saves CPU)
 
@@ -1174,10 +1174,10 @@ input bool EnableEmailAlerts = true; // Send Email Alerts (Requires MT5 Setup)
 input bool EnablePushAlerts = true; // Send Mobile Push Alerts (MetaQuotes ID)
 
 sinput string DIV_LOG_TIERS = "--- Logging & Diagnostics ---";
-input bool InpLogCritical = true; // Log Tier 1: Errors, Stops & Failures
-input bool InpLogImportant = true; // Log Tier 2: Trades & Phase Transitions
-input bool InpLogDebug = true; // Log Tier 3: Debug & Trace Details
-input bool InpLogEntrySignalDiagnostics = true; // Log Per-Bar Indicators & Pass/Fail Reasons
+input bool InpLogCritical = false; // Log Tier 1: Errors, Stops & Failures
+input bool InpLogImportant = false; // Log Tier 2: Trades & Phase Transitions
+input bool InpLogDebug = false; // Log Tier 3: Debug & Trace Details
+input bool InpLogEntrySignalDiagnostics = false; // Log Per-Bar Indicators & Pass/Fail Reasons
 
 sinput string DIV_COORDINATOR_BACKEND = "--- Coordinator & Compute Engine ---";
 input bool                 InpEnableCoordinator = true; // Run as Coordinator & Spawn Worker Charts
@@ -1185,7 +1185,7 @@ input int                  InpParallelMaxWorkerCharts = 8; // Max Spawned Worker
 input int                  InpParallelWorkerHeartbeatMs = 1000; // Worker Heartbeat Publish Cadence (ms)
 input ENUM_COMPUTE_BACKEND InpPrimaryComputeBackend = COMPUTE_BACKEND_DLL; // Compute Backend (C++ DLL / Python / MQL5)
 input bool                 InpAutoFailoverToPython = true; // Failover to Python if Primary DLL Fails
-input bool                 ForceTimerExecution = false; // Run Trading Loop on Timer (Low-Tick Mode)
+input bool                 ForceTimerExecution = true; // Run Trading Loop on Timer (Low-Tick Mode)
 
 sinput string DIV_SHADOW_AI = "--- Shadow Master AI Engine ---";
 input bool   InpEnableShadowMaster = true; // Enable Shadow Master AI Optimization
@@ -1350,7 +1350,7 @@ string MBP_DataModeToText(ENUM_MBP_DATA_MODE mode)
    {
       case MBP_DATA_HEIKEN_ASHI:  return "HEIKEN_ASHI";
       case MBP_DATA_CUSTOM_TIME:  return "CUSTOM_TIME";
-      case MBP_DATA_RENKO_V3:     return "RENKO_V3";
+      case MBP_DATA_RENKO_V3:     return "RENKO";
       default:                    return "LIVE";
    }
 }
@@ -3685,10 +3685,13 @@ string MBP_BuildWorkerAssignmentSignature(const string primarySymbol,
                                          const string chartSymbol,
                                          const string symbolsCsv)
 {
+   string modeExtra = "";
+   if(MBP_EffectiveDataMode() == MBP_DATA_CUSTOM_TIME)
+      modeExtra = "|" + IntegerToString(InpCustomTimeValue) + "|" + IntegerToString((int)InpCustomTimeUseSeconds);
    return MBP_SanitizeRuntimeToken(primarySymbol) + "|" +
           MBP_SanitizeRuntimeToken(chartSymbol) + "|" +
           MBP_SanitizeRuntimeToken(symbolsCsv) + "|" +
-          IntegerToString((int)MBP_EffectiveDataMode()) + "|" +
+          IntegerToString((int)MBP_EffectiveDataMode()) + modeExtra + "|" +
           IntegerToString((int)BotSystemMode) + "|" +
           MBP_SanitizeRuntimeToken(InpHedgeChannel) + "|" +
           IntegerToString((int)InpV3_EnableSQLiteBridge) + "|" +
@@ -4867,6 +4870,10 @@ string MasterBuildWorkerTemplateSignature()
           MBP_SanitizeRuntimeToken(InpHedgeChannel) + "|" +
           IntegerToString((int)InpV3_EnableSQLiteBridge) + "|" +
           IntegerToString((int)InpV3_AsyncHandshake) + "|" +
+          IntegerToString(InpCustomTimeValue) + "|" +
+          IntegerToString((int)InpCustomTimeUseSeconds) + "|" +
+          IntegerToString(InpCustomTimeHistoryDays) + "|" +
+          IntegerToString(InpHeikenAshiHistoryDays) + "|" +
           renkoSettings + "|" +
           IntegerToString((int)InpPrimaryComputeBackend) + "|" +
           ManualSymbols + "|" +
@@ -5177,7 +5184,7 @@ void MasterEnsureRuntimeWorkers()
       return;
 
    string templateName = MBP_WorkerTemplateName();
-   ENUM_TIMEFRAMES targetPeriod = MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3 ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
+   ENUM_TIMEFRAMES targetPeriod = MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()) ? PERIOD_M1 : (ENUM_TIMEFRAMES)ChartPeriod(0);
    if(runHousekeeping)
       MBP_CloseInactiveWorkerCharts(coordinatorKey);
 

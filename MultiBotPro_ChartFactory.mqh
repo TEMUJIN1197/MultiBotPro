@@ -247,7 +247,7 @@ public:
          m_customSymbol = MBP_RenkoV3OutputSymbol(m_symbol);
 
       if(m_chartType == MBP_CHART_HEIKEN_ASHI)
-         m_heikenAshi.Init(m_symbol, m_customSymbol, _Period, m_historyDays);
+         m_heikenAshi.Init(m_symbol, m_customSymbol, PERIOD_M1, m_historyDays);
       else if(m_chartType == MBP_CHART_CUSTOM_TIME)
          m_customTime.Init(m_symbol, m_customSymbol, value, m_historyDays);
    }
@@ -612,11 +612,10 @@ private:
       if(m_chartID != previousChartID)
       {
          ApplyChartStyles(m_chartID);
-         if(m_chartType == MBP_CHART_RENKO_V3)
-         {
-            ChartSetInteger(m_chartID, CHART_MODE, CHART_CANDLES);
-            ChartSetInteger(m_chartID, CHART_FOREGROUND, false);
-         }
+         ChartSetInteger(m_chartID, CHART_MODE, CHART_CANDLES);
+         ChartSetInteger(m_chartID, CHART_SHOW_BID_LINE, true);
+         ChartSetInteger(m_chartID, CHART_SHOW_ASK_LINE, true);
+         ChartSetInteger(m_chartID, CHART_FOREGROUND, false);
       }
       return true;
    }

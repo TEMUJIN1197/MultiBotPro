@@ -1622,7 +1622,10 @@ bool CreatePanel(string name, bool isMaster)
       if(m_minimized) return;
 
       // PnL Values
-      string m_txt = "Tot: $" + DoubleToString(st.master_pnl, 2) + "  Day: $" + DoubleToString(st.master_daily_pnl, 2);
+      string m_sign = (st.master_pnl >= 0.0) ? "+$" : "-$";
+      string d_sign = (st.master_daily_pnl >= 0.0) ? "+$" : "-$";
+      string m_txt = "Eq: " + m_sign + DoubleToString(MathAbs(st.master_pnl), 2) +
+                     "  Day: " + d_sign + DoubleToString(MathAbs(st.master_daily_pnl), 2);
       color m_color = clrWhite;
       if(st.is_daily_stopped)      m_color = C'255,50,50';
       else if(st.is_total_stopped) m_color = C'255,140,0';

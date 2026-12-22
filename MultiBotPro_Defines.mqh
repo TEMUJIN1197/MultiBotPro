@@ -42,7 +42,7 @@ enum ENUM_MBP_DATA_MODE
    MBP_DATA_LIVE,          // Base/live broker chart
    MBP_DATA_HEIKEN_ASHI,   // Heiken Ashi
    MBP_DATA_CUSTOM_TIME,   // Custom timeframe
-   MBP_DATA_RENKO_V3      // Native Renko V3 chart
+   MBP_DATA_RENKO_V3      // Renko
 };
 
 enum ENUM_COMPUTE_BACKEND {

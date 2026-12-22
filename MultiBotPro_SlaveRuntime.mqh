@@ -18,6 +18,7 @@ ulong    g_SlaveLastResetClickMs  = 0;
 ulong    g_SlaveLastBalanceDeal   = 0;
 double   g_SlaveStartEquity       = 0;
 double   g_SlaveStartBalance      = 0;
+double   g_SlaveMasterBaseEquity  = 0.0;
 bool     g_MasterStopped          = false;
 ulong    g_SlaveLastProcessedMasterTicket = 0;
 bool     g_SlaveResetPendingAck   = false;
@@ -170,6 +171,8 @@ void Slave_SaveBaseline()
    GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveStartEq"), g_SlaveStartEquity);
    GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveStartBal"), g_SlaveStartBalance);
    GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveResetID"), (double)g_SlaveLocalResetID);
+   if(g_SlaveMasterBaseEquity > 0.0)
+      GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
 }
 
 bool Slave_LoadOrInitBaseline()
@@ -233,10 +236,22 @@ bool Slave_LoadOrInitBaseline()
       }
    }
 
+   if(loaded)
+   {
+      string gvMasterEq = Slave_AccountGVKey(ch, "SlaveMasterBaseEq");
+      if(GlobalVariableCheck(gvMasterEq))
+      {
+         double savedMasterEq = GlobalVariableGet(gvMasterEq);
+         if(savedMasterEq > 0.0 && savedMasterEq < 100000000.0)
+            g_SlaveMasterBaseEquity = savedMasterEq;
+      }
+   }
+
    if(!loaded)
    {
       g_SlaveStartEquity = currentEq;
       g_SlaveStartBalance = currentBal;
+      g_SlaveMasterBaseEquity = 0.0;
       g_SlaveLocalResetID = 0;
       g_SlaveLastBalanceDeal = 0;
       g_SlaveHasPersistedResetId = false;
@@ -333,7 +348,9 @@ void Slave_WriteRuntimeState(HedgeState &state, const bool forceWrite = false);
 void Slave_WriteActiveMasterTickets();
 bool Slave_IsBridgeEnabled();
 bool Slave_IsSQLiteRuntimeEnabled();
-double Slave_GetLivePnL();
+   double Slave_GetLivePnL();
+   void   Slave_SyncMasterBaseEquity(const HedgeState &state, const bool forceReset);
+   double Slave_GetLiveMasterEquityDelta(const HedgeState &state);
 string BuildSlavePanelStatusText();
 datetime Slave_GetNewYorkTime();
 bool Slave_CanUseFileFallback(const bool sqliteEnabled);
@@ -504,6 +521,11 @@ void Slave_OnTimer()
                g_SlaveStartEquity = curEq;
             if(curBal > 0.0)
                g_SlaveStartBalance = curBal;
+            if(g_SlaveHasCachedMasterState && g_SlaveCachedMasterState.master_current_equity > 0.0)
+            {
+               g_SlaveMasterBaseEquity = g_SlaveCachedMasterState.master_current_equity;
+               GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
+            }
             g_SlaveResetPendingAck = true;
             g_SlaveResetPendingAtMs = nowMs;
             g_SlaveHasPersistedResetId = true;
@@ -568,12 +590,14 @@ void Slave_OnTimer()
          // First attach to an existing Master: adopt its reset_id without discarding Slave baseline.
          g_SlaveLocalResetID = state.reset_id;
          g_SlaveHasPersistedResetId = true;
+         Slave_SyncMasterBaseEquity(state, false);
          Slave_SaveBaseline();
       }
       else if(g_SlaveResetPendingAck && ackNowMs >= g_SlaveResetPendingAtMs && (ackNowMs - g_SlaveResetPendingAtMs) <= 60000)
       {
          g_SlaveResetPendingAck = false;
          g_SlaveLocalResetID = state.reset_id;
+         Slave_SyncMasterBaseEquity(state, true);
          Slave_SaveBaseline();
       }
       else
@@ -586,11 +610,18 @@ void Slave_OnTimer()
             g_SlaveStartEquity = curEq;
          if(curBal > 0.0)
             g_SlaveStartBalance = curBal;
+         Slave_SyncMasterBaseEquity(state, true);
          Slave_SaveBaseline();
          forceStateWrite = true;
       }
    }
 
+   if(stateLoaded)
+   {
+      Slave_SyncMasterBaseEquity(state, false);
+      state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
+      state.master_start_equity = (g_SlaveMasterBaseEquity > 0.0 ? g_SlaveMasterBaseEquity : state.master_start_equity);
+   }
    state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
    state.slave_pnl = Slave_GetLivePnL();
    state.last_heartbeat = (ulong)TimeGMT();
@@ -709,6 +740,26 @@ double Slave_GetLivePnL()
          return 0.0;
    }
    return (eq - g_SlaveStartEquity);
+}
+
+void Slave_SyncMasterBaseEquity(const HedgeState &state, const bool forceReset)
+{
+   double liveMasterEq = (state.master_current_equity > 0.0 ? state.master_current_equity : state.master_start_equity);
+   if(liveMasterEq <= 0.0)
+      return;
+   if(forceReset || g_SlaveMasterBaseEquity <= 0.0)
+   {
+      g_SlaveMasterBaseEquity = (forceReset ? liveMasterEq : (state.master_start_equity > 0.0 ? state.master_start_equity : liveMasterEq));
+      string ch = Slave_GetChannelName();
+      GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
+   }
+}
+
+double Slave_GetLiveMasterEquityDelta(const HedgeState &state)
+{
+   if(state.master_current_equity > 0.0 && g_SlaveMasterBaseEquity > 0.0)
+      return (state.master_current_equity - g_SlaveMasterBaseEquity);
+   return state.master_pnl;
 }
 
 double Slave_ClampDouble(const double value, const double minValue, const double maxValue)
@@ -1376,25 +1427,21 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    }
 
    double baseRatio = state.slave_target_gain / state.master_target_risk;
-   double baselineCash = sig.risk_money * baseRatio;
-   if(baselineCash <= 0.0)
-      return -1.0;
+   const double masterDelta = Slave_GetLiveMasterEquityDelta(state);
+   const double slaveDelta  = Slave_GetLivePnL();
 
-   const double liveSlavePnL = Slave_GetLivePnL();
-   double masterDD = MathMax(0.0, -state.master_pnl);
-   double masterProgress = Slave_ClampDouble(masterDD / state.master_target_risk, 0.0, 1.0);
-   double targetSlavePnL = state.slave_target_gain * masterProgress;
-   double progressGap = targetSlavePnL - liveSlavePnL;
-   double desiredTradeCash = baselineCash;
+   // Simplified equity-delta ratio:
+   // - masterDelta > 0 means Master equity rose above base (more room before Master hits -master_target_risk).
+   // - masterDelta < 0 means Master equity fell below base (less room before Master hits -master_target_risk).
+   // - slaveDelta  > 0 means Slave equity rose above base (less remaining gain needed to reach +slave_target_gain).
+   // - slaveDelta  < 0 means Slave equity fell below base (more remaining gain needed to reach +slave_target_gain).
+   double remainingMasterRisk = MathMax(0.10 * state.master_target_risk, state.master_target_risk + masterDelta);
+   double remainingSlaveGain  = state.slave_target_gain - slaveDelta;
+   double effectiveRatio = baseRatio;
+   if(remainingSlaveGain > 0.0)
+      effectiveRatio = Slave_ClampDouble(remainingSlaveGain / remainingMasterRisk, 0.50 * baseRatio, 1.50 * baseRatio);
 
-   if(liveSlavePnL < state.slave_target_gain)
-   {
-      double signalWeight = Slave_ClampDouble(sig.risk_money / state.master_target_risk, 0.08, 0.18);
-      double rawCorrection = progressGap * signalWeight * 0.40;
-      double correction = Slave_ClampDouble(rawCorrection, -0.20 * baselineCash, 0.30 * baselineCash);
-      desiredTradeCash = MathMax(0.0, baselineCash + correction);
-   }
-
+   double desiredTradeCash = sig.risk_money * effectiveRatio;
    if(desiredTradeCash <= 0.0)
       return -1.0;
 
@@ -1621,6 +1668,8 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, "master_state_unavailable");
          return;
       }
+      Slave_SyncMasterBaseEquity(state, false);
+      state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
       state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
 
@@ -1790,6 +1839,8 @@ void Slave_CheckProposals()
    bool stateLoaded = Slave_LoadLatestMasterState(state);
    if(stateLoaded)
    {
+      Slave_SyncMasterBaseEquity(state, false);
+      state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
       state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
    }
