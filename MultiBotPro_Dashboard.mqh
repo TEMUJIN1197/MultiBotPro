@@ -1358,9 +1358,9 @@ void UpdateDashboard(int dummyIndex)
 {
    if(DashboardCollapsed || G_IS_DEINIT) return;
 
-   // [OPTIONAL] Throttle Redraws internally if called from multiple sources
+   // Throttle redraws internally if called from multiple sources
    static uint lastDraw = 0;
-   uint redrawThrottleMs = IsWorkerDashboardMode() ? 500 : ((ShowManualSection || ShowTradeList || Panel_IsModifying) ? 50 : 75);
+   uint redrawThrottleMs = IsWorkerDashboardMode() ? 1000 : ((ShowManualSection || ShowTradeList || Panel_IsModifying) ? 150 : 500);
    if(!G_ForceDashboardRefresh && GetTickCount() - lastDraw < redrawThrottleMs) return;
    bool forceDashboardRefresh = G_ForceDashboardRefresh;
    G_ForceDashboardRefresh = false;
@@ -1408,14 +1408,76 @@ void UpdateDashboard(int dummyIndex)
    int hbVisState = hbVisible ? 1 : 0;
    if(forceDashboardRefresh || hbVisState != s_lastHbVis)
    {
-      SyncDashboardHeartbeatLayout();
       SetDashboardHeartbeatVisible(hbVisible);
       s_lastHbVis = hbVisState;
       anyUiChanged = true;
    }
 
-   // 3. Update Multi-Symbol Table
+   // 3. Update Multi-Symbol Table (single-pass position aggregation across all rows)
    int rowCount = GetDashboardRowCount();
+   double rowProfit[];
+   bool   rowHasPos[];
+   int    rowGridLegs[];
+   int    rowZoneLegs[];
+   int    rowStacks[];
+   bool   rowProtectedSL[];
+   string rowExecSym[];
+   ArrayResize(rowProfit, rowCount);      ArrayInitialize(rowProfit, 0.0);
+   ArrayResize(rowHasPos, rowCount);      ArrayInitialize(rowHasPos, false);
+   ArrayResize(rowGridLegs, rowCount);    ArrayInitialize(rowGridLegs, 0);
+   ArrayResize(rowZoneLegs, rowCount);    ArrayInitialize(rowZoneLegs, 0);
+   ArrayResize(rowStacks, rowCount);      ArrayInitialize(rowStacks, 0);
+   ArrayResize(rowProtectedSL, rowCount); ArrayInitialize(rowProtectedSL, false);
+   ArrayResize(rowExecSym, rowCount);
+   for(int r = 0; r < rowCount; r++)
+   {
+      int si = GetDashboardSymbolIndexByRow(r);
+      rowExecSym[r] = (si >= 0 && si < ArraySize(SymbolData)) ? GetBaseSymbol(SymbolData[si].symbol) : "";
+      if(rowExecSym[r] == "" && si >= 0 && si < ArraySize(SymbolData))
+         rowExecSym[r] = SymbolData[si].symbol;
+   }
+   if(rowCount > 0)
+   {
+      int posTotal = PositionsTotal();
+      for(int p = 0; p < posTotal; p++)
+      {
+         ulong ticket = PositionGetTicket(p);
+         if(ticket == 0 || !PositionSelectByTicket(ticket))
+            continue;
+         long magic = PositionGetInteger(POSITION_MAGIC);
+         bool isApp = IsAppTrade(magic);
+         bool isAnyBot = IsAnyBotTrade(magic);
+         if(!isApp && !isAnyBot)
+            continue;
+         string posSym = PositionGetString(POSITION_SYMBOL);
+         for(int r = 0; r < rowCount; r++)
+         {
+            if(rowExecSym[r] == "" || posSym != rowExecSym[r])
+               continue;
+            if(isApp)
+            {
+               ulong posID = PositionGetInteger(POSITION_IDENTIFIER);
+               rowProfit[r] += PositionGetDouble(POSITION_PROFIT) +
+                               PositionGetDouble(POSITION_SWAP) +
+                               GetPositionCommission(posID);
+               rowHasPos[r] = true;
+            }
+            if(isAnyBot)
+            {
+               if(PositionGetDouble(POSITION_SL) > 0.0)
+                  rowProtectedSL[r] = true;
+               string c = PositionGetString(POSITION_COMMENT);
+               if(StringFind(c, "Stack") >= 0)
+                  rowStacks[r]++;
+               else if(StringFind(c, "Zone") >= 0)
+                  rowZoneLegs[r]++;
+               else if(StringFind(c, "Grid") >= 0)
+                  rowGridLegs[r]++;
+            }
+         }
+      }
+   }
+
    for(int row = 0; row < rowCount; row++)
    {
       int symbolIndex = GetDashboardSymbolIndexByRow(row);
@@ -1424,15 +1486,53 @@ void UpdateDashboard(int dummyIndex)
 
       string idx = IntegerToString(row);
       string sym = SymbolData[symbolIndex].symbol;
-      string displaySym = GetBaseSymbol(sym); 
-      
-      // Calculate P/L
-      double profit = GetDashboardSymbolFloatingProfit(symbolIndex);
+      string displaySym = GetBaseSymbol(sym);
 
-      // Status
-      string statusStr;
-      color statColor;
-      ResolveDashboardStatus(symbolIndex, statusStr, statColor);
+      // P/L (pre-aggregated in single pass above)
+      double profit = rowProfit[row];
+
+      // Status (use single-pass snapshot for coordinator/master)
+      string statusStr = "Idle";
+      color statColor = clrGray;
+      if(m_total_stop_hit)
+      {
+         statusStr = "Total Stop";
+         statColor = clrOrangeRed;
+      }
+      else if(m_daily_stop_hit)
+      {
+         statusStr = "Daily Stop";
+         statColor = clrRed;
+      }
+      else if(IsPaused)
+      {
+         statusStr = "Paused";
+         statColor = clrRed;
+      }
+      else if(IsParallelCoordinatorMode())
+      {
+         if(RiskMode == RISK_MODE_GRID)
+         {
+            if(rowStacks[row] > 0) { statusStr = "Trail+Stk " + IntegerToString(rowStacks[row]); statColor = clrLime; }
+            else if(rowProtectedSL[row] && rowGridLegs[row] > 0) { statusStr = "Trail Basket"; statColor = clrLime; }
+            else if(rowGridLegs[row] > 0) { statusStr = "Grid Lvl " + IntegerToString(rowGridLegs[row]); statColor = clrAqua; }
+         }
+         else if(RiskMode == RISK_MODE_ZONE_RECOVERY)
+         {
+            if(rowStacks[row] > 0 || (rowProtectedSL[row] && rowZoneLegs[row] > 0)) { statusStr = "Trail Zone"; statColor = clrLime; }
+            else if(rowZoneLegs[row] > 0) { statusStr = "Zone Seq " + IntegerToString(rowZoneLegs[row]); statColor = clrOrange; }
+         }
+         else
+         {
+            if(rowStacks[row] > 0) { statusStr = "Trail+Stk " + IntegerToString(rowStacks[row]); statColor = clrLime; }
+            else if(rowProtectedSL[row]) { statusStr = "Active"; statColor = clrLime; }
+         }
+         if(statusStr == "Idle" && rowHasPos[row]) { statusStr = "Active"; statColor = clrLime; }
+      }
+      else
+      {
+         ResolveDashboardStatus(symbolIndex, statusStr, statColor);
+      }
 
       if(row >= ArraySize(g_DashRowCache))
          ArrayResize(g_DashRowCache, row + 1, 16);

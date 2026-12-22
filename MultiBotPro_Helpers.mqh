@@ -536,7 +536,7 @@ double GetPositionCommission(ulong pos_id)
    {
       if(g_PosCommCache[c].posId == pos_id)
       {
-         if((nowMs - g_PosCommCache[c].cachedAtMs) < 10000)
+         if((nowMs - g_PosCommCache[c].cachedAtMs) < 60000)
             return g_PosCommCache[c].commission;
          break;
       }

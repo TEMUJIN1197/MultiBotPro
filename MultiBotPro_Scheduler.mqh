@@ -134,7 +134,7 @@ void MBP_Gov_RefreshTelemetry(const bool force = false)
 {
    ulong nowMs = GetTickCount64();
    if(!force && g_SrgLastTelemetryPollMs > 0 && nowMs >= g_SrgLastTelemetryPollMs &&
-      (nowMs - g_SrgLastTelemetryPollMs) < 100)
+      (nowMs - g_SrgLastTelemetryPollMs) < 500)
       return;
    g_SrgLastTelemetryPollMs = nowMs;
 
@@ -307,7 +307,7 @@ bool MBP_Gov_IsCurrentChartDegraded()
 
    ulong nowMs = GetTickCount64();
    if(g_SrgLastDegradedCheckMs > 0 && nowMs >= g_SrgLastDegradedCheckMs &&
-      (nowMs - g_SrgLastDegradedCheckMs) < 250)
+      (nowMs - g_SrgLastDegradedCheckMs) < 1000)
       return g_SrgCurrentChartDegraded;
    g_SrgLastDegradedCheckMs = nowMs;
 
@@ -600,7 +600,7 @@ void MBP_Gov_GovernExternalWorkers()
 
    static ulong s_lastGovMs = 0;
    ulong nowMs = GetTickCount64();
-   if(s_lastGovMs > 0 && nowMs >= s_lastGovMs && (nowMs - s_lastGovMs) < 2000)
+   if(s_lastGovMs > 0 && nowMs >= s_lastGovMs && (nowMs - s_lastGovMs) < 10000)
       return;
    s_lastGovMs = nowMs;
 

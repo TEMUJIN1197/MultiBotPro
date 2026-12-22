@@ -195,6 +195,7 @@ protected:
    double                    m_lastCustomBid;
    double                    m_lastCustomAsk;
    ulong                     m_lastPreviewPublishMs;
+   ulong                     m_lastPreviewRedrawMs;
    ulong                     m_previewIntervalMs;
 
    // Live quote dedup state (matching CRenkoV3Engine)
@@ -362,6 +363,7 @@ protected:
       m_lastCustomBid = 0.0;
       m_lastCustomAsk = 0.0;
       m_lastPreviewPublishMs = 0;
+      m_lastPreviewRedrawMs = 0;
       m_lastPumpedQuoteMsc = 0;
       m_lastPumpedBid = 0.0;
       m_lastPumpedAsk = 0.0;
@@ -897,7 +899,16 @@ protected:
       ulong nowMs = GetTickCount64();
       m_lastPreviewPublishMs = nowMs;
       if(m_chartId > 0 && (barCompleted || rateChanged || tickChanged) && !MBP_IsTerminalUiPriorityActive())
-         ChartRedraw(m_chartId);
+      {
+         int p = MBP_Gov_PressureState();
+         ulong redrawMinMs = (p >= MBP_GOV_PRESSURE_RED) ? 1000 : ((p == MBP_GOV_PRESSURE_ORANGE) ? 500 : 250);
+         if(barCompleted || m_lastPreviewRedrawMs == 0 || nowMs < m_lastPreviewRedrawMs ||
+            (nowMs - m_lastPreviewRedrawMs) >= redrawMinMs)
+         {
+            m_lastPreviewRedrawMs = nowMs;
+            ChartRedraw(m_chartId);
+         }
+      }
       return true;
    }
 
@@ -912,7 +923,7 @@ protected:
             m_announcedSeq = m_committedSeq;
       }
       ulong nowMs = GetTickCount64();
-      if(forceHeartbeat || m_lastHeartbeatMs == 0 || nowMs < m_lastHeartbeatMs || (nowMs - m_lastHeartbeatMs) >= 1000)
+      if(forceHeartbeat || m_lastHeartbeatMs == 0 || nowMs < m_lastHeartbeatMs || (nowMs - m_lastHeartbeatMs) >= 3000)
       {
          if(GlobalVariableSet(MBP_SyntheticReadyKey(m_customSymbol), (double)nowMs) != 0)
             m_lastHeartbeatMs = nowMs;
@@ -1409,7 +1420,7 @@ public:
       m_lastPreviewSlot(0), m_lastPreviewOpen(0.0), m_lastPreviewHigh(0.0),
       m_lastPreviewLow(0.0), m_lastPreviewClose(0.0), m_lastPreviewVol(0),
       m_lastCustomBid(0.0), m_lastCustomAsk(0.0), m_lastPreviewPublishMs(0),
-      m_previewIntervalMs(100), m_lastPumpedQuoteMsc(0), m_lastPumpedBid(0.0),
+      m_lastPreviewRedrawMs(0), m_previewIntervalMs(200), m_lastPumpedQuoteMsc(0), m_lastPumpedBid(0.0),
       m_lastPumpedAsk(0.0), m_lastSpread(0.0), m_historyBuilt(false)
    {
       ArrayFree(m_minRates);
@@ -1671,9 +1682,15 @@ public:
       m_lastSpread = spread;
 
       ulong nowMs = GetTickCount64();
+      int pressure = MBP_Gov_PressureState();
+      ulong effPreviewMs = (ulong)MathMax(150, MathMin(1000, (long)m_previewIntervalMs));
+      if(pressure >= MBP_GOV_PRESSURE_RED)
+         effPreviewMs = (ulong)MathMax(600, (long)(effPreviewMs * 3));
+      else if(pressure == MBP_GOV_PRESSURE_ORANGE)
+         effPreviewMs = (ulong)MathMax(350, (long)(effPreviewMs * 2));
       bool previewDue = (m_lastPreviewPublishMs == 0 ||
                          nowMs < m_lastPreviewPublishMs ||
-                         (nowMs - m_lastPreviewPublishMs) >= m_previewIntervalMs);
+                         (nowMs - m_lastPreviewPublishMs) >= effPreviewMs);
       if(barCompleted || (previewDue && !MBP_IsTerminalUiPriorityActive()))
          PublishLivePreviewBar(spread, barCompleted);
 

@@ -10,9 +10,9 @@
 #include <Arrays\ArrayObj.mqh>
 
 #define DASH_BUTTON_HANDOFF_MS 250
-#define DASH_HEARTBEAT_CYCLE_MS 3000
-#define DASH_HEARTBEAT_ACTIVE_MS 1500
-#define DASH_HEARTBEAT_BLINK_MS 250
+#define DASH_HEARTBEAT_CYCLE_MS 4000
+#define DASH_HEARTBEAT_ACTIVE_MS 2000
+#define DASH_HEARTBEAT_BLINK_MS 1000
 #define DASH_DRAG_THRESHOLD_PX 5
 
 class CChartFactory;
@@ -1011,15 +1011,41 @@ int MBP_ShadowLaunchStatus(long thread,bool release);
 
 //+------------------------------------------------------------------+
 //| High-Performance Global Redraw Gatekeeper                        |
-//| Caps UI redraw frequency to ~30 FPS (33ms) per chart ID          |
+//| Caps UI redraw frequency to ~6.7 FPS (150ms) per chart ID        |
 //+------------------------------------------------------------------+
 inline void RequestChartRedraw(const long chartId = 0, const bool force = false)
 {
-   static ulong lastRedrawMs = 0;
+   static long  s_chartIds[16];
+   static ulong s_lastRedrawMs[16];
+   static int   s_count = 0;
+
    ulong now = GetTickCount64();
-   if(!force && lastRedrawMs > 0 && (now - lastRedrawMs) < 33)
+   int slot = -1;
+   for(int i = 0; i < s_count; i++)
+   {
+      if(s_chartIds[i] == chartId)
+      {
+         slot = i;
+         break;
+      }
+   }
+   if(slot < 0)
+   {
+      if(s_count < 16)
+      {
+         slot = s_count++;
+         s_chartIds[slot] = chartId;
+         s_lastRedrawMs[slot] = 0;
+      }
+      else
+      {
+         slot = 0;
+      }
+   }
+   if(!force && s_lastRedrawMs[slot] > 0 && now >= s_lastRedrawMs[slot] &&
+      (now - s_lastRedrawMs[slot]) < 150)
       return;
-   lastRedrawMs = now;
+   s_lastRedrawMs[slot] = now;
    ChartRedraw(chartId);
 }
 

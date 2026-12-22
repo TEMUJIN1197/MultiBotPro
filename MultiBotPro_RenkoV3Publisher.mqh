@@ -29,6 +29,7 @@ private:
    long     m_live_tick_count;
    long     m_last_preview_tick_vol;
    long     m_chart_id;
+   ulong    m_last_preview_redraw_ms;
 
    void ComputeBatchTickVolumes(const SRenkoV3Brick &bricks[], const int count, long &outVols[])
    {
@@ -151,7 +152,8 @@ public:
                          m_last_preview_low(0.0), m_last_preview_close(0.0),
                          m_last_custom_bid(0.0), m_last_custom_ask(0.0),
                          m_source(""), m_live_seq(0), m_live_tick_count(0),
-                         m_last_preview_tick_vol(0), m_chart_id(0) {}
+                         m_last_preview_tick_vol(0), m_chart_id(0),
+                         m_last_preview_redraw_ms(0) {}
 
    void SetSourceSymbol(const string source_symbol) { m_source = source_symbol; }
    void SetChartId(const long chart_id) { m_chart_id = chart_id; }
@@ -207,6 +209,7 @@ public:
       m_live_seq = 0;
       m_live_tick_count = 0;
       m_last_preview_tick_vol = 0;
+      m_last_preview_redraw_ms = 0;
    }
 
    string LastFailure() const { return m_last_failure; }
@@ -347,7 +350,17 @@ public:
       }
       m_has_preview_rate = true;
       if(m_chart_id > 0 && (rateChanged || tickChanged) && !MBP_IsTerminalUiPriorityActive())
-         ChartRedraw(m_chart_id);
+      {
+         ulong nowMs = GetTickCount64();
+         int p = MBP_Gov_PressureState();
+         ulong redrawMinMs = (p >= MBP_GOV_PRESSURE_RED) ? 1000 : ((p == MBP_GOV_PRESSURE_ORANGE) ? 500 : 250);
+         if(m_last_preview_redraw_ms == 0 || nowMs < m_last_preview_redraw_ms ||
+            (nowMs - m_last_preview_redraw_ms) >= redrawMinMs)
+         {
+            m_last_preview_redraw_ms = nowMs;
+            ChartRedraw(m_chart_id);
+         }
+      }
       return true;
    }
 

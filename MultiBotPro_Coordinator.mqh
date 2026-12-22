@@ -103,10 +103,23 @@ public:
       // bridge, and housekeeping work can lengthen the live quote interval.
       ProcessSyntheticPump(timerNowMs, coordinatorMode);
 
-      // Manage coordinator worker spawning/reconciliation BEFORE P4 dashboard visuals,
-      // with a guaranteed 2.5s floor so GOV:RED or slow redraws cannot starve new symbols/mode switches.
-      uint coordFloorMs = 2500;
-      uint coordCadenceMs = MathMin(coordFloorMs, MBP_Gov_ScaleIntervalMs(2000, MBP_PRIO_P3_IPC_SYNC));
+      // Manage coordinator worker spawning/reconciliation BEFORE P4 dashboard visuals.
+      // Keep 2.5s floor when any slot is unready; relax to 5s once all workers are healthy.
+      bool hasUnreadySlot = false;
+      int slotCount = ArraySize(G_WorkerSlots);
+      if(slotCount <= 0)
+         hasUnreadySlot = true;
+      for(int ws = 0; ws < slotCount; ws++)
+      {
+         if(G_WorkerSlots[ws].symbol != "" &&
+            (G_WorkerSlots[ws].chartId <= 0 || G_WorkerSlots[ws].lastHeartbeat <= 0))
+         {
+            hasUnreadySlot = true;
+            break;
+         }
+      }
+      uint coordFloorMs = hasUnreadySlot ? 2500 : 5000;
+      uint coordCadenceMs = MathMin(coordFloorMs, MBP_Gov_ScaleIntervalMs(hasUnreadySlot ? 2000 : 4000, MBP_PRIO_P3_IPC_SYNC));
       bool coordFloorDue = (coordinatorMode &&
                             (m_lastCoordinatorManageMs == 0 || timerNowMs < m_lastCoordinatorManageMs ||
                              (timerNowMs - m_lastCoordinatorManageMs) >= coordFloorMs));
@@ -123,10 +136,12 @@ public:
 
       bool uiPriority = MasterIsUiPriorityWindowActive();
 
-      // Dashboard UI management (P4 Visuals: scaled by Governor, with guaranteed 2s floor on Master/Coordinator)
+      // Dashboard UI management (P4 Visuals: scaled by Governor with bounded floor)
+      int dashPressure = MBP_Gov_PressureState();
+      uint dashFloorMs = (dashPressure >= MBP_GOV_PRESSURE_RED) ? 3000 : ((dashPressure == MBP_GOV_PRESSURE_ORANGE) ? 2000 : 1000);
       uint dashboardCadenceMs = uiPriority
                                 ? 150
-                                : MathMin((uint)2000, MBP_Gov_ScaleIntervalMs(500, MBP_PRIO_P4_VISUAL_DIAG));
+                                : MathMin(dashFloorMs, MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P4_VISUAL_DIAG));
       bool runDashboardUi = false;
       if(G_ForceDashboardRefresh)
       {
@@ -170,7 +185,7 @@ public:
       }
 
       // Sync system state with current account after urgent UI control work (P3).
-      uint syncCadenceMs = MBP_Gov_ScaleIntervalMs(500, MBP_PRIO_P3_IPC_SYNC);
+      uint syncCadenceMs = MBP_Gov_ScaleIntervalMs(1000, MBP_PRIO_P3_IPC_SYNC);
       if(MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
          ShouldRun(m_lastAccountSyncMs, timerNowMs, syncCadenceMs))
       {
@@ -212,8 +227,9 @@ public:
       // License verification
       VerifyLicensePeriodic(workerMode);
 
-      // Tester support
-      if(ShouldRun(m_lastTesterSupportMs, timerNowMs, 250))
+      // Tester support (throttled to 500ms on live charts)
+      uint testerCadenceMs = MQLInfoInteger(MQL_TESTER) ? 250 : 500;
+      if(ShouldRun(m_lastTesterSupportMs, timerNowMs, testerCadenceMs))
          HandleTesterMode(workerMode, coordinatorMode);
 
       ulong totalMs = GetTickCount64() - t0;
@@ -404,7 +420,7 @@ private:
    void PerformMaintenance(ulong timerNowMs)
    {
       bool uiPriorityActive = MasterIsUiPriorityWindowActive();
-      uint bankSaveIntervalMs = 10000;
+      uint bankSaveIntervalMs = 60000;
 
       if(timerNowMs - m_lastBankSaveMs >= bankSaveIntervalMs)
       {
@@ -412,7 +428,7 @@ private:
          m_lastBankSaveMs = timerNowMs;
       }
 
-      uint housekeepingIntervalMs = MBP_Gov_ScaleIntervalMs(uiPriorityActive ? 5000 : 1000, MBP_PRIO_P5_BACKGROUND);
+      uint housekeepingIntervalMs = MBP_Gov_ScaleIntervalMs(uiPriorityActive ? 15000 : 10000, MBP_PRIO_P5_BACKGROUND);
       if(m_lastDeferredHousekeepingMs == 0 || timerNowMs < m_lastDeferredHousekeepingMs ||
          (timerNowMs - m_lastDeferredHousekeepingMs) >= housekeepingIntervalMs)
       {
@@ -431,9 +447,9 @@ private:
       // pumped in the same pass. Keep this cadence stable during panel use;
       // the worker DLLs process independently and this publisher call is the
       // short operation that hands each worker its latest forming brick.
-      if(MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+      if(MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
       {
-         // OnTimer() pumps MasterPumpRenkoV3LiveFeeds() / MasterPumpWorkerRenkoV3Feeds()
+         // OnTimer() pumps MasterPumpSyntheticLiveFeeds() / MasterPumpWorkerSyntheticFeeds()
          // ahead of ProcessCycle(), so avoid double-pumping inside the same timer pass.
          m_lastSyntheticPumpMs = timerNowMs;
          return;
@@ -519,8 +535,11 @@ private:
       if(MQLInfoInteger(MQL_TESTER) && !workerMode)
          MasterPollDashboardButtons();
 
-      const bool renko = MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3;
-      if((ForceTimerExecution || renko) && !MasterIsUiPriorityWindowActive() && !coordinatorMode)
+      const bool isTester = (bool)MQLInfoInteger(MQL_TESTER);
+      const bool ticksStale = (G_LastRealTickMs == 0 || (GetTickCount64() - G_LastRealTickMs) >= 1000);
+      const bool renko = (MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3);
+      if((isTester || ((ForceTimerExecution || renko) && ticksStale)) &&
+         !MasterIsUiPriorityWindowActive() && !coordinatorMode)
          Master_OnTick();
    }
 

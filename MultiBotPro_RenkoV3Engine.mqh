@@ -40,9 +40,9 @@ private:
       const long seq = m_feed.PublishedBricks();
       const long tick_msc = m_feed.LastTickTime();
       const bool dirty_brick = (seq != m_saved_sequence &&
-                                (m_last_save == 0 || now - m_last_save >= 5000));
+                                (m_last_save == 0 || now - m_last_save >= 30000));
       const bool dirty_tick = (tick_msc != m_saved_tick_msc &&
-                               (m_last_save == 0 || now - m_last_save >= 30000));
+                               (m_last_save == 0 || now - m_last_save >= 120000));
       if(!dirty_brick && !dirty_tick)
          return;
       m_last_save = now;
@@ -298,9 +298,15 @@ public:
                                   effQuote.bid != m_last_preview_bid ||
                                   effQuote.ask != m_last_preview_ask);
       const bool brick_completed = (sequence != m_announced_sequence);
+      const int pressure = MBP_Gov_PressureState();
+      ulong eff_preview_ms = (ulong)MathMax(150, MathMin(1000, (long)m_preview_interval_ms));
+      if(pressure >= MBP_GOV_PRESSURE_RED)
+         eff_preview_ms = (ulong)MathMax(600, (long)(eff_preview_ms * 3));
+      else if(pressure == MBP_GOV_PRESSURE_ORANGE)
+         eff_preview_ms = (ulong)MathMax(350, (long)(eff_preview_ms * 2));
       const bool preview_due = (m_last_preview_publish_ms == 0 ||
                                 now < m_last_preview_publish_ms ||
-                                (now - m_last_preview_publish_ms) >= m_preview_interval_ms);
+                                (now - m_last_preview_publish_ms) >= eff_preview_ms);
       if(brick_completed || (quote_changed && preview_due && !MBP_IsTerminalUiPriorityActive()))
       {
          if(m_feed.PublishPreview(effQuote, m_preview))
@@ -319,7 +325,7 @@ public:
             GlobalVariableSet(MBP_RenkoV3SequenceKey(m_output), (double)sequence) != 0)
             m_announced_sequence = sequence;
       }
-      if(m_announced_sequence == sequence && now - m_last_heartbeat >= 1000 &&
+      if(m_announced_sequence == sequence && now - m_last_heartbeat >= 3000 &&
          GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
          m_last_heartbeat = now;
       MaybeSaveCheckpoint(now);
@@ -394,7 +400,7 @@ public:
             else
                ReportWait(m_source, "custom quote publication failed: " + m_feed.LastPublishFailure(), GetLastError());
          }
-         if(now - m_last_heartbeat >= 1000 &&
+         if(now - m_last_heartbeat >= 3000 &&
             GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
             m_last_heartbeat = now;
          MaybeSaveCheckpoint(now);
@@ -492,7 +498,7 @@ public:
             GlobalVariableSet(MBP_RenkoV3SequenceKey(m_output), (double)sequence) != 0)
             m_announced_sequence = sequence;
       }
-      if(m_ready && m_announced_sequence == sequence && now - m_last_heartbeat >= 1000 &&
+      if(m_ready && m_announced_sequence == sequence && now - m_last_heartbeat >= 3000 &&
          GlobalVariableSet(MBP_RenkoV3ReadyKey(m_output), (double)now) != 0)
          m_last_heartbeat = now;
       MaybeSaveCheckpoint(now);

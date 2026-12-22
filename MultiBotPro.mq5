@@ -353,6 +353,7 @@ int G_RuntimeCoordinatorLeaseHandle = INVALID_HANDLE;
 bool G_WorkerCoordinatorDegraded = false;
 bool G_AbortDuplicateDirectBoot = false;
 ulong G_WorkerBootMs = 0;
+ulong G_LastRealTickMs = 0;
 bool G_WorkerDetachingForShutdown = false;
 long G_RuntimeAssignedCoordinatorChartId = 0;
 string G_RuntimeAssignedWorkerSymbol = "";
@@ -2783,9 +2784,11 @@ bool MBP_WriteWorkerHeartbeatRecord(const string workerSymbol,
    static string s_lastSqliteHbState = "";
    const ulong sqliteNowMs = GetTickCount64();
    const bool sqliteStateChanged = (state != s_lastSqliteHbState);
-   const bool sqliteDue = (sqliteStateChanged || s_lastSqliteHbMs == 0 ||
+   static int s_lastSqliteHbPos = -1;
+   const bool sqlitePosChanged = (linkedPositions != s_lastSqliteHbPos);
+   const bool sqliteDue = (sqliteStateChanged || sqlitePosChanged || s_lastSqliteHbMs == 0 ||
                            sqliteNowMs < s_lastSqliteHbMs ||
-                           (sqliteNowMs - s_lastSqliteHbMs) >= 5000);
+                           (sqliteNowMs - s_lastSqliteHbMs) >= 15000);
    bool sqlitePublished = false;
    if(sqliteDue && (sqliteStateChanged || !MBP_IsTerminalUiPriorityActive()) &&
       InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
@@ -2804,6 +2807,7 @@ bool MBP_WriteWorkerHeartbeatRecord(const string workerSymbol,
       {
          s_lastSqliteHbMs = sqliteNowMs;
          s_lastSqliteHbState = state;
+         s_lastSqliteHbPos = linkedPositions;
       }
    }
 
@@ -2822,7 +2826,7 @@ bool MBP_WriteWorkerHeartbeatRecord(const string workerSymbol,
    static string lastWorkerFileState = "";
    ulong nowMs = GetTickCount();
    bool stateChanged = (state != lastWorkerFileState);
-   bool fileCadenceDue = (lastWorkerFileWriteMs == 0 || (nowMs - lastWorkerFileWriteMs) >= 2000);
+   bool fileCadenceDue = (lastWorkerFileWriteMs == 0 || (nowMs - lastWorkerFileWriteMs) >= 10000);
 
    if(!stateChanged && !fileCadenceDue)
       return (sqlitePublished || globalPublished);
@@ -7644,8 +7648,8 @@ int Master_OnInit()
       const ENUM_MBP_DATA_MODE workerDataMode = MBP_EffectiveDataMode();
       int workerTimerMs = MBP_IsSyntheticDataMode(workerDataMode)
                           ? ((workerDataMode == MBP_DATA_RENKO_V3)
-                             ? (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
-                             : (int)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50))))
+                             ? (int)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
+                             : (int)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 100))))
                           : 125;
       EventSetMillisecondTimer(workerTimerMs);
       Comment("");
@@ -7838,13 +7842,13 @@ int Master_OnInit()
     G_InitInProgress = false;
     if(IsBridgeRuntimeEnabled() && !IsParallelWorkerMode())
        MasterPublishBridgeState(true);
-    int timerIntervalMs = IsParallelCoordinatorMode() ? 200 : 125;
+    int timerIntervalMs = IsParallelCoordinatorMode() ? 250 : 125;
     if(!IsParallelCoordinatorMode() && !IsParallelWorkerMode() &&
        MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
     {
        const int synCadenceMs = (MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
-                                ? (int)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
-                                : (int)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50)));
+                                ? (int)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
+                                : (int)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 100)));
        timerIntervalMs = (int)MathMin(timerIntervalMs, synCadenceMs);
     }
     EventSetMillisecondTimer(timerIntervalMs);
@@ -7960,16 +7964,16 @@ void Master_OnDeinit(const int reason)
           ChartClose(workerChartId);
        }
 
-       // 4. Bounded verification wait loop (up to 1500ms in 25ms slices, 1 retry at 500ms)
+       // 4. Bounded verification wait loop (skip Sleep on REASON_CLOSE so terminal exits cleanly <200ms)
        int closedCount = 0;
-       if(totalWorkers > 0)
+       if(totalWorkers > 0 && reason != REASON_CLOSE)
        {
           bool retriedClose = false;
           while(true)
           {
              int aliveCount = 0;
              ulong elapsedMs = GetTickCount64() - deinitStartMs;
-             bool doRetry = (!retriedClose && elapsedMs >= 500);
+             bool doRetry = (!retriedClose && elapsedMs >= 350);
              for(int w = 0; w < totalWorkers; w++)
              {
                 long workerChartId = workerCharts[w];
@@ -7988,7 +7992,7 @@ void Master_OnDeinit(const int reason)
              if(doRetry)
                 retriedClose = true;
              closedCount = totalWorkers - aliveCount;
-             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 1500)
+             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 800)
                 break;
              Sleep(25);
           }
@@ -8602,9 +8606,16 @@ void Master_OnTimer()
    if(IsParallelWorkerMode())
    {
       const bool terminalUiBusy = MBP_IsTerminalUiPriorityActive();
+      const ulong workerNowMs = GetTickCount64();
 
-      // Refresh degraded-mode state, but keep worker-side timer services alive.
-      MBP_WorkerShouldStopForMissingCoordinator("timer");
+      // Refresh degraded-mode state at most once per second.
+      static ulong s_lastWorkerCoordCheckMs = 0;
+      if(s_lastWorkerCoordCheckMs == 0 || workerNowMs < s_lastWorkerCoordCheckMs ||
+         (workerNowMs - s_lastWorkerCoordCheckMs) >= 1000)
+      {
+         s_lastWorkerCoordCheckMs = workerNowMs;
+         MBP_WorkerShouldStopForMissingCoordinator("timer");
+      }
 
       if(G_RuntimeCoordinatorKey != "")
       {
@@ -8613,23 +8624,52 @@ void Master_OnTimer()
       }
 
       MasterPublishWorkerHeartbeat();
-      ProcessBridgePendingRequest();
-      FlushBridgeSignalQueue();
-      if(!terminalUiBusy)
+
+      static ulong s_lastWorkerBridgeMs = 0;
+      bool bridgeUrgent = (G_BridgePending.active || G_BridgePending.approved);
+      if(bridgeUrgent || s_lastWorkerBridgeMs == 0 || workerNowMs < s_lastWorkerBridgeMs ||
+         (workerNowMs - s_lastWorkerBridgeMs) >= 500)
+      {
+         s_lastWorkerBridgeMs = workerNowMs;
+         ProcessBridgePendingRequest();
+         FlushBridgeSignalQueue();
+      }
+
+      static ulong s_lastWorkerShadowPollMs = 0;
+      if(!terminalUiBusy &&
+         (s_lastWorkerShadowPollMs == 0 || workerNowMs < s_lastWorkerShadowPollMs ||
+          (workerNowMs - s_lastWorkerShadowPollMs) >= 30000))
+      {
+         s_lastWorkerShadowPollMs = workerNowMs;
          ShadowMaster_PollConfigUpdates(false);
-      MasterPumpTimerServices();
-      MasterEvaluatePendingRenkoEntriesOnTimer();
+      }
+
+      if(!MBP_IsSyntheticDataMode(MBP_EffectiveDataMode()))
+         MasterPumpTimerServices();
+
+      if(MBP_EffectiveDataMode() == MBP_DATA_RENKO_V3)
+      {
+         static ulong s_lastRenkoEntryEvalMs = 0;
+         if(s_lastRenkoEntryEvalMs == 0 || workerNowMs < s_lastRenkoEntryEvalMs ||
+            (workerNowMs - s_lastRenkoEntryEvalMs) >= 250)
+         {
+            s_lastRenkoEntryEvalMs = workerNowMs;
+            MasterEvaluatePendingRenkoEntriesOnTimer();
+         }
+      }
 
       static ulong lastWorkerDashMs = 0;
       ulong workerDashNowMs = GetTickCount64();
+      int workerPressure = MBP_Gov_PressureState();
+      ulong workerDashCadenceMs = (workerPressure >= MBP_GOV_PRESSURE_ORANGE) ? 2000 : 1000;
       bool p4VisualAllowed = (!MBP_Gov_IsSlaveExecLeaseActive() &&
                               !MBP_Gov_IsCurrentChartDegraded() &&
                               MBP_Sched_HasBudget(MBP_PRIO_P4_VISUAL_DIAG));
       if(DashboardEnabledForThisChart() && !DashboardCollapsed && !IsDragging && !G_DashboardDragArmed &&
          (G_ForceDashboardRefresh ||
           (!terminalUiBusy &&
-           (p4VisualAllowed || lastWorkerDashMs == 0 || workerDashNowMs < lastWorkerDashMs ||
-            (workerDashNowMs - lastWorkerDashMs) >= 2000))))
+           (lastWorkerDashMs == 0 || workerDashNowMs < lastWorkerDashMs ||
+            (workerDashNowMs - lastWorkerDashMs) >= (p4VisualAllowed ? workerDashCadenceMs : 2000)))))
       {
          lastWorkerDashMs = workerDashNowMs;
          UpdateDashboard(0);
@@ -9387,6 +9427,31 @@ if(G_Cache_IsHardBlock)
                UpdateBoxLevels(symbolIndex);
                if(ShouldUpdateVWAPRuntime()) UpdateVWAP(symbolIndex);
             }
+         }
+
+         // Fast-path skip for flat synthetic workers already evaluated on this bar:
+         // avoid heavy Position/Risk/Trail scans on every synthetic preview tick.
+         bool isFlatState = (SymbolData[symbolIndex].PositionCount == 0 &&
+                             SymbolData[symbolIndex].GridLevels == 0 &&
+                             !SymbolData[symbolIndex].ZoneActive &&
+                             !SymbolData[symbolIndex].GridPhase1Active &&
+                             !SymbolData[symbolIndex].GridPhase2Active &&
+                             !SymbolData[symbolIndex].GridProtectionPending &&
+                             !SymbolData[symbolIndex].HasPendingTrail);
+         if(isFlatState && InpProcessSignalsPerBar &&
+            MBP_IsSyntheticDataMode(SymbolData[symbolIndex].DataMode) &&
+            SymbolData[symbolIndex].ProcessedThisCandle &&
+            !isNewBar && !renkoPending)
+         {
+            static ulong s_lastFlatPosSyncMs = 0;
+            ulong flatNowMs = GetTickCount64();
+            if(s_lastFlatPosSyncMs == 0 || flatNowMs < s_lastFlatPosSyncMs ||
+               (flatNowMs - s_lastFlatPosSyncMs) >= 2000)
+            {
+               s_lastFlatPosSyncMs = flatNowMs;
+               UpdatePositionTracking(symbolIndex);
+            }
+            continue;
          }
 
          UpdatePositionTracking(symbolIndex);
@@ -10834,16 +10899,21 @@ void MasterPublishBridgeState(const bool forcePublish = false)
    static bool s_lastDailyStop = false;
    static bool s_lastTotalStop = false;
    static long s_lastResetId = -1;
+   static double s_lastPublishedEquity = -1.0;
+   static ulong s_lastSlaveReadMs = 0;
+   static double s_cachedSlavePnL = 0.0;
    const bool criticalChanged = (!s_bridgeStateInit ||
                                  s_lastPaused != IsPaused ||
                                  s_lastDailyStop != m_daily_stop_hit ||
                                  s_lastTotalStop != m_total_stop_hit ||
                                  s_lastResetId != CurrentResetID);
 
-   uint publishIntervalMs = (uint)MathMax(200, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs : 1000));
+   uint keepaliveMs = (uint)MathMax(5000, MathMin(10000, (InpV3_HeartbeatIntervalMs > 0) ? InpV3_HeartbeatIntervalMs * 5 : 5000));
    static ulong lastStatePublishMs = 0;
    ulong nowMs = GetTickCount64();
-   if(!forcePublish && !criticalChanged && lastStatePublishMs > 0 && nowMs >= lastStatePublishMs && (nowMs - lastStatePublishMs) < publishIntervalMs)
+   bool equityChanged = (!s_bridgeStateInit || MathAbs(currentEquity - s_lastPublishedEquity) >= 0.05);
+   if(!forcePublish && !criticalChanged && !equityChanged &&
+      lastStatePublishMs > 0 && nowMs >= lastStatePublishMs && (nowMs - lastStatePublishMs) < keepaliveMs)
       return;
    lastStatePublishMs = nowMs;
    s_bridgeStateInit = true;
@@ -10851,12 +10921,17 @@ void MasterPublishBridgeState(const bool forcePublish = false)
    s_lastDailyStop = m_daily_stop_hit;
    s_lastTotalStop = m_total_stop_hit;
    s_lastResetId = CurrentResetID;
+   s_lastPublishedEquity = currentEquity;
 
    SmartHedge_ReconcileProtectedTrades();
    bool sqliteEnabled = (InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath));
    string channels[];
    int chCount = MBP_ParseMasterBridgeChannels(channels);
    ulong hbNow = (ulong)TimeGMT();
+   bool refreshSlaveFile = (forcePublish || s_lastSlaveReadMs == 0 || nowMs < s_lastSlaveReadMs ||
+                            (nowMs - s_lastSlaveReadMs) >= 2000);
+   if(refreshSlaveFile)
+      s_lastSlaveReadMs = nowMs;
 
    for(int c = 0; c < chCount; c++)
    {
@@ -10871,18 +10946,25 @@ void MasterPublishBridgeState(const bool forcePublish = false)
       double dailyPnL = currentEquity - chDayEq;
       SmartHedge_ApplyPnLAdjustments(totalPnL, dailyPnL);
 
-      double slavePnL = 0.0;
-      string slaveFile = GetSlaveFile(ch);
-      if(FileIsExist(slaveFile, FILE_COMMON))
+      double slavePnL = s_cachedSlavePnL;
+      if(refreshSlaveFile)
       {
-         int hs = FileOpen(slaveFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
-         if(hs != INVALID_HANDLE)
+         string slaveFile = GetSlaveFile(ch);
+         if(FileIsExist(slaveFile, FILE_COMMON))
          {
-            HedgeState slaveSt;
-            ZeroMemory(slaveSt);
-            if(FileSize(hs) >= (ulong)sizeof(HedgeState) && FileReadStruct(hs, slaveSt) > 0)
-               slavePnL = slaveSt.slave_pnl;
-            FileClose(hs);
+            int hs = FileOpen(slaveFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+            if(hs != INVALID_HANDLE)
+            {
+               HedgeState slaveSt;
+               ZeroMemory(slaveSt);
+               if(FileSize(hs) >= (ulong)sizeof(HedgeState) && FileReadStruct(hs, slaveSt) > 0)
+               {
+                  slavePnL = slaveSt.slave_pnl;
+                  if(c == 0)
+                     s_cachedSlavePnL = slavePnL;
+               }
+               FileClose(hs);
+            }
          }
       }
 
@@ -11181,7 +11263,7 @@ void OnTimer()
    static ulong lastLeaseHeartbeatMs = 0;
    ulong leaseNowMs = GetTickCount64();
    if(!uiUrgent && !crossUiBusy && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC) &&
-      (lastLeaseHeartbeatMs == 0 || leaseNowMs < lastLeaseHeartbeatMs || leaseNowMs-lastLeaseHeartbeatMs >= 5000))
+      (lastLeaseHeartbeatMs == 0 || leaseNowMs < lastLeaseHeartbeatMs || leaseNowMs-lastLeaseHeartbeatMs >= 25000))
    {
       MBP_WriteInstanceLease();
       lastLeaseHeartbeatMs = leaseNowMs;
@@ -11197,9 +11279,43 @@ void OnTimer()
    {
       if(!uiUrgent && !crossUiBusy && MBP_Sched_HasBudget(MBP_PRIO_P3_IPC_SYNC))
       {
-         RefreshStableATRCacheAll();
-         RefreshDailyATRCacheAll();
-         G_AIBridge.PollLaunch();
+         static ulong s_lastStableAtrAllMs = 0;
+         static ulong s_lastDailyAtrAllMs = 0;
+         static ulong s_lastAiPollMs = 0;
+         ulong svcNowMs = GetTickCount64();
+         if(!IsParallelCoordinatorMode() &&
+            (s_lastStableAtrAllMs == 0 || svcNowMs < s_lastStableAtrAllMs || (svcNowMs - s_lastStableAtrAllMs) >= 1000))
+         {
+            s_lastStableAtrAllMs = svcNowMs;
+            RefreshStableATRCacheAll();
+         }
+         if(!IsParallelCoordinatorMode())
+         {
+            bool anyDailyMissing = false;
+            if(MaxGridDistanceDailyATR > 0.0)
+            {
+               for(int di = 0; di < ArraySize(SymbolData); di++)
+               {
+                  if(SymbolData[di].active && SymbolData[di].DailyATR_ClosedValue <= 0.0)
+                  {
+                     anyDailyMissing = true;
+                     break;
+                  }
+               }
+            }
+            ulong dailyCadenceMs = anyDailyMissing ? 2000 : 10000;
+            if(s_lastDailyAtrAllMs == 0 || svcNowMs < s_lastDailyAtrAllMs || (svcNowMs - s_lastDailyAtrAllMs) >= dailyCadenceMs)
+            {
+               s_lastDailyAtrAllMs = svcNowMs;
+               RefreshDailyATRCacheAll();
+            }
+         }
+         if(!IsParallelWorkerMode() &&
+            (s_lastAiPollMs == 0 || svcNowMs < s_lastAiPollMs || (svcNowMs - s_lastAiPollMs) >= 2000))
+         {
+            s_lastAiPollMs = svcNowMs;
+            G_AIBridge.PollLaunch();
+         }
       }
       Master_OnTimer();
    }
@@ -11215,6 +11331,7 @@ void OnTick()
       return;
 
    ulong started=GetTickCount64();
+   G_LastRealTickMs = started;
    MBP_Sched_BeginFrame(IsParallelWorkerMode());
    if(IsSlaveModeSelected())
       Slave_OnTick();

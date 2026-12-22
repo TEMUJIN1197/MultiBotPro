@@ -820,9 +820,15 @@ void MasterPumpSyntheticLiveFeeds()
    static ulong lastPumpMs = 0;
    static int directRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
-   const ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
-                           ? (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
-                           : (ulong)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50)));
+   const int pressure = MBP_Gov_PressureState();
+   ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
+                     ? (ulong)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
+                     : (ulong)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 150)));
+   if(!anyWarmingUp)
+   {
+      if(pressure >= MBP_GOV_PRESSURE_RED) cadenceMs = MathMax(cadenceMs, (ulong)350);
+      else if(pressure == MBP_GOV_PRESSURE_ORANGE) cadenceMs = MathMax(cadenceMs, (ulong)200);
+   }
 
    // Always service already-ready synthetic symbols first so a slow warming
    // symbol never starves live charts from updating.
@@ -1048,6 +1054,11 @@ void MasterPumpWorkerSyntheticLiveTick()
    if(IsDragging || G_DashboardDragArmed || MasterHasPendingTradeControlJob())
       return;
 
+   static ulong  s_lastPumpMs = 0;
+   static long   s_lastTickMsc = 0;
+   static double s_lastBid = 0.0;
+   const ulong nowMs = GetTickCount64();
+
    const int total = ArraySize(SymbolData);
    for(int i = 0; i < total; ++i)
    {
@@ -1064,7 +1075,15 @@ void MasterPumpWorkerSyntheticLiveTick()
       MqlTick liveTick;
       ZeroMemory(liveTick);
       if(SymbolInfoTick(baseSym, liveTick) && MBP_NormalizeManagedTickMsc(liveTick) > 0)
+      {
+         if(total == 1 && s_lastPumpMs > 0 && nowMs >= s_lastPumpMs && (nowMs - s_lastPumpMs) < 50 &&
+            liveTick.time_msc == s_lastTickMsc && liveTick.bid == s_lastBid)
+            return;
+         s_lastPumpMs = nowMs;
+         s_lastTickMsc = liveTick.time_msc;
+         s_lastBid = liveTick.bid;
          factory.ProcessSyntheticLiveTick(liveTick);
+      }
    }
 }
 
@@ -1098,9 +1117,15 @@ void MasterPumpWorkerSyntheticFeeds()
    static ulong lastSweepMs = 0;
    static int workerRotateCursor = 0;
    const ulong nowMs = GetTickCount64();
-   const ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
-                           ? (ulong)MathMax(25, MathMin(50, InpRenkoV3LivePublishMs))
-                           : (ulong)MathMax(25, MathMin(50, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 50)));
+   const int pressure = MBP_Gov_PressureState();
+   ulong cadenceMs = (activeMode == MBP_DATA_RENKO_V3)
+                     ? (ulong)MathMax(100, MathMin(250, InpRenkoV3LivePublishMs))
+                     : (ulong)MathMax(100, MathMin(250, (InpSyntheticPumpIntervalMs > 0 ? InpSyntheticPumpIntervalMs : 150)));
+   if(!anyWarmingUp)
+   {
+      if(pressure >= MBP_GOV_PRESSURE_RED) cadenceMs = MathMax(cadenceMs, (ulong)350);
+      else if(pressure == MBP_GOV_PRESSURE_ORANGE) cadenceMs = MathMax(cadenceMs, (ulong)200);
+   }
 
    // Always service ready synthetic feeds first so a warming symbol never starves them.
    if(lastSweepMs == 0 || nowMs < lastSweepMs || (nowMs - lastSweepMs) >= cadenceMs)
