@@ -785,6 +785,26 @@ void MasterPumpTimerServices()
    MaintainMasterHostChartVisibility();
 }
 
+// Helper to deduplicate synthetic producers per base symbol (case-insensitive)
+bool MBP_BaseSymbolSeen(const string &seen[], const string baseSym)
+{
+   for(int k = 0; k < ArraySize(seen); ++k)
+   {
+      if(StringCompare(seen[k], baseSym, false) == 0)
+         return true;
+   }
+   return false;
+}
+
+void MBP_AddBaseSymbolSeen(string &seen[], const string baseSym)
+{
+   if(baseSym == "" || MBP_BaseSymbolSeen(seen, baseSym))
+      return;
+   int n = ArraySize(seen);
+   ArrayResize(seen, n + 1);
+   seen[n] = baseSym;
+}
+
 // Synthetic live publishing has its own fixed-cadence lane. Unlike the general
 // maintenance pump, it visits every active producer on every due pass and is
 // not reduced to one symbol while dashboard/UI work is active.
@@ -809,6 +829,8 @@ void MasterPumpSyntheticLiveFeeds()
    {
       if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
          continue;
+      if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
+         continue;
       CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
       if(CheckPointer(factory) != POINTER_INVALID && !factory.IsSyntheticReady())
       {
@@ -830,6 +852,8 @@ void MasterPumpSyntheticLiveFeeds()
       for(int i = 0; i < total; ++i)
       {
          if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
+            continue;
+         if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
             continue;
          CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
          if(CheckPointer(factory) == POINTER_INVALID || !factory.IsSyntheticReady())
@@ -862,6 +886,8 @@ void MasterPumpSyntheticLiveFeeds()
          {
             int i = (directRotateCursor + step) % total;
             if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
+               continue;
+            if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
                continue;
             CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
             if(CheckPointer(factory) == POINTER_INVALID || factory.IsSyntheticReady())
@@ -942,10 +968,14 @@ void Worker_InitSyntheticStandbyFactories()
       return;
 
    const int total = ArraySize(SymbolData);
+   string seenBase[];
+   ArrayResize(seenBase, 0);
    for(int i = 0; i < total; ++i)
    {
       const ENUM_MBP_DATA_MODE mode = SymbolData[i].DataMode;
       if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(mode))
+         continue;
+      if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
          continue;
 
       string baseSym = SymbolData[i].BaseSymbol;
@@ -957,6 +987,8 @@ void Worker_InitSyntheticStandbyFactories()
          baseSym = SymbolData[i].symbol;
       if(baseSym == "")
          continue;
+      if(MBP_BaseSymbolSeen(seenBase, baseSym))
+         continue;
 
       string analysisSym = SymbolData[i].AnalysisSymbol;
       if(analysisSym == "")
@@ -965,6 +997,30 @@ void Worker_InitSyntheticStandbyFactories()
          StringCompare(analysisSym, baseSym, false) != 0 &&
          MBP_IsExternalCustomAnalysisSymbol(analysisSym))
          continue;
+
+      // Ensure no other SymbolData[] slot already holds a factory for this baseSym.
+      bool dupFactory = false;
+      for(int k = 0; k < total; ++k)
+      {
+         if(k == i || !SymbolData[k].active)
+            continue;
+         string otherBase = SymbolData[k].BaseSymbol;
+         if(otherBase == "")
+            otherBase = GetManagedBaseSymbol(k);
+         if(otherBase == "")
+            otherBase = GetBaseSymbol(SymbolData[k].symbol);
+         if(otherBase == "")
+            otherBase = SymbolData[k].symbol;
+         if(StringCompare(otherBase, baseSym, false) == 0 &&
+            CheckPointer(GetStartupFactoryForMode(k, mode)) != POINTER_INVALID)
+         {
+            dupFactory = true;
+            break;
+         }
+      }
+      if(dupFactory)
+         continue;
+      MBP_AddBaseSymbolSeen(seenBase, baseSym);
 
       CChartFactory *existing = GetStartupFactoryForMode(i, mode);
       if(mode == MBP_DATA_RENKO_V3)
@@ -1056,6 +1112,8 @@ void MasterPumpWorkerSyntheticLiveTick()
    {
       if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
          continue;
+      if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
+         continue;
       CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
       if(CheckPointer(factory) == POINTER_INVALID || !factory.OwnsSyntheticProducer())
          continue;
@@ -1098,6 +1156,8 @@ void MasterPumpWorkerSyntheticFeeds()
    {
       if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
          continue;
+      if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
+         continue;
       CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
       if(CheckPointer(factory) != POINTER_INVALID && factory.OwnsSyntheticProducer() && !factory.IsSyntheticReady())
       {
@@ -1118,6 +1178,8 @@ void MasterPumpWorkerSyntheticFeeds()
       for(int i = 0; i < total; ++i)
       {
          if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
+            continue;
+         if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
             continue;
          CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
          if(CheckPointer(factory) == POINTER_INVALID || !factory.OwnsSyntheticProducer() || !factory.IsSyntheticReady())
@@ -1150,6 +1212,8 @@ void MasterPumpWorkerSyntheticFeeds()
          {
             int i = (workerRotateCursor + step) % total;
             if(!SymbolData[i].active || !MBP_IsSyntheticDataMode(SymbolData[i].DataMode))
+               continue;
+            if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
                continue;
             CChartFactory *factory = GetStartupFactoryForMode(i, SymbolData[i].DataMode);
             if(CheckPointer(factory) == POINTER_INVALID || !factory.OwnsSyntheticProducer() || factory.IsSyntheticReady())
@@ -1417,6 +1481,8 @@ int Master_OnInit_Runtime()
 
    MBP_DeselectForeignTerminalCustomSymbols();
 
+   string seenInitBase[];
+   ArrayResize(seenInitBase, 0);
    for(int i = 0; i < ArraySize(SymbolData); i++)
    {
       MBP_DestroyChartFactoryArray(i);
@@ -1454,6 +1520,11 @@ int Master_OnInit_Runtime()
          continue;
       }
 
+      if(InpEnableMultiBaskets && !SymbolData[i].IsPrimaryBasket)
+         continue;
+      if(MBP_BaseSymbolSeen(seenInitBase, baseSym))
+         continue;
+
       ENUM_MBP_DATA_MODE activeDataMode = SymbolData[i].DataMode;
       bool prepareOnlyActiveMode = MBP_IsSyntheticDataMode(activeDataMode);
 
@@ -1471,6 +1542,7 @@ int Master_OnInit_Runtime()
             if(!IsParallelWorkerMode() && activeDataMode == MBP_DATA_RENKO_V3)
                MBP_ClearRenkoV3OwnerChartId(f.GetCustomSymbol());
             SymbolData[i].ChartFactories.Add(f);
+            MBP_AddBaseSymbolSeen(seenInitBase, baseSym);
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("[MasterRuntime] Startup factory created for ", baseSym, " in mode ", MBP_DataModeToText(activeDataMode), ".");
          }
          else

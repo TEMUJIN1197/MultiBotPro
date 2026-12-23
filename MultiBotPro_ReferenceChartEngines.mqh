@@ -1477,7 +1477,7 @@ public:
       }
       else if(m_engine == MBP_REF_CUSTOM_TIME && m_secondsPerBar < 60)
       {
-         long maxSubMinSpan = (long)MathMax(86400, m_secondsPerBar * 4000);
+         long maxSubMinSpan = (long)MathMax(3600, m_secondsPerBar * 1500);
          long spanSec = MathMin((long)m_historyDays * 86400, maxSubMinSpan);
          long rawStart = (long)now - spanSec;
          m_startTime = (datetime)(rawStart - (rawStart % periodSec));

@@ -158,18 +158,32 @@ public:
          latest = closed[0].time;
       }
 
+      bool resumed = false;
       if(!rebuild && FileIsExist(journal) &&
          m_feed.Load(checkpoint, output, m_sizing.TickSize(), wicks))
       {
          const long tick_cursor = m_feed.LastTickTime();
          const datetime minute_cursor = m_feed.LastMinute();
-         m_last_closed = latest;
-         m_use_minutes = !tick_history && tick_cursor == 0;
-         m_reader.Start(minute_cursor > 0 ? minute_cursor + 60 : first_minute,
-                        tick_cursor > 0 ? tick_cursor :
-                        (long)(m_use_minutes ? latest + 60 : first_minute) * 1000);
+         const long stale_gap_sec = (tick_cursor > 0 && latest > 0)
+                                    ? ((long)latest - (tick_cursor / 1000))
+                                    : 0;
+         if(!tick_history && !preserve_ready && stale_gap_sec > 1800)
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print("[Renko V3] ", source, " checkpoint stale (", stale_gap_sec,
+                     "s behind); performing fast M1 rebuild.");
+         }
+         else
+         {
+            m_last_closed = latest;
+            m_use_minutes = !tick_history && tick_cursor == 0;
+            m_reader.Start(minute_cursor > 0 ? minute_cursor + 60 : first_minute,
+                           tick_cursor > 0 ? tick_cursor :
+                           (long)(m_use_minutes ? latest + 60 : first_minute) * 1000);
+            resumed = true;
+         }
       }
-      else
+      if(!resumed)
       {
          if(preserve_ready && !rebuild)
          {

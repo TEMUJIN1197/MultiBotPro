@@ -7942,7 +7942,7 @@ void Master_OnDeinit(const int reason)
           {
              int aliveCount = 0;
              ulong elapsedMs = GetTickCount64() - deinitStartMs;
-             bool doRetry = (!retriedClose && elapsedMs >= 350);
+             bool doRetry = (!retriedClose && elapsedMs >= 150);
              for(int w = 0; w < totalWorkers; w++)
              {
                 long workerChartId = workerCharts[w];
@@ -7961,7 +7961,7 @@ void Master_OnDeinit(const int reason)
              if(doRetry)
                 retriedClose = true;
              closedCount = totalWorkers - aliveCount;
-             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 800)
+             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 300)
                 break;
              Sleep(25);
           }
@@ -8033,17 +8033,25 @@ void Master_OnDeinit(const int reason)
       }
       else
       {
-         MBP_WriteWorkerHeartbeatRecord(workerSymbol,
-                                       G_RuntimeCoordinatorKey,
-                                       assignedChartSymbol,
-                                       assignedSymbolsCsv,
-                                       assignmentSignature,
-                                       "STOPPING",
-                                       0,
-                                       MBP_RuntimeServerNow(),
-                                       ChartID());
-         if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
-            V3_DeleteWorkerStatus(InpV3_SQLitePath, G_RuntimeCoordinatorKey, workerSymbol, ChartID());
+         const bool skipBlockingWorkerSqlite =
+            (G_WorkerDetachingForShutdown ||
+             MBP_IsCoordinatorShutdownActiveForWorker() ||
+             reason == REASON_CHARTCLOSE ||
+             reason == REASON_CLOSE);
+         if(!skipBlockingWorkerSqlite)
+         {
+            MBP_WriteWorkerHeartbeatRecord(workerSymbol,
+                                          G_RuntimeCoordinatorKey,
+                                          assignedChartSymbol,
+                                          assignedSymbolsCsv,
+                                          assignmentSignature,
+                                          "STOPPING",
+                                          0,
+                                          MBP_RuntimeServerNow(),
+                                          ChartID());
+            if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
+               V3_DeleteWorkerStatus(InpV3_SQLitePath, G_RuntimeCoordinatorKey, workerSymbol, ChartID());
+         }
 
          string heartbeatFile = MBP_WorkerHeartbeatFile(workerSymbol, G_RuntimeCoordinatorKey);
          if(FileIsExist(heartbeatFile, FILE_COMMON) &&
@@ -8099,9 +8107,9 @@ void Master_OnDeinit(const int reason)
             deinitState.reset_id = (ulong)G_MasterChannelBaselines[dSlot].reset_id;
             deinitState.last_heartbeat = (ulong)TimeGMT();
 
-            if(InpV3_EnableSQLiteBridge)
-               V3_WriteMasterStateRow(InpV3_SQLitePath, dChannels[dc], deinitState);
             MBP_WriteMasterStateFileAtomic(dChannels[dc], deinitState);
+            if(InpV3_EnableSQLiteBridge && (GetTickCount64() - deinitStartMs) < 1200)
+               V3_WriteMasterStateRow(InpV3_SQLitePath, dChannels[dc], deinitState);
          }
       }
 
@@ -8231,8 +8239,6 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
          detachSymbol = GetBaseSymbol(_Symbol);
       if(detachSymbol == "")
          detachSymbol = _Symbol;
-      if(InpV3_EnableSQLiteBridge && V3_RuntimeEnabled(InpV3_EnableSQLiteBridge, InpV3_SQLitePath))
-         V3_DeleteWorkerStatus(InpV3_SQLitePath, G_RuntimeCoordinatorKey, detachSymbol, ChartID());
       string detachHbFile = MBP_WorkerHeartbeatFile(detachSymbol, G_RuntimeCoordinatorKey);
       if(FileIsExist(detachHbFile, FILE_COMMON) &&
          MBP_IsHeartbeatOwnedByChart(detachSymbol, G_RuntimeCoordinatorKey, G_RuntimeAssignedWorkerSignature, ChartID()))
@@ -8246,7 +8252,14 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
       MBP_ClearWorkerLaunchMarker(ChartID());
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print("[Worker] Coordinator shutdown detected; removing worker and closing chart ", ChartID(), ".");
-      ExpertRemove();
+      bool closedDirect = false;
+      if(ChartID() != G_RuntimeAssignedCoordinatorChartId && ChartID() != G_MasterHostChartID)
+      {
+         ResetLastError();
+         closedDirect = ChartClose(ChartID());
+      }
+      if(!closedDirect)
+         ExpertRemove();
       return true;
    }
 
