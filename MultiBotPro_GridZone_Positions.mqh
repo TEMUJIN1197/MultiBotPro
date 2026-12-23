@@ -1355,8 +1355,7 @@ void ProcessBridgePendingRequest()
       G_BridgePending.channelUsesSqlite[0] = sqliteEnabled;
    }
 
-   if((G_BridgePending.active || G_BridgePending.approved) &&
-      (m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive()))
+   if((G_BridgePending.active || G_BridgePending.approved) && IsMasterRiskStopActive())
    {
       for(int c = 0; c < chCount; c++)
       {
@@ -1489,7 +1488,28 @@ void ProcessBridgePendingRequest()
                if(deniedSymbol == "")
                   deniedSymbol = GetBaseSymbol(SymbolData[G_BridgePending.symbolIndex].symbol);
             }
-            if((denialNote == "lot_calc_failed" || denialNote == "symbol_limit") && deniedSymbol != "")
+            if(denialNote == "slave_target_stop")
+            {
+               string stopChannels[];
+               int stopChCount = MBP_ParseMasterBridgeChannels(stopChannels);
+               for(int sc = 0; sc < stopChCount; sc++)
+                  GlobalVariableSet(stopChannels[sc] + "_STOP_FLAG", 1.0);
+               GlobalVariablesFlush();
+               if(!IsParallelWorkerMode())
+               {
+                  m_total_stop_hit = true;
+                  m_stop_reason = "Slave Target Gain Hit";
+                  Master_SavePersistedStopState();
+                  Master_SyncStopFlagGVs();
+                  G_SystemState.SetTotalStopHit(true);
+                  MasterPublishBridgeState(true);
+                  G_ForceDashboardRefresh = true;
+               }
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+                  PrintFormat("🛡️ Async handshake denied [%s]: req=%I64d reason=slave_target_stop — Master hard-stop flag latched.",
+                              ch, G_BridgePending.requestId);
+            }
+            else if((denialNote == "lot_calc_failed" || denialNote == "symbol_limit") && deniedSymbol != "")
             {
                SetSymbolHedgeCooldown(deniedSymbol, cooldownMinutes);
                if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
@@ -1561,6 +1581,14 @@ void ProcessBridgePendingRequest()
    G_BridgePending.executionAttempts++;
    G_BridgePending.lastExecAttemptMs = nowMs;
 
+   if(IsMasterRiskStopActive())
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("🛡️ Async handshake aborted right before execution due to active Master stop: req=%I64d", G_BridgePending.requestId);
+      ResetBridgePendingRequest();
+      return;
+   }
+
    OpenTrade(symbolIndex, G_BridgePending.orderType, G_BridgePending.totalLot, true);
 
    if(SymbolData[symbolIndex].LastTradeTime != prevTradeTime)
@@ -1589,6 +1617,17 @@ void ProcessBridgePendingRequest()
 //+------------------------------------------------------------------+
 void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 0.0, bool bypassBridge = false, bool isManualTrade = false)
   {
+   if(IsMasterRiskStopActive())
+   {
+      static uint s_lastStopBlockLogMs = 0;
+      if(GetTickCount() - s_lastStopBlockLogMs > 60000)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("⚠️ Trade entry blocked: Master daily/total stop flag is active. Lift via rollover or Master Reset.");
+         s_lastStopBlockLogMs = GetTickCount();
+      }
+      return;
+   }
    if(!isManualTrade && IsBotPaused())
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("⚠️ Automated trade entry blocked: Bot is paused.");
@@ -1664,22 +1703,15 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
 
    // --- FIX: EXPLICIT BRIDGE STOP CHECK ---
    // This breaks the "Rogue Trade" loop by checking the flag BEFORE the handshake.
-   if(IsBridgeRuntimeEnabled())
+   if(IsMasterRiskStopActive())
    {
-       string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
-       if(GlobalVariableCheck(stopVar))
-       {
-           if(GlobalVariableGet(stopVar) > 0.1)
-           {
-               // Print only once per second to avoid log spam if looped
-               static uint lastLog = 0;
-               if(GetTickCount() - lastLog > 60000) {
-                   if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Trading blocked by the hedge master stop flag. Trade entry aborted.");
-                   lastLog = GetTickCount();
-               }
-               return; // EXIT IMMEDIATELY - DO NOT TRADE
-           }
+       // Print only once per minute to avoid log spam if looped
+       static uint lastLog = 0;
+       if(GetTickCount() - lastLog > 60000) {
+           if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("⚠️ Trading blocked by the hedge master stop flag. Trade entry aborted.");
+           lastLog = GetTickCount();
        }
+       return; // EXIT IMMEDIATELY - DO NOT TRADE
    }
    // -----------------------------------
 
@@ -2172,6 +2204,13 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
       string tradeComment = comment;
       if(numTrades > 1)
          tradeComment += StringFormat(" [%d/%d]", i+1, numTrades);
+
+      if(IsMasterRiskStopActive())
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print("⚠️ Trade execution aborted mid-split: Master daily/total stop flag became active.");
+         break;
+      }
 
       bool success = false;
       // Execute at MARKET PRICE (execPrice) to ensure fill

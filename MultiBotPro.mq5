@@ -562,6 +562,8 @@ int    Master_EnsureChannelBaselineSlot(const string channel);
 void   Master_AdjustAllChannelBaselinesForBalanceDeal(const ulong dealTicket, const double balanceDelta);
 void   Master_RolloverAllChannelBaselines(const int newDayOfYear, const double currentEquity);
 bool   IsHedgeStopFlagActive();
+bool   IsMasterRiskStopActive();
+bool   Master_CheckFreshSlaveTargetReached(string &outReason);
 double Master_GetTrailBasisValue(const double eq, const double bal);
 void   Master_SyncStopFlagGVs();
 void   Master_SavePersistedStopState();
@@ -7803,6 +7805,11 @@ int Master_OnInit()
     if(IsBridgeRuntimeEnabled())
     {
        DeleteExpiredMasterReinitMarker();
+       if(!IsParallelWorkerMode())
+       {
+          Master_EnforceRiskStopThresholds();
+          MasterPublishBridgeState(true);
+       }
     }
 
     if(IsParallelWorkerMode())
@@ -8445,6 +8452,12 @@ void MasterEvaluatePendingRenkoEntriesOnTimer()
          WorkerEntryDiagnostic(i, "master risk block");
          continue;
       }
+      if(IsMasterRiskStopActive())
+      {
+         SetEntryGateDiagnostic(i, ENTRY_GATE_SYSTEM_BLOCKED, "Master daily/total stop active");
+         WorkerEntryDiagnostic(i, "master daily/total stop active");
+         continue;
+      }
       if(IsAccountLossSymbolBlocked(i))
       {
          SetEntryGateDiagnostic(i, ENTRY_GATE_SYSTEM_BLOCKED, "Per-symbol account loss limit lock");
@@ -8755,14 +8768,26 @@ void Master_SyncStopFlagGVs()
    string channels[];
    int count = MBP_ParseMasterBridgeChannels(channels);
    bool stopActive = (m_daily_stop_hit || m_total_stop_hit);
+   bool changed = false;
    for(int i = 0; i < count; i++)
    {
       string stopVar = channels[i] + "_STOP_FLAG";
       if(stopActive)
-         GlobalVariableSet(stopVar, 1.0);
+      {
+         if(!GlobalVariableCheck(stopVar) || GlobalVariableGet(stopVar) <= 0.1)
+         {
+            GlobalVariableSet(stopVar, 1.0);
+            changed = true;
+         }
+      }
       else if(GlobalVariableCheck(stopVar))
+      {
          GlobalVariableDel(stopVar);
+         changed = true;
+      }
    }
+   if(changed)
+      GlobalVariablesFlush();
 }
 
 void Master_SavePersistedStopState()
@@ -8773,16 +8798,39 @@ void Master_SavePersistedStopState()
    string primaryCh = MBP_GetPrimaryBridgeChannel();
    string dailyKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterDailyStopDay");
    string totalKey = MBP_MasterAccountGVKeyForChannel(primaryCh, "MasterTotalStop");
+   bool changed = false;
 
    if(m_daily_stop_hit && m_current_day_of_year >= 0)
-      GlobalVariableSet(dailyKey, (double)m_current_day_of_year);
+   {
+      double targetDay = (double)m_current_day_of_year;
+      if(!GlobalVariableCheck(dailyKey) || MathAbs(GlobalVariableGet(dailyKey) - targetDay) > 0.1)
+      {
+         GlobalVariableSet(dailyKey, targetDay);
+         changed = true;
+      }
+   }
    else if(GlobalVariableCheck(dailyKey))
+   {
       GlobalVariableDel(dailyKey);
+      changed = true;
+   }
 
    if(m_total_stop_hit)
-      GlobalVariableSet(totalKey, 1.0);
+   {
+      if(!GlobalVariableCheck(totalKey) || GlobalVariableGet(totalKey) <= 0.5)
+      {
+         GlobalVariableSet(totalKey, 1.0);
+         changed = true;
+      }
+   }
    else if(GlobalVariableCheck(totalKey))
+   {
       GlobalVariableDel(totalKey);
+      changed = true;
+   }
+
+   if(changed)
+      GlobalVariablesFlush();
 }
 
 void Master_LoadPersistedStopState()
@@ -8868,7 +8916,19 @@ void Master_ClosePositionsForRiskStop(const string reason)
    static ulong s_nextCloseAttemptMs = 0;
    static ulong s_lastCloseWarnMs = 0;
 
-   if(!HasManagedBotPositionsGlobal())
+   bool hasPendingOrders = false;
+   for(int o = OrdersTotal() - 1; o >= 0; o--)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket > 0 && OrderSelect(orderTicket) &&
+         IsAppTrade(OrderGetInteger(ORDER_MAGIC)))
+      {
+         hasPendingOrders = true;
+         break;
+      }
+   }
+
+   if(!HasManagedBotPositionsGlobal() && !hasPendingOrders)
    {
       s_nextCloseAttemptMs = 0;
       return;
@@ -8884,8 +8944,18 @@ void Master_ClosePositionsForRiskStop(const string reason)
    if(s_lastCloseWarnMs == 0 || nowMs < s_lastCloseWarnMs || (nowMs - s_lastCloseWarnMs) >= 60000)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
-         PrintFormat("%s [MasterStop] %s — closing all active bot positions.", EmojiShield(), reason);
+         PrintFormat("%s [MasterStop] %s — closing all active bot positions and pending orders.", EmojiShield(), reason);
       s_lastCloseWarnMs = nowMs;
+   }
+
+   for(int o = OrdersTotal() - 1; o >= 0; o--)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket > 0 && OrderSelect(orderTicket) &&
+         IsAppTrade(OrderGetInteger(ORDER_MAGIC)))
+      {
+         Trade.OrderDelete(orderTicket);
+      }
    }
 
    for(int i = 0; i < ArraySize(SymbolData); i++)
@@ -8896,7 +8966,19 @@ void Master_ClosePositionsForRiskStop(const string reason)
    bool allClosed = CloseAllGlobalPositions(reason);
    FlushBridgeSignalQueue();
 
-   if(allClosed || !HasManagedBotPositionsGlobal())
+   bool pendingRemain = false;
+   for(int o = OrdersTotal() - 1; o >= 0; o--)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket > 0 && OrderSelect(orderTicket) &&
+         IsAppTrade(OrderGetInteger(ORDER_MAGIC)))
+      {
+         pendingRemain = true;
+         break;
+      }
+   }
+
+   if((allClosed || !HasManagedBotPositionsGlobal()) && !pendingRemain)
    {
       for(int i = 0; i < ArraySize(SymbolData); i++)
       {
@@ -8909,7 +8991,7 @@ void Master_ClosePositionsForRiskStop(const string reason)
       }
       s_nextCloseAttemptMs = 0;
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-         PrintFormat("%s [MasterStop] All bot positions closed and banks cleared (%s).", EmojiCheck(), reason);
+         PrintFormat("%s [MasterStop] All bot positions/orders closed and banks cleared (%s).", EmojiCheck(), reason);
    }
    else
    {
@@ -8921,6 +9003,63 @@ void Master_ClosePositionsForRiskStop(const string reason)
       else
          s_nextCloseAttemptMs = nowMs + 1000;
    }
+}
+
+bool Master_CheckFreshSlaveTargetReached(string &outReason)
+{
+   outReason = "";
+   if(IsParallelWorkerMode() || !IsBridgeRuntimeEnabled())
+      return false;
+
+   static ulong s_lastCheckMs = 0;
+   ulong nowMs = GetTickCount64();
+   if(s_lastCheckMs > 0 && nowMs >= s_lastCheckMs && (nowMs - s_lastCheckMs) < 500)
+      return false;
+   s_lastCheckMs = nowMs;
+
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   ulong nowGmt = (ulong)TimeGMT();
+
+   for(int c = 0; c < chCount; c++)
+   {
+      string ch = channels[c];
+      int slot = Master_EnsureChannelBaselineSlot(ch);
+      if(slot < 0)
+         continue;
+
+      string slaveFile = GetSlaveFile(ch);
+      if(!FileIsExist(slaveFile, FILE_COMMON))
+         continue;
+
+      int hs = FileOpen(slaveFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(hs == INVALID_HANDLE)
+         continue;
+
+      HedgeState slaveSt;
+      ZeroMemory(slaveSt);
+      bool readOk = (FileSize(hs) >= (ulong)sizeof(HedgeState) && FileReadStruct(hs, slaveSt) > 0);
+      FileClose(hs);
+      if(!readOk)
+         continue;
+
+      if(slaveSt.last_heartbeat == 0 || slaveSt.last_heartbeat > nowGmt + 60)
+         continue;
+      ulong ageSec = (nowGmt >= slaveSt.last_heartbeat) ? (nowGmt - slaveSt.last_heartbeat) : 0;
+      if(ageSec > 30)
+         continue;
+      if(slaveSt.reset_id != (ulong)G_MasterChannelBaselines[slot].reset_id)
+         continue;
+
+      if(slaveSt.slave_target_gain > 0.0 && slaveSt.slave_pnl >= slaveSt.slave_target_gain)
+      {
+         outReason = StringFormat("Slave Target Gain Hit [%s] (slavePnL=%.2f >= %.2f)",
+                                  ch, slaveSt.slave_pnl, slaveSt.slave_target_gain);
+         return true;
+      }
+   }
+
+   return false;
 }
 
 void Master_EnforceRiskStopThresholds()
@@ -8988,12 +9127,23 @@ void Master_EnforceRiskStopThresholds()
          }
       }
    }
+   if(!m_total_stop_hit)
+   {
+      string slaveTargetReason = "";
+      if(Master_CheckFreshSlaveTargetReached(slaveTargetReason))
+      {
+         m_total_stop_hit = true;
+         newlyTriggered = true;
+         triggerReason = slaveTargetReason;
+      }
+   }
 
    if(newlyTriggered)
    {
       m_stop_reason = triggerReason;
       Master_SavePersistedStopState();
       Master_SyncStopFlagGVs();
+      GlobalVariablesFlush();
       G_SystemState.SetDailyStopHit(m_daily_stop_hit);
       G_SystemState.SetTotalStopHit(m_total_stop_hit);
       if(G_BridgePending.active || G_BridgePending.approved)
@@ -9046,7 +9196,7 @@ void MasterApplyCounterResetFromSlave(const string channel, const string request
 
    string allChannels[];
    int chCount = MBP_ParseMasterBridgeChannels(allChannels);
-   if(chCount == 1)
+   if(chCount == 1 || StringCompare(channel, MBP_GetPrimaryBridgeChannel(), false) == 0)
    {
       GlobalTotalProfit = 0.0;
       GlobalTotalLoss = 0.0;
@@ -9068,6 +9218,7 @@ void MasterApplyCounterResetFromSlave(const string channel, const string request
       m_stop_reason = "";
       Master_SavePersistedStopState();
       Master_SyncStopFlagGVs();
+      GlobalVariablesFlush();
       G_SystemState.SetDailyStopHit(false);
       G_SystemState.SetTotalStopHit(false);
       G_SystemState.SetHighWaterMark(g_HighWaterMark);
@@ -9272,6 +9423,12 @@ void Master_OnTick()
       Master_EnforceRiskStopThresholds();
       if(m_daily_stop_hit || m_total_stop_hit)
          return;
+   }
+   if(IsParallelWorkerMode() && IsBridgeRuntimeEnabled() && IsMasterRiskStopActive())
+   {
+      ProcessBridgePendingRequest();
+      FlushBridgeSignalQueue();
+      return;
    }
 
    static ulong lastTickBridgeServiceMs = 0;
@@ -9609,6 +9766,7 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
    }
    if(!IsParallelWorkerMode() && IsBridgeRuntimeEnabled() && trans.type == TRADE_TRANSACTION_DEAL_ADD)
    {
+      Master_EnforceRiskStopThresholds();
       static ulong s_lastDealPublishMs = 0;
       ulong dealNowMs = GetTickCount64();
       if(s_lastDealPublishMs == 0 || dealNowMs < s_lastDealPublishMs || (dealNowMs - s_lastDealPublishMs) >= 200)
@@ -9762,9 +9920,9 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
 
          // CASE 1: NEW TRADE OPENED
          if(entry == DEAL_ENTRY_IN) {
-            if(m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive())
+            if(IsMasterRiskStopActive())
             {
-               if(!IsParallelWorkerMode() && (m_daily_stop_hit || m_total_stop_hit) && SelectOpenPositionByIdentifier(posID))
+               if(SelectOpenPositionByIdentifier(posID))
                {
                   ulong openTicket = (ulong)PositionGetInteger(POSITION_TICKET);
                   if(openTicket > 0)
@@ -10979,6 +11137,9 @@ void MasterPublishBridgeState(const bool forcePublish = false)
 //+------------------------------------------------------------------+
 bool SendAsyncBridgeProposal(int symbolIndex, int type, double lots, string sym, double riskMoney)
 {
+   if(IsMasterRiskStopActive())
+      return false;
+
    // 1. Prevent overlapping requests (Double-check)
    if(G_BridgePending.active || G_BridgePending.approved) 
    {

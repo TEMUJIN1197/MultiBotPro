@@ -254,12 +254,11 @@ void CheckNewGridLevel(int symbolIndex)
            {
             long activeReqId = 0;
             datetime activeUntil = 0;
-            string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
             if(G_BridgePending.active || G_BridgePending.approved)
                blockReason = "bridge approval pending";
             else if(IsBridgeChannelLockActive(MBP_GetPrimaryBridgeChannel(), activeReqId, activeUntil))
                blockReason = "bridge channel lock active";
-            else if(GlobalVariableCheck(stopVar) && GlobalVariableGet(stopVar) > 0.1)
+            else if(IsMasterRiskStopActive())
                blockReason = "hedge master stop flag";
            }
         }
@@ -1903,6 +1902,9 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
    if(!IsBridgeRuntimeEnabled())
       return true;
 
+   if(IsMasterRiskStopActive())
+      return false;
+
    if(G_BridgePending.active || G_BridgePending.approved)
       return false;
 
@@ -1987,6 +1989,11 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
    bool denied = false;
    while(GetTickCount64() < deadlineMs && !denied)
    {
+      if(IsMasterRiskStopActive())
+      {
+         denied = true;
+         break;
+      }
       int approvedCnt = 0;
       for(int bc = 0; bc < bChCount; bc++)
       {
@@ -2005,7 +2012,29 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
             {
                V3_DeleteReplyRow(InpV3_SQLitePath, replyRowId, ch);
                if(replyAction == 1) { chStates[bc] = 1; approvedCnt++; }
-               else { chStates[bc] = -1; denied = true; break; }
+               else
+               {
+                  string note = (payloadJson != "") ? V3_ExtractJSONValue(payloadJson, "note") : "";
+                  if(note == "slave_target_stop")
+                  {
+                     for(int sc = 0; sc < bChCount; sc++)
+                        GlobalVariableSet(bChannels[sc] + "_STOP_FLAG", 1.0);
+                     GlobalVariablesFlush();
+                     if(!IsParallelWorkerMode())
+                     {
+                        m_total_stop_hit = true;
+                        m_stop_reason = "Slave Target Gain Hit";
+                        Master_SavePersistedStopState();
+                        Master_SyncStopFlagGVs();
+                        G_SystemState.SetTotalStopHit(true);
+                        MasterPublishBridgeState(true);
+                        G_ForceDashboardRefresh = true;
+                     }
+                  }
+                  chStates[bc] = -1;
+                  denied = true;
+                  break;
+               }
             }
          }
          else if(FileIsExist(repFiles[bc], FILE_COMMON))
@@ -2026,7 +2055,11 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
       }
 
       if(approvedCnt >= bChCount)
+      {
+         if(IsMasterRiskStopActive())
+            return false;
          return true;
+      }
       if(denied)
          break;
 
@@ -2057,13 +2090,8 @@ void OpenStackTrade(int symbolIndex)
       return;
 
    // 1. BRIDGE SAFETY CHECK
-   if(IsBridgeRuntimeEnabled())
-   {
-      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
-      if(GlobalVariableCheck(stopVar)) {
-          if(GlobalVariableGet(stopVar) > 0.1) return;
-      }
-   }
+   if(IsMasterRiskStopActive())
+      return;
 
    string analysisSymbol = SymbolData[symbolIndex].symbol;
    string execSymbol     = GetBaseSymbol(analysisSymbol);
@@ -2171,6 +2199,8 @@ void OpenStackTrade(int symbolIndex)
    ENUM_ORDER_TYPE stackOrderType = (masterType == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    if(!ConfirmBridgeForDirectTrade(symbolIndex, stackOrderType, execSymbol, price, masterSL, 0.0, lotSize, comment))
       return;
+   if(IsMasterRiskStopActive())
+      return;
 
    bool tradeResult = false;
    if(masterType == POSITION_TYPE_BUY)
@@ -2216,13 +2246,8 @@ void OpenGridStackTrade(int symbolIndex)
       return;
 
    // 1. BRIDGE SAFETY CHECK
-   if(IsBridgeRuntimeEnabled())
-   {
-      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
-      if(GlobalVariableCheck(stopVar)) {
-          if(GlobalVariableGet(stopVar) > 0.1) return;
-      }
-   }
+   if(IsMasterRiskStopActive())
+      return;
 
    string analysisSymbol = SymbolData[symbolIndex].symbol;
    string execSymbol     = GetBaseSymbol(analysisSymbol);
@@ -2418,6 +2443,8 @@ void OpenGridStackTrade(int symbolIndex)
 // ---------------------------------------------------------
    ENUM_ORDER_TYPE stackOrderType = (gridType == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    if(!ConfirmBridgeForDirectTrade(symbolIndex, stackOrderType, execSymbol, price, basketSL, 0.0, lotSize, comment))
+      return;
+   if(IsMasterRiskStopActive())
       return;
 
    bool tradeResult = false;

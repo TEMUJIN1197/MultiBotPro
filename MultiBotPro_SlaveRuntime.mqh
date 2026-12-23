@@ -20,6 +20,8 @@ double   g_SlaveStartEquity       = 0;
 double   g_SlaveStartBalance      = 0;
 double   g_SlaveMasterBaseEquity  = 0.0;
 bool     g_MasterStopped          = false;
+bool     g_SlaveTargetStopHit     = false;
+string   g_SlaveStopReason        = "";
 ulong    g_SlaveLastProcessedMasterTicket = 0;
 bool     g_SlaveResetPendingAck   = false;
 ulong    g_SlaveResetPendingAtMs  = 0;
@@ -377,6 +379,12 @@ bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double sl_pt
 bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalLots, double sl_pts, double tp_pts, string comment, ulong masterTicket);
 bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedbackAction, int reasonCode);
 void Slave_CloseLinkedSlaveTradesByMaster(ulong masterTicket, int feedbackAction, int reasonCode);
+void Slave_SaveTargetStopState();
+void Slave_LoadTargetStopState();
+void Slave_ClearStopFlagsForReset();
+bool Slave_HasOpenSlavePositionsOrOrders();
+void Slave_CloseAllPositionsForStop(const string reason);
+bool Slave_EvaluateStopFlags(const HedgeState &state, const bool stateFresh, string &outReason, bool &outNewlyTriggeredTarget);
 void Slave_ProcessSignalFileBatch(const string procFileName, const int maxSignals);
 
 //+------------------------------------------------------------------+
@@ -430,6 +438,7 @@ int Slave_OnInit()
    }
 
    Slave_LoadOrInitBaseline();
+   Slave_LoadTargetStopState();
 
    Slave_LoadMap();
 
@@ -529,6 +538,7 @@ void Slave_OnTimer()
             g_SlaveResetPendingAck = true;
             g_SlaveResetPendingAtMs = nowMs;
             g_SlaveHasPersistedResetId = true;
+            Slave_ClearStopFlagsForReset();
             Slave_SaveBaseline();
             forceStateWrite = true;
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
@@ -598,6 +608,7 @@ void Slave_OnTimer()
          g_SlaveResetPendingAck = false;
          g_SlaveLocalResetID = state.reset_id;
          Slave_SyncMasterBaseEquity(state, true);
+         Slave_ClearStopFlagsForReset();
          Slave_SaveBaseline();
       }
       else
@@ -611,6 +622,7 @@ void Slave_OnTimer()
          if(curBal > 0.0)
             g_SlaveStartBalance = curBal;
          Slave_SyncMasterBaseEquity(state, true);
+         Slave_ClearStopFlagsForReset();
          Slave_SaveBaseline();
          forceStateWrite = true;
       }
@@ -626,6 +638,16 @@ void Slave_OnTimer()
    state.slave_pnl = Slave_GetLivePnL();
    state.last_heartbeat = (ulong)TimeGMT();
    state.reset_id = g_SlaveLocalResetID;
+
+   string slaveStopReason = "";
+   bool newSlaveTargetStop = false;
+   bool slaveStopActive = Slave_EvaluateStopFlags(state, stateLoaded && g_SlaveMasterStateFresh, slaveStopReason, newSlaveTargetStop);
+   if(g_SlaveTargetStopHit)
+      state.is_total_stopped = true;
+   if(newSlaveTargetStop)
+      forceStateWrite = true;
+   if(slaveStopActive)
+      Slave_CloseAllPositionsForStop(slaveStopReason);
 
     if(Slave_IsBridgeEnabled())
     {
@@ -648,7 +670,35 @@ void Slave_OnTimer()
 //+------------------------------------------------------------------+
 void Slave_OnTick()
 {
-   if (!g_SlaveInitialized || BotSystemMode == BOT_MODE_MASTER) return;
+   if(!g_SlaveInitialized || BotSystemMode == BOT_MODE_MASTER)
+      return;
+
+   static ulong s_lastTickStopCheckMs = 0;
+   ulong nowMs = GetTickCount64();
+   if(s_lastTickStopCheckMs > 0 && nowMs >= s_lastTickStopCheckMs && (nowMs - s_lastTickStopCheckMs) < 150)
+      return;
+   s_lastTickStopCheckMs = nowMs;
+
+   if(!g_SlaveHasCachedMasterState)
+      return;
+
+   HedgeState state = g_SlaveCachedMasterState;
+   state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
+   state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
+   state.slave_pnl = Slave_GetLivePnL();
+
+   string stopReason = "";
+   bool newTargetStop = false;
+   bool stopActive = Slave_EvaluateStopFlags(state, g_SlaveMasterStateFresh, stopReason, newTargetStop);
+   if(newTargetStop)
+   {
+      state.is_total_stopped = true;
+      state.last_heartbeat = (ulong)TimeGMT();
+      state.reset_id = g_SlaveLocalResetID;
+      Slave_WriteRuntimeState(state, true);
+   }
+   if(stopActive)
+      Slave_CloseAllPositionsForStop(stopReason);
 }
 
 //+------------------------------------------------------------------+
@@ -888,13 +938,209 @@ datetime Slave_GetNewYorkTime()
    return gmtTime + nyOffsetSeconds;
 }
 
+void Slave_SaveTargetStopState()
+{
+   string ch = Slave_GetChannelName();
+   string key = Slave_AccountGVKey(ch, "SlaveTargetStop");
+   bool changed = false;
+   if(g_SlaveTargetStopHit)
+   {
+      if(!GlobalVariableCheck(key) || GlobalVariableGet(key) <= 0.5)
+      {
+         GlobalVariableSet(key, 1.0);
+         changed = true;
+      }
+   }
+   else if(GlobalVariableCheck(key))
+   {
+      GlobalVariableDel(key);
+      changed = true;
+   }
+   if(changed)
+      GlobalVariablesFlush();
+}
+
+void Slave_LoadTargetStopState()
+{
+   string ch = Slave_GetChannelName();
+   string key = Slave_AccountGVKey(ch, "SlaveTargetStop");
+   if(GlobalVariableCheck(key) && GlobalVariableGet(key) > 0.5)
+   {
+      g_SlaveTargetStopHit = true;
+      if(g_SlaveStopReason == "")
+         g_SlaveStopReason = "Slave Target Gain Hit (Restored)";
+   }
+   else
+   {
+      g_SlaveTargetStopHit = false;
+   }
+}
+
+void Slave_ClearStopFlagsForReset()
+{
+   g_SlaveTargetStopHit = false;
+   g_MasterStopped = false;
+   g_SlaveStopReason = "";
+   Slave_SaveTargetStopState();
+}
+
+bool Slave_HasOpenSlavePositionsOrOrders()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket > 0 && PositionSelectByTicket(ticket) &&
+         PositionGetInteger(POSITION_MAGIC) == Slave_InpSlaveMagic)
+         return true;
+   }
+   for(int o = OrdersTotal() - 1; o >= 0; o--)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket > 0 && OrderSelect(orderTicket) &&
+         OrderGetInteger(ORDER_MAGIC) == Slave_InpSlaveMagic)
+         return true;
+   }
+   return false;
+}
+
+void Slave_CloseAllPositionsForStop(const string reason)
+{
+   static ulong s_nextCloseAttemptMs = 0;
+   static ulong s_lastCloseWarnMs = 0;
+
+   if(!Slave_HasOpenSlavePositionsOrOrders())
+   {
+      s_nextCloseAttemptMs = 0;
+      return;
+   }
+
+   ulong nowMs = GetTickCount64();
+   if(s_nextCloseAttemptMs > 0 && nowMs < s_nextCloseAttemptMs)
+      return;
+
+   if(s_lastCloseWarnMs == 0 || nowMs < s_lastCloseWarnMs || (nowMs - s_lastCloseWarnMs) >= 60000)
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat("%s [SlaveStop] %s — closing all slave positions and pending orders.", EmojiShield(), reason);
+      s_lastCloseWarnMs = nowMs;
+   }
+
+   for(int o = OrdersTotal() - 1; o >= 0; o--)
+   {
+      ulong orderTicket = OrderGetTicket(o);
+      if(orderTicket > 0 && OrderSelect(orderTicket) &&
+         OrderGetInteger(ORDER_MAGIC) == Slave_InpSlaveMagic)
+      {
+         Trade.OrderDelete(orderTicket);
+      }
+   }
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong slaveTicket = PositionGetTicket(i);
+      if(slaveTicket > 0 && PositionSelectByTicket(slaveTicket) &&
+         PositionGetInteger(POSITION_MAGIC) == Slave_InpSlaveMagic)
+      {
+         if(Trade.PositionClose(slaveTicket))
+            Slave_RemoveLink(slaveTicket);
+      }
+   }
+
+   if(!Slave_HasOpenSlavePositionsOrOrders())
+   {
+      s_nextCloseAttemptMs = 0;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("%s [SlaveStop] All slave positions and pending orders closed (%s).", EmojiCheck(), reason);
+   }
+   else
+   {
+      uint ret = Trade.ResultRetcode();
+      if(ret == TRADE_RETCODE_MARKET_CLOSED ||
+         ret == TRADE_RETCODE_TRADE_DISABLED ||
+         ret == TRADE_RETCODE_CONNECTION)
+         s_nextCloseAttemptMs = nowMs + 15000;
+      else
+         s_nextCloseAttemptMs = nowMs + 1000;
+   }
+}
+
+bool Slave_EvaluateStopFlags(const HedgeState &state, const bool stateFresh, string &outReason, bool &outNewlyTriggeredTarget)
+{
+   outReason = "";
+   outNewlyTriggeredTarget = false;
+
+   double effTarget = Slave_GetEffectiveTargetGain(state);
+   double slavePnL = Slave_GetLivePnL();
+   if(!g_SlaveTargetStopHit && !g_SlaveResetPendingAck && effTarget > 0.0 && slavePnL >= effTarget)
+   {
+      g_SlaveTargetStopHit = true;
+      g_SlaveStopReason = StringFormat("Slave Target Gain Hit (+$%.2f >= $%.2f)", slavePnL, effTarget);
+      Slave_SaveTargetStopState();
+      outNewlyTriggeredTarget = true;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         PrintFormat("%s [SlaveStop] %s — closing all slave positions and blocking new trades until reset.",
+                     EmojiShield(), g_SlaveStopReason);
+   }
+
+   bool masterStopped = false;
+   string masterReason = "";
+   if(state.is_total_stopped)
+   {
+      masterStopped = true;
+      masterReason = "Master Total Stop Active";
+   }
+   else if(state.is_daily_stopped)
+   {
+      masterStopped = true;
+      masterReason = "Master Daily Stop Active";
+   }
+   else if(stateFresh && !g_SlaveResetPendingAck)
+   {
+      if(state.master_daily_limit > 0.0 && state.master_daily_pnl <= -state.master_daily_limit)
+      {
+         masterStopped = true;
+         masterReason = StringFormat("Master Daily Loss Limit Hit (%.2f <= -%.2f)", state.master_daily_pnl, state.master_daily_limit);
+      }
+      else if(state.master_daily_target > 0.0 && state.master_daily_pnl >= state.master_daily_target)
+      {
+         masterStopped = true;
+         masterReason = StringFormat("Master Daily Profit Target Hit (%.2f >= %.2f)", state.master_daily_pnl, state.master_daily_target);
+      }
+      else if(state.master_target_profit > 0.0 && state.master_pnl >= state.master_target_profit)
+      {
+         masterStopped = true;
+         masterReason = StringFormat("Master Total Profit Target Hit (%.2f >= %.2f)", state.master_pnl, state.master_target_profit);
+      }
+      else if(state.master_target_risk > 0.0 && state.master_pnl <= -state.master_target_risk)
+      {
+         masterStopped = true;
+         masterReason = StringFormat("Master Max Risk Limit Hit (%.2f <= -%.2f)", state.master_pnl, state.master_target_risk);
+      }
+   }
+   g_MasterStopped = masterStopped;
+
+   if(g_SlaveTargetStopHit)
+   {
+      outReason = (g_SlaveStopReason != "" ? g_SlaveStopReason : "Slave Target Gain Hit");
+      return true;
+   }
+   if(g_MasterStopped)
+   {
+      outReason = masterReason;
+      return true;
+   }
+   return false;
+}
+
 string BuildSlavePanelStatusText()
 {
    string ch = Slave_GetChannelName();
    string modeText = "Bridge Off";
    if(Slave_IsBridgeEnabled())
    {
-      if(!g_SlaveHasCachedMasterState)
+      if(g_SlaveTargetStopHit)
+         modeText = "Slave Tgt Stop";
+      else if(!g_SlaveHasCachedMasterState)
          modeText = "Waiting Master";
       else if(g_SlaveMasterStateFresh)
       {
@@ -902,6 +1148,8 @@ string BuildSlavePanelStatusText()
             modeText = "Total Stop";
          else if(g_SlaveCachedMasterState.is_daily_stopped)
             modeText = "Daily Stop";
+         else if(g_MasterStopped)
+            modeText = "Limit Stop";
          else
             modeText = "Bridge On";
       }
@@ -1430,6 +1678,9 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    const double masterDelta = Slave_GetLiveMasterEquityDelta(state);
    const double slaveDelta  = Slave_GetLivePnL();
 
+   if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && slaveDelta >= state.slave_target_gain))
+      return -1.0;
+
    // Simplified equity-delta ratio:
    // - masterDelta > 0 means Master equity rose above base (more room before Master hits -master_target_risk).
    // - masterDelta < 0 means Master equity fell below base (less room before Master hits -master_target_risk).
@@ -1673,9 +1924,28 @@ void Slave_ProcessSignal(HedgeSignal &sig)
       state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
 
-      if(state.is_paused || state.is_daily_stopped || state.is_total_stopped)
+      string stopReason = "";
+      bool newTargetStop = false;
+      bool stopActive = Slave_EvaluateStopFlags(state, true, stopReason, newTargetStop);
+      if(g_SlaveTargetStopHit)
+      {
+         if(newTargetStop)
+         {
+            state.is_total_stopped = true;
+            state.last_heartbeat = (ulong)TimeGMT();
+            state.reset_id = g_SlaveLocalResetID;
+            Slave_WriteRuntimeState(state, true);
+         }
+         Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, "slave_target_stop");
+         Slave_CloseAllPositionsForStop(stopReason);
+         return;
+      }
+
+      if(state.is_paused || state.is_daily_stopped || state.is_total_stopped || g_MasterStopped || stopActive)
       {
          Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, "master_blocked");
+         if(stopActive)
+            Slave_CloseAllPositionsForStop(stopReason);
          return;
       }
 
@@ -1837,12 +2107,23 @@ void Slave_CheckProposals()
 
    HedgeState state;
    bool stateLoaded = Slave_LoadLatestMasterState(state);
+   bool stopActive = false;
+   bool newTargetStop = false;
+   string stopReason = "";
    if(stateLoaded)
    {
       Slave_SyncMasterBaseEquity(state, false);
       state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
       state.slave_target_gain = Slave_GetEffectiveTargetGain(state);
       state.slave_pnl = Slave_GetLivePnL();
+      stopActive = Slave_EvaluateStopFlags(state, true, stopReason, newTargetStop);
+      if(newTargetStop)
+      {
+         state.is_total_stopped = true;
+         state.last_heartbeat = (ulong)TimeGMT();
+         state.reset_id = g_SlaveLocalResetID;
+         Slave_WriteRuntimeState(state, true);
+      }
    }
 
    BridgeReply reply;
@@ -1855,10 +2136,18 @@ void Slave_CheckProposals()
       reply.action = 0;
       replyNote = "master_state_unavailable";
    }
-   else if(state.is_paused || state.is_daily_stopped || state.is_total_stopped)
+   else if(g_SlaveTargetStopHit)
+   {
+      reply.action = 0;
+      replyNote = "slave_target_stop";
+      Slave_CloseAllPositionsForStop(stopReason);
+   }
+   else if(state.is_paused || state.is_daily_stopped || state.is_total_stopped || g_MasterStopped || stopActive)
    {
       reply.action = 0;
       replyNote = "master_blocked";
+      if(stopActive)
+         Slave_CloseAllPositionsForStop(stopReason);
    }
    else if(!Slave_IsSymbolCapacityAvailable(mySym, state))
    {

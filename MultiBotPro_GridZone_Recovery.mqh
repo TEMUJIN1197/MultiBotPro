@@ -415,20 +415,8 @@ void CheckZoneRecovery(int symbolIndex)
    // ---------------------------------------------------------
    // 2. BRIDGE SAFETY CHECK (BLOCK RECOVERY HEDGES)
    // ---------------------------------------------------------
-   if(IsBridgeRuntimeEnabled())
-   {
-      string stopVar = MBP_GetPrimaryBridgeChannel() + "_STOP_FLAG";
-      // Prevent opening a new Hedge leg if the bridge is blocked
-      if(GlobalVariableCheck(stopVar))
-      {
-         if(GlobalVariableGet(stopVar) > 0.1)
-         {
-             // Optional: Print once to debug
-             // Print("? ZONE RECOVERY BLOCKED by Hedge Master.");
-             return;
-         }
-      }
-   }
+   if(IsMasterRiskStopActive())
+      return;
    // ---------------------------------------------------------
 
    string symbol = SymbolData[symbolIndex].symbol;

@@ -2544,9 +2544,14 @@ bool IsHedgeBlocked(string &blockReason)
 
    string primaryCh = MBP_GetPrimaryBridgeChannel();
    // Stop flag (hard block across all configured channels)
-   if(IsHedgeStopFlagActive())
+   if(IsMasterRiskStopActive())
    {
-      blockReason = "master hard-stop flag";
+      if(m_total_stop_hit)
+         blockReason = "master total stop flag";
+      else if(m_daily_stop_hit)
+         blockReason = "master daily stop flag";
+      else
+         blockReason = "master hard-stop flag";
       return true;
    }
 
@@ -2600,6 +2605,11 @@ bool IsHedgeStopFlagActive()
          return true;
    }
    return false;
+}
+
+bool IsMasterRiskStopActive()
+{
+   return (m_daily_stop_hit || m_total_stop_hit || IsHedgeStopFlagActive());
 }
 
 string GetSymbolHedgeCooldownGVName(const string symbol)
