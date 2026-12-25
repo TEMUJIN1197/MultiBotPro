@@ -408,6 +408,8 @@ void ManageGridPhase2(int symbolIndex, int basketId)
 void CheckZoneRecovery(int symbolIndex)
   {
    if(IsBotPaused()) return;
+   if(RiskMode != RISK_MODE_ZONE_RECOVERY) return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch) return;
 
   // 1. GLOBAL COOLDOWN BLOCK
    if(IsGlobalCooldownActive()) return;

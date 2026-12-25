@@ -13,6 +13,8 @@
 //+------------------------------------------------------------------+
 void CheckGridOnTick(int symbolIndex)
   {
+   if(RiskMode != RISK_MODE_GRID) return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch) return;
    if(IsBotPaused()) return;
    if(SymbolData[symbolIndex].GridProtectionPending) return;
 // Limit grid checks to avoid too frequent operations
@@ -125,6 +127,8 @@ bool RefreshGridGuide(const int index)
 
 void CheckNewGridLevel(int symbolIndex)
   {
+   if(RiskMode != RISK_MODE_GRID) return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch) return;
    // 1. BRIDGE SAFETY CHECK (Highest Priority)
    if(IsBridgeRuntimeEnabled())
    {
@@ -2088,6 +2092,10 @@ void OpenStackTrade(int symbolIndex)
   {
    if(IsBotPaused())
       return;
+   if(RiskMode != RISK_MODE_NONE)
+      return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch)
+      return;
 
    // 1. BRIDGE SAFETY CHECK
    if(IsMasterRiskStopActive())
@@ -2243,6 +2251,10 @@ void OpenStackTrade(int symbolIndex)
 void OpenGridStackTrade(int symbolIndex)
   {
    if(IsBotPaused())
+      return;
+   if(RiskMode != RISK_MODE_GRID && RiskMode != RISK_MODE_ZONE_RECOVERY)
+      return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch)
       return;
 
    // 1. BRIDGE SAFETY CHECK

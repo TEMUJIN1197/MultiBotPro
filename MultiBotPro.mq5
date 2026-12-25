@@ -3670,6 +3670,298 @@ bool MBP_RuntimeWorkerOwnsSymbol(const string symbol)
    return (StringCompare(workerSymbol, target, false) == 0);
 }
 
+void MBP_HashFeed(ulong &h, const string token)
+{
+   const ulong prime = 1099511628211;
+   const int len = StringLen(token);
+   for(int i = 0; i < len; i++)
+   {
+      h ^= (ulong)StringGetCharacter(token, i);
+      h *= prime;
+   }
+   h ^= (ulong)0x1F;
+   h *= prime;
+}
+
+string MBP_BuildTradingConfigFingerprint()
+{
+   ulong h = 14695981039346656037;
+
+   // Group 01: License & Core Mode
+   MBP_HashFeed(h, IntegerToString((int)BotSystemMode));
+   MBP_HashFeed(h, IntegerToString((int)OperationMode));
+   MBP_HashFeed(h, IntegerToString((int)RiskMode));
+   MBP_HashFeed(h, IntegerToString((int)ReverseStrategy));
+   MBP_HashFeed(h, IntegerToString(MagicNumber));
+   MBP_HashFeed(h, TradeComment);
+   MBP_HashFeed(h, IntegerToString(Slippage));
+
+   // Group 02: Markets, Timeframes & Multi-Basket
+   MBP_HashFeed(h, IntegerToString((int)InpCustomChartUseBaseMTF));
+   MBP_HashFeed(h, IntegerToString((int)UseM1));
+   MBP_HashFeed(h, IntegerToString((int)UseM3));
+   MBP_HashFeed(h, IntegerToString((int)UseM15));
+   MBP_HashFeed(h, IntegerToString((int)UseH1));
+   MBP_HashFeed(h, IntegerToString((int)UseH4));
+   MBP_HashFeed(h, IntegerToString((int)UseD1));
+   MBP_HashFeed(h, IntegerToString((int)UseW1));
+   MBP_HashFeed(h, IntegerToString((int)InpProcessSignalsPerBar));
+   MBP_HashFeed(h, IntegerToString((int)InpEnableMultiBaskets));
+   MBP_HashFeed(h, IntegerToString(InpMaxBasketsPerSymbol));
+   MBP_HashFeed(h, DoubleToString(InpMinBasketDistanceATR, 4));
+   MBP_HashFeed(h, IntegerToString((int)InpAllowOppositeDirectionBaskets));
+
+   // Group 03: Entry Strategies & Filters
+   MBP_HashFeed(h, IntegerToString((int)MA1_Source));
+   MBP_HashFeed(h, IntegerToString(MA1_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA1_Method));
+   MBP_HashFeed(h, IntegerToString((int)MA2_Source));
+   MBP_HashFeed(h, IntegerToString(MA2_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA2_Method));
+   MBP_HashFeed(h, IntegerToString((int)MA3_Source));
+   MBP_HashFeed(h, IntegerToString(MA3_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA3_Method));
+   MBP_HashFeed(h, IntegerToString((int)MA4_Source));
+   MBP_HashFeed(h, IntegerToString(MA4_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA4_Method));
+   MBP_HashFeed(h, IntegerToString((int)MA5_Source));
+   MBP_HashFeed(h, IntegerToString(MA5_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA5_Method));
+   MBP_HashFeed(h, IntegerToString((int)UseVWAP));
+   MBP_HashFeed(h, IntegerToString((int)RequireVWAPConfirmation));
+   MBP_HashFeed(h, IntegerToString((int)UseVWAP1));
+   MBP_HashFeed(h, IntegerToString((int)VWAP1_PriceSource));
+   MBP_HashFeed(h, IntegerToString(VWAP1_ResetHour));
+   MBP_HashFeed(h, IntegerToString(VWAP1_ResetMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseVWAP2));
+   MBP_HashFeed(h, IntegerToString((int)VH_Source));
+   MBP_HashFeed(h, IntegerToString((int)VL_Source));
+   MBP_HashFeed(h, IntegerToString((int)UseVWAP3));
+   MBP_HashFeed(h, IntegerToString((int)VWAP3_PriceSource));
+   MBP_HashFeed(h, IntegerToString(VWAP3_StartHour));
+   MBP_HashFeed(h, IntegerToString(VWAP3_StartMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseORReversal));
+   MBP_HashFeed(h, IntegerToString((int)OR_EntryTF));
+   MBP_HashFeed(h, IntegerToString(OR_StartHour));
+   MBP_HashFeed(h, IntegerToString(OR_StartMinute));
+   MBP_HashFeed(h, IntegerToString(OR_WindowMinutes));
+   MBP_HashFeed(h, DoubleToString(OR_ATR_Threshold, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseADX));
+   MBP_HashFeed(h, IntegerToString(ADX_Period));
+   MBP_HashFeed(h, DoubleToString(ADX_MinLevel, 4));
+   MBP_HashFeed(h, IntegerToString((int)ADX_TradeAbove));
+   MBP_HashFeed(h, IntegerToString((int)UseCurrencyStrength));
+   MBP_HashFeed(h, DoubleToString(CurrencyStrengthDelta, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseBoxTrendFilter));
+   MBP_HashFeed(h, IntegerToString(BoxTrend_TFs_Count));
+   MBP_HashFeed(h, IntegerToString((int)BoxTrend_ReqBreakout));
+
+   // Group 04: Position Sizing & Safety
+   MBP_HashFeed(h, IntegerToString((int)RiskType));
+   MBP_HashFeed(h, DoubleToString(RiskPercent, 4));
+   MBP_HashFeed(h, DoubleToString(RiskMoney, 4));
+   MBP_HashFeed(h, DoubleToString(FixedLot, 6));
+   MBP_HashFeed(h, IntegerToString((int)UseDynamicStake));
+   MBP_HashFeed(h, DoubleToString(EquityThreshold, 4));
+   MBP_HashFeed(h, DoubleToString(StakeMultiplier, 4));
+   MBP_HashFeed(h, DoubleToString(MaxStakeMultiplier, 4));
+   MBP_HashFeed(h, DoubleToString(lotCap, 4));
+   MBP_HashFeed(h, DoubleToString(MaxLotSizePerTrade, 6));
+   MBP_HashFeed(h, IntegerToString(MaxSplitTrades));
+   MBP_HashFeed(h, DoubleToString(MaxSpreadATR, 4));
+
+   // Group 05: SL, TP & Trailing
+   MBP_HashFeed(h, IntegerToString((int)ATR_Timeframe));
+   MBP_HashFeed(h, IntegerToString(ATR_Period));
+   MBP_HashFeed(h, IntegerToString((int)StopLossType));
+   MBP_HashFeed(h, DoubleToString(ATR_Multiplier, 4));
+   MBP_HashFeed(h, IntegerToString(Box_Lookback));
+   MBP_HashFeed(h, IntegerToString(Box_SL_Levels));
+   MBP_HashFeed(h, IntegerToString((int)BoxBreakoutMethod));
+   MBP_HashFeed(h, IntegerToString(MA_SL_Period));
+   MBP_HashFeed(h, IntegerToString((int)MA_SL_Method));
+   MBP_HashFeed(h, IntegerToString((int)MA_SL_Source));
+   MBP_HashFeed(h, IntegerToString((int)TakeProfitType));
+   MBP_HashFeed(h, DoubleToString(TP_ATR_Multiplier, 4));
+   MBP_HashFeed(h, DoubleToString(TP_Ratio, 4));
+   MBP_HashFeed(h, DoubleToString(FixedTP, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseTrailing));
+   MBP_HashFeed(h, IntegerToString((int)TrailType));
+   MBP_HashFeed(h, IntegerToString((int)LockTrail));
+   MBP_HashFeed(h, DoubleToString(TrailATR_Multiplier, 4));
+   MBP_HashFeed(h, DoubleToString(TrailATR_Update, 4));
+   MBP_HashFeed(h, DoubleToString(TrailPoints, 4));
+   MBP_HashFeed(h, DoubleToString(TrailPointsStep, 4));
+
+   // Group 06: Stacking (Pyramiding)
+   MBP_HashFeed(h, IntegerToString((int)StackMode));
+   MBP_HashFeed(h, IntegerToString(StackStart));
+   MBP_HashFeed(h, IntegerToString((int)UseStackMinSpacing));
+   MBP_HashFeed(h, DoubleToString(StackMinSpacingATR, 4));
+   MBP_HashFeed(h, DoubleToString(StackInitial, 4));
+   MBP_HashFeed(h, DoubleToString(StackBoost, 4));
+   MBP_HashFeed(h, DoubleToString(MinStackMultiplier, 4));
+   MBP_HashFeed(h, DoubleToString(MaxStackMultiplier, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseProgressiveStackTrail));
+   MBP_HashFeed(h, IntegerToString(StackTrailTightenStartLevel));
+
+   // Group 07: Grid Recovery
+   MBP_HashFeed(h, IntegerToString((int)GridStrategy));
+   MBP_HashFeed(h, IntegerToString((int)GridCloseOnTP));
+   MBP_HashFeed(h, IntegerToString((int)GridTargetType));
+   MBP_HashFeed(h, DoubleToString(GridTP_Amount, 4));
+   MBP_HashFeed(h, DoubleToString(GridTargetATR, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseDynamicProfitScaling));
+   MBP_HashFeed(h, DoubleToString(GridImpulseATR, 4));
+   MBP_HashFeed(h, IntegerToString((int)GridTransitionType));
+   MBP_HashFeed(h, DoubleToString(GridTransitionDist, 4));
+   MBP_HashFeed(h, IntegerToString((int)UseGridLotPerEquity));
+   MBP_HashFeed(h, DoubleToString(GridLot_Per_Equity_Size, 6));
+   MBP_HashFeed(h, DoubleToString(GridLot_Per_Equity_Step, 4));
+   MBP_HashFeed(h, IntegerToString((int)GridRiskType));
+   MBP_HashFeed(h, DoubleToString(GridRiskMoney, 4));
+   MBP_HashFeed(h, DoubleToString(GridRiskPercent, 4));
+   MBP_HashFeed(h, DoubleToString(GridFixedLot, 6));
+   MBP_HashFeed(h, IntegerToString((int)GridDistanceType));
+   MBP_HashFeed(h, DoubleToString(GridDistance, 4));
+   MBP_HashFeed(h, DoubleToString(GridMultiplier, 4));
+   MBP_HashFeed(h, IntegerToString(GridDistanceStartLevel));
+   MBP_HashFeed(h, DoubleToString(MinGridDistance, 4));
+   MBP_HashFeed(h, IntegerToString(MaxGridDistanceATRPeriod));
+   MBP_HashFeed(h, DoubleToString(MaxGridDistanceDailyATR, 4));
+   MBP_HashFeed(h, IntegerToString((int)GridAggressiveDistType));
+   MBP_HashFeed(h, DoubleToString(GridAggressiveRecovDist, 4));
+   MBP_HashFeed(h, DoubleToString(GridAggressiveRecovMult, 4));
+   MBP_HashFeed(h, DoubleToString(GridStakeMultiplier, 4));
+   MBP_HashFeed(h, IntegerToString(GridStakeStartLevel));
+   MBP_HashFeed(h, DoubleToString(GridMaxStake, 6));
+
+   // Group 08: Zone Recovery
+   MBP_HashFeed(h, IntegerToString((int)ZoneGapType));
+   MBP_HashFeed(h, DoubleToString(ZoneGapATR, 4));
+   MBP_HashFeed(h, DoubleToString(ZoneGapPoints, 4));
+   MBP_HashFeed(h, DoubleToString(ZoneTargetMult, 4));
+   MBP_HashFeed(h, IntegerToString((int)ZoneCloseOnTP));
+   MBP_HashFeed(h, IntegerToString((int)ZoneTargetType));
+   MBP_HashFeed(h, DoubleToString(ZoneTP_Amount, 4));
+   MBP_HashFeed(h, DoubleToString(ZoneTargetATR, 4));
+   MBP_HashFeed(h, DoubleToString(ZoneImpulseATR, 4));
+   MBP_HashFeed(h, DoubleToString(ZoneTransitionDist, 4));
+
+   // Group 09: Pruning & Debt Recovery
+   MBP_HashFeed(h, IntegerToString((int)UseGridPruning));
+   MBP_HashFeed(h, IntegerToString((int)PruningStyle));
+   MBP_HashFeed(h, IntegerToString(PruningLevel));
+   MBP_HashFeed(h, IntegerToString((int)UsePruningRecovery));
+   MBP_HashFeed(h, DoubleToString(PruningRecovPercent, 4));
+
+   // Group 10: Sessions & News Filter
+   MBP_HashFeed(h, IntegerToString(InpServerGMTOffset));
+   MBP_HashFeed(h, IntegerToString(InpNYManualShift));
+   MBP_HashFeed(h, IntegerToString((int)UseTimeFilter));
+   MBP_HashFeed(h, IntegerToString((int)CloseTradesOnSessionExit));
+   MBP_HashFeed(h, IntegerToString((int)UseSession1));
+   MBP_HashFeed(h, IntegerToString(Session1_StartHour));
+   MBP_HashFeed(h, IntegerToString(Session1_StartMinute));
+   MBP_HashFeed(h, IntegerToString(Session1_EndHour));
+   MBP_HashFeed(h, IntegerToString(Session1_EndMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseSession2));
+   MBP_HashFeed(h, IntegerToString(Session2_StartHour));
+   MBP_HashFeed(h, IntegerToString(Session2_StartMinute));
+   MBP_HashFeed(h, IntegerToString(Session2_EndHour));
+   MBP_HashFeed(h, IntegerToString(Session2_EndMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseSession3));
+   MBP_HashFeed(h, IntegerToString(Session3_StartHour));
+   MBP_HashFeed(h, IntegerToString(Session3_StartMinute));
+   MBP_HashFeed(h, IntegerToString(Session3_EndHour));
+   MBP_HashFeed(h, IntegerToString(Session3_EndMinute));
+   MBP_HashFeed(h, IntegerToString((int)TradeMonday));
+   MBP_HashFeed(h, IntegerToString((int)TradeTuesday));
+   MBP_HashFeed(h, IntegerToString((int)TradeWednesday));
+   MBP_HashFeed(h, IntegerToString((int)TradeThursday));
+   MBP_HashFeed(h, IntegerToString((int)TradeFriday));
+   MBP_HashFeed(h, IntegerToString((int)TradeSaturday));
+   MBP_HashFeed(h, IntegerToString((int)TradeSunday));
+   MBP_HashFeed(h, IntegerToString((int)ClosePositionsAtBlockStart));
+   MBP_HashFeed(h, IntegerToString((int)UseCloseBlock));
+   MBP_HashFeed(h, IntegerToString((int)HideSLTPDuringCloseBlock));
+   MBP_HashFeed(h, IntegerToString(CloseBlock_StartHour));
+   MBP_HashFeed(h, IntegerToString(CloseBlock_StartMinute));
+   MBP_HashFeed(h, IntegerToString(CloseBlock_EndHour));
+   MBP_HashFeed(h, IntegerToString(CloseBlock_EndMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseFridayHardStop));
+   MBP_HashFeed(h, IntegerToString(FridayStop_StartHour));
+   MBP_HashFeed(h, IntegerToString(FridayStop_StartMinute));
+   MBP_HashFeed(h, IntegerToString(FridayStop_EndHour));
+   MBP_HashFeed(h, IntegerToString(FridayStop_EndMinute));
+   MBP_HashFeed(h, IntegerToString((int)UseNewsFilter));
+   MBP_HashFeed(h, IntegerToString((int)NewsIncludeHigh));
+   MBP_HashFeed(h, IntegerToString((int)NewsIncludeMedium));
+   MBP_HashFeed(h, IntegerToString((int)NewsIncludeLow));
+   MBP_HashFeed(h, IntegerToString((int)NewsIncludeHolidays));
+   MBP_HashFeed(h, IntegerToString((int)NewsFilterSymbolCurrency));
+   MBP_HashFeed(h, IntegerToString(NewsMinutesBefore));
+   MBP_HashFeed(h, IntegerToString(NewsMinutesAfter));
+   MBP_HashFeed(h, IntegerToString((int)CloseOnNews));
+
+   // Group 11: Trade Count & Streaks
+   MBP_HashFeed(h, IntegerToString((int)FilterResetMode));
+   MBP_HashFeed(h, IntegerToString(Filter_MaxOpenTrades));
+   MBP_HashFeed(h, IntegerToString((int)Filter_GlobalTradeCount));
+   MBP_HashFeed(h, IntegerToString((int)InpGridZoneRecycleSmallestAtMaxTrades));
+   MBP_HashFeed(h, IntegerToString(Filter_MaxWins));
+   MBP_HashFeed(h, IntegerToString(Filter_MaxLosses));
+   MBP_HashFeed(h, IntegerToString(Filter_MaxWinStreak));
+   MBP_HashFeed(h, IntegerToString(Filter_MaxLossStreak));
+   MBP_HashFeed(h, DoubleToString(Filter_MaxPctLoss, 4));
+   MBP_HashFeed(h, DoubleToString(Filter_MaxPctGain, 4));
+
+   // Group 12: Bridge Execution
+   MBP_HashFeed(h, InpV3_SQLitePath);
+   MBP_HashFeed(h, IntegerToString(InpV3_HandshakeTimeoutMs));
+   MBP_HashFeed(h, IntegerToString(InpV3_AsyncExecTimeoutSec));
+   MBP_HashFeed(h, IntegerToString(InpV3_PauseCooldownMinutes));
+   MBP_HashFeed(h, IntegerToString((int)InpEnableSmartHedge));
+
+   // Group 14: Chart Engine
+   MBP_HashFeed(h, IntegerToString(InpCustomTimeHistoryDays));
+   MBP_HashFeed(h, InpCustomTimeSuffix);
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3Sizing));
+   MBP_HashFeed(h, DoubleToString(InpRenkoV3Size, 6));
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3ATRTimeframe));
+   MBP_HashFeed(h, IntegerToString(InpRenkoV3ATRPeriod));
+   MBP_HashFeed(h, IntegerToString(InpRenkoV3HistoryDays));
+   MBP_HashFeed(h, IntegerToString((long)InpRenkoV3FixedStart));
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3TickHistory));
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3ForceRebuild));
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3Wicks));
+   MBP_HashFeed(h, IntegerToString((int)InpRenkoV3Preview));
+   MBP_HashFeed(h, InpHeikenAshiSuffix);
+   MBP_HashFeed(h, IntegerToString(InpHeikenAshiHistoryDays));
+
+   // Groups 15-17: Worker Visuals, Logging, Engine & Speed
+   MBP_HashFeed(h, IntegerToString((int)InpShowWorkerPanels));
+   MBP_HashFeed(h, IntegerToString((int)InpRefreshVisualsPerBar));
+   MBP_HashFeed(h, IntegerToString((int)ShowBoxLines));
+   MBP_HashFeed(h, IntegerToString(BoxLines_History));
+   MBP_HashFeed(h, IntegerToString((int)ShowNewsLines));
+   MBP_HashFeed(h, IntegerToString((int)InpShowIndicatorOverlay));
+   MBP_HashFeed(h, IntegerToString((int)InpOverlayUseChartSymbol));
+   MBP_HashFeed(h, IntegerToString((int)InpShowIndicatorOverlayLabels));
+   MBP_HashFeed(h, IntegerToString((int)InpLogCritical));
+   MBP_HashFeed(h, IntegerToString((int)InpLogImportant));
+   MBP_HashFeed(h, IntegerToString((int)InpLogDebug));
+   MBP_HashFeed(h, IntegerToString((int)InpLogEntrySignalDiagnostics));
+   MBP_HashFeed(h, IntegerToString((int)InpPrimaryComputeBackend));
+   MBP_HashFeed(h, IntegerToString((int)ForceTimerExecution));
+   MBP_HashFeed(h, IntegerToString((int)InpEnableShadowMaster));
+   MBP_HashFeed(h, InpShadowConfigName);
+   MBP_HashFeed(h, IntegerToString(InpBotSpeed));
+   MBP_HashFeed(h, IntegerToString((int)InpEnableResourceGovernor));
+
+   return StringFormat("%016I64X", h);
+}
+
 string MBP_BuildWorkerAssignmentSignature(const string primarySymbol,
                                          const string chartSymbol,
                                          const string symbolsCsv)
@@ -3686,7 +3978,9 @@ string MBP_BuildWorkerAssignmentSignature(const string primarySymbol,
           IntegerToString((int)BotSystemMode) + "|" +
           MBP_SanitizeRuntimeToken(InpHedgeChannel) + "|" +
           IntegerToString((int)InpV3_EnableSQLiteBridge) + "|" +
-          IntegerToString((int)InpV3_AsyncHandshake);
+          IntegerToString((int)InpV3_AsyncHandshake) + "|R" +
+          IntegerToString((int)RiskMode) + "|C" +
+          MBP_BuildTradingConfigFingerprint();
 }
 
 int MBP_FindWorkerSlot(const string symbol)
@@ -4886,7 +5180,9 @@ string MasterBuildWorkerTemplateSignature()
           IntegerToString((int)UseChartSymbol) + "|" +
           IntegerToString((int)InpEnableShadowMaster) + "|" +
           InpShadowConfigName + "|" +
-          ShadowMaster_BuildRuntimeSignature();
+          ShadowMaster_BuildRuntimeSignature() + "|R" +
+          IntegerToString((int)RiskMode) + "|C" +
+          MBP_BuildTradingConfigFingerprint();
 }
 
 bool MasterSaveWorkerTemplate(const bool forceSave = false)
@@ -5236,6 +5532,7 @@ void MasterEnsureRuntimeWorkers()
       }
    }
 
+   bool refreshedTemplateForSigChange = false;
    for(int i = 0; i < ArraySize(G_WorkerSlots); i++)
    {
       string baseSymbol = G_WorkerSlots[i].symbol;
@@ -5583,8 +5880,12 @@ void MasterEnsureRuntimeWorkers()
 
       if(targetHadAssignment && !targetSignatureMatches)
       {
-         if(MasterSaveWorkerTemplate(true))
-            templateName = MBP_WorkerTemplateName();
+         if(!refreshedTemplateForSigChange)
+         {
+            if(MasterSaveWorkerTemplate(true))
+               templateName = MBP_WorkerTemplateName();
+            refreshedTemplateForSigChange = true;
+         }
          templateRequired = true;
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
             PrintFormat("%s Worker chart %I64d for %s config signature changed (%s -> %s); reapplying worker template.",
@@ -7599,6 +7900,7 @@ int Master_OnInit()
 
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("MultiBotPro EA Initialized Successfully");
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Account: ", AccountInfoDouble(ACCOUNT_BALANCE), " ", AccountInfoString(ACCOUNT_CURRENCY));
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Risk Mode: ", EnumToString(RiskMode));
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Grid Distance Type: ", EnumToString(GridDistanceType));
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Lock Trail: ", EnumToString(LockTrail));
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Stack Mode: ", StackMode ? "ON" : "OFF", " | Stack Start: ", StackStart);
@@ -7689,6 +7991,7 @@ int Master_OnInit()
 // 9. LOGGING & DEBUG PRINTS
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("MultiBotPro EA Initialized Successfully");
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Account: ", AccountInfoDouble(ACCOUNT_BALANCE), " ", AccountInfoString(ACCOUNT_CURRENCY));
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Risk Mode: ", EnumToString(RiskMode));
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Grid Distance Type: ", EnumToString(GridDistanceType));
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Lock Trail: ", EnumToString(LockTrail));
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print("Stack Mode: ", StackMode ? "ON" : "OFF", " | Stack Start: ", StackStart);

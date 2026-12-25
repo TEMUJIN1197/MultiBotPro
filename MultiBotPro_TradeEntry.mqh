@@ -270,6 +270,11 @@ void CheckEntrySignals(int symbolIndex)
 
    if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
       return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch)
+   {
+      WorkerEntryDiagnostic(symbolIndex, "worker config out of sync; awaiting reload");
+      return;
+   }
    // --- FIX: CHECK HEDGE BLOCK FIRST ---
    string hedgeBlockReason;
    if(IsHedgeBlocked(hedgeBlockReason) || IsSymbolHedgeBlocked(symbolIndex, hedgeBlockReason))
@@ -748,6 +753,11 @@ void CheckORReversalSignals(int symbolIndex)
   {
    if(!MBP_AllowRenkoV3EntryEvaluation(symbolIndex))
       return;
+   if(IsParallelWorkerMode() && G_WorkerConfigSignatureMismatch)
+   {
+      WorkerEntryDiagnostic(symbolIndex, "worker config out of sync; awaiting reload");
+      return;
+   }
    string hedgeBlockReason;
    if(IsHedgeBlocked(hedgeBlockReason) || IsSymbolHedgeBlocked(symbolIndex, hedgeBlockReason))
    {
