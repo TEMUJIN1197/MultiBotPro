@@ -31,14 +31,17 @@ private:
       const string key = MBP_RenkoV3CheckpointPath(m_customSymbol, daysBack);
       const datetime now = TimeCurrent();
       const datetime start = InpRenkoV3FixedStart > 0 ? InpRenkoV3FixedStart
-                             : (datetime)(now - (long)daysBack * 86400);
+                             : (InpRenkoV3TickHistory
+                                ? (datetime)(now - (long)daysBack * 86400)
+                                : MBP_ResolveTradingDaysStart(m_symbol, daysBack, now));
+      const int minBricks = (InpRenkoV3FixedStart == 0 && !InpRenkoV3TickHistory && ATR_Period > 0) ? (ATR_Period + 1) : 0;
       m_renko.SetChartId(m_chartID);
       m_renko.SetPreviewIntervalMs((ulong)MBP_Speed_PreviewPublishMs());
       return (start < now &&
               m_renko.Start(m_symbol, m_customSymbol, key, start,
                             InpRenkoV3TickHistory, rebuild, InpRenkoV3Wicks,
                             InpRenkoV3Preview, InpRenkoV3Sizing, InpRenkoV3Size,
-                            InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod, preserveReady));
+                            InpRenkoV3ATRTimeframe, InpRenkoV3ATRPeriod, preserveReady, minBricks));
    }
 
    void Level(const string key, const double price, const color ink,

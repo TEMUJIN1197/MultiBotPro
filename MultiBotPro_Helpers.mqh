@@ -2867,7 +2867,7 @@ datetime GetTime(int symbolIdx, int index)
 //+------------------------------------------------------------------+
 //| Load Shadow Master Config from JSON                              |
 //+------------------------------------------------------------------+
-void LoadShadowConfig(int symbolIndex)
+void LoadShadowConfig(int symbolIndex, const bool refreshHandles = true)
 {
    if(!InpEnableShadowMaster) return;
 
@@ -2966,10 +2966,13 @@ void LoadShadowConfig(int symbolIndex)
 
          // --- DYNAMIC HANDLE REFRESH ---
          // If Python changed the periods, rebuild the indicators
-         if(old_ma1 != SymbolData[symbolIndex].Dyn_MA1_Period) RefreshIndicator_MA1(symbolIndex);
-         if(old_ma2 != SymbolData[symbolIndex].Dyn_MA2_Period) RefreshIndicator_MA2(symbolIndex);
-         if(old_adx != SymbolData[symbolIndex].Dyn_ADX_Period) RefreshIndicator_ADX(symbolIndex);
-         if(old_box != SymbolData[symbolIndex].Dyn_Box_Lookback) BackfillBoxHistory(symbolIndex);
+         if(refreshHandles)
+         {
+            if(old_ma1 != SymbolData[symbolIndex].Dyn_MA1_Period) RefreshIndicator_MA1(symbolIndex);
+            if(old_ma2 != SymbolData[symbolIndex].Dyn_MA2_Period) RefreshIndicator_MA2(symbolIndex);
+            if(old_adx != SymbolData[symbolIndex].Dyn_ADX_Period) RefreshIndicator_ADX(symbolIndex);
+            if(old_box != SymbolData[symbolIndex].Dyn_Box_Lookback) BackfillBoxHistory(symbolIndex);
+         }
       }
    }
    else

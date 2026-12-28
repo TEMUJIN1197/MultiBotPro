@@ -315,6 +315,11 @@ public:
          custom_tick[0].volume = quote.volume;
          custom_tick[0].volume_real = quote.volume_real;
          custom_tick[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
+         if(m_has_preview_rate && rate[0].time == m_last_preview_time)
+         {
+            const long slotMsc = (long)rate[0].time * 1000;
+            CustomTicksDelete(m_symbol, slotMsc, slotMsc + 999);
+         }
          ResetLastError();
          int ticks_added = CustomTicksAdd(m_symbol, custom_tick, 1);
          int quote_error = GetLastError();

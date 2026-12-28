@@ -883,6 +883,11 @@ protected:
          customTick[0].volume = 1;
          customTick[0].volume_real = 1.0;
          customTick[0].flags = TICK_FLAG_BID | TICK_FLAG_ASK;
+         if(m_hasPreviewRate && m_liveSlot == m_lastPreviewSlot)
+         {
+            const long slotMsc = (long)m_liveSlot * 1000;
+            CustomTicksDelete(m_customSymbol, slotMsc, slotMsc + 999);
+         }
          ResetLastError();
          int added = CustomTicksAdd(m_customSymbol, customTick, 1);
          if(added != 1)
@@ -1484,7 +1489,8 @@ public:
       }
       else
       {
-         long rawStart = (long)now - (long)m_historyDays * 86400;
+         datetime tdStart = MBP_ResolveTradingDaysStart(m_sourceSymbol, m_historyDays, now);
+         long rawStart = (long)tdStart;
          m_startTime = (datetime)(rawStart - (rawStart % periodSec));
       }
       if(m_startTime < 0)

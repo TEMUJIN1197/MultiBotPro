@@ -365,10 +365,10 @@ string G_RuntimeAssignedSymbols[];
 
 #define MBP_WORKER_LAUNCH_GRACE_SEC      600
 #define MBP_WORKER_NO_EA_GRACE_SEC       20
-#define MBP_WORKER_TEMPLATE_RETRY_MS     30000
+#define MBP_WORKER_TEMPLATE_RETRY_MS     120000
 #define MBP_WORKER_CHART_OPEN_COOLDOWN_MS 30000
 #define MBP_WORKER_ENSURE_INTERVAL_MS    2500
-#define MBP_WORKER_READY_STALE_SEC       30
+#define MBP_WORKER_READY_STALE_SEC       90
 #define MBP_WORKER_GRACE_STALE_SEC       900
 #define MBP_WORKER_HEARTBEAT_TIME_SKEW_SEC 300
 
@@ -5927,7 +5927,7 @@ void MasterEnsureRuntimeWorkers()
                                                           G_WorkerSlots[i].lastLaunchAttemptMs);
          bool hasOwnEaOnTarget = MBP_ChartHasOwnExpertAttached(targetChartId);
 
-         if(!hasOwnEaOnTarget && !targetNoEaInGrace)
+         if(!hasOwnEaOnTarget && !targetHeartbeatOk && !targetNoEaInGrace)
          {
             if(workerChartSymbol != baseSymbol &&
                (bool)SymbolInfoInteger(workerChartSymbol, SYMBOL_CUSTOM) &&

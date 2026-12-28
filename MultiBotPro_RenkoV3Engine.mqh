@@ -107,7 +107,8 @@ public:
               const bool rebuild, const bool wicks, const bool preview,
               const ENUM_MBP_RENKO_V3_SIZE mode, const double size,
               const ENUM_TIMEFRAMES atr_timeframe, const int atr_period,
-              const bool preserve_ready = false)
+              const bool preserve_ready = false,
+              const int min_bricks = 0)
    {
       if(m_initialized)
          return true;
@@ -167,11 +168,16 @@ public:
          const long stale_gap_sec = (tick_cursor > 0 && latest > 0)
                                     ? ((long)latest - (tick_cursor / 1000))
                                     : 0;
-         if(!tick_history && !preserve_ready && stale_gap_sec > 1800)
+         const bool underfilled_checkpoint = (!tick_history && !preserve_ready &&
+                                              min_bricks > 0 &&
+                                              m_feed.PublishedBricks() < (long)min_bricks);
+         if(!tick_history && !preserve_ready && (stale_gap_sec > 1800 || underfilled_checkpoint))
          {
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-               Print("[Renko V3] ", source, " checkpoint stale (", stale_gap_sec,
-                     "s behind); performing fast M1 rebuild.");
+               Print("[Renko V3] ", source,
+                     (underfilled_checkpoint
+                      ? StringFormat(" checkpoint underfilled (%I64d < %d bricks); performing fast M1 rebuild.", m_feed.PublishedBricks(), min_bricks)
+                      : StringFormat(" checkpoint stale (%I64ds behind); performing fast M1 rebuild.", stale_gap_sec)));
          }
          else
          {

@@ -1057,5 +1057,27 @@ inline void RequestChartRedraw(const long chartId = 0, const bool force = false)
    ChartRedraw(chartId);
 }
 
+datetime MBP_ResolveTradingDaysStart(const string sourceSymbol, const int daysBack, const datetime now)
+{
+   const int reqDays = MathMax(1, daysBack);
+   if(sourceSymbol != "" && now > 0)
+   {
+      SymbolSelect(sourceSymbol, true);
+      MqlRates d1[];
+      ArraySetAsSeries(d1, false);
+      int copied = CopyRates(sourceSymbol, PERIOD_D1, 0, reqDays + 1, d1);
+      if(copied >= 2 && d1[0].time > 0 && d1[0].time < now)
+      {
+         datetime calStart = (datetime)((long)now - (long)reqDays * 86400);
+         datetime resolved = (d1[0].time < calStart) ? d1[0].time : calStart;
+         if(resolved > 0 && resolved < now)
+            return resolved;
+      }
+   }
+   long fallbackSpan = (long)(reqDays + 4) * 86400;
+   long raw = (long)now - fallbackSpan;
+   return (raw > 0 ? (datetime)raw : (datetime)0);
+}
+
 #endif // __MULTIBOTPRO_DEFINES_MQH__
 

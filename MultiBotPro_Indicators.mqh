@@ -765,7 +765,7 @@ bool InitializeSymbolData(string symbol, int index, ENUM_MBP_DATA_MODE globalMod
    // Pull AI variables immediately so indicators don't fail with 4002
    // ==========================================================
    SymbolData[index].symbol = baseSymbol; // Temp assignment for ShadowConfig lookup (uses base symbol)
-   LoadShadowConfig(index);
+   LoadShadowConfig(index, false);
    
    // --- LOGIC: SET DATA MODE ---
    SymbolData[index].DataMode = globalMode;
