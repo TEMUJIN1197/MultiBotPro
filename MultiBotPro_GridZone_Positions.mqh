@@ -296,6 +296,18 @@ long BuildUniqueBridgeRequestId(const int symbolIndex)
    return (long)requestId;
 }
 
+double MBP_ComputeDollarPerPriceUnit(const string sym)
+{
+   if(sym == "") return 0.0;
+   SymbolSelect(sym, true);
+   double tickSize = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   double tickVal  = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE_PROFIT);
+   if(tickSize <= 0.0 || tickVal <= 0.0) return 0.0;
+   return (tickVal / tickSize);
+}
+
 double ComputeBridgeRiskMoneyFromStop(string execSymbol, ENUM_ORDER_TYPE orderType, double entryPrice, double stopPrice, double totalLot)
 {
    if(stopPrice <= 0.0 || totalLot <= 0.0)
@@ -1185,6 +1197,9 @@ bool QueueBridgeProposalAsync(int symbolIndex,
       return false;
    }
    prop.risk_money = riskMoney;
+   prop.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(execSymbol);
+   prop.master_sl_price = (sl > 0.0 ? sl : 0.0);
+   prop.master_tp_price = (tp > 0.0 ? tp : 0.0);
 
    ArrayInitialize(prop.symbol, 0);
    StringToCharArray(execSymbol, prop.symbol, 0, ArraySize(prop.symbol));
@@ -2059,6 +2074,9 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
          return;
       }
       prop.risk_money = riskMoney;
+      prop.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(execSymbol);
+      prop.master_sl_price = (sl > 0.0 ? sl : 0.0);
+      prop.master_tp_price = (tp > 0.0 ? tp : 0.0);
 
       ArrayInitialize(prop.symbol, 0);
       StringToCharArray(execSymbol, prop.symbol, 0, ArraySize(prop.symbol));

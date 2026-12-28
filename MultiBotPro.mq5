@@ -1017,6 +1017,10 @@ input double Slave_InpEstCommCost = 8.0; // Estimated Commission Per Lot ($)
 input double Slave_InpTargetGain = 0.0; // Slave Target Gain ($, 0=Master Default)
 input int    Slave_InpMaxConcurrentSymbols = 0; // Max Concurrent Slave Symbols (0 = No Cap)
 input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 1 Symbol Near Risk Limit
+input bool   Slave_InpUseExposureParity = true; // Size by Exact $/Point Exposure Parity (All Modes)
+input bool   Slave_InpMirrorBrokerSLTP = true; // Mirror Master Broker SL/TP onto Slave (Inverted)
+input bool   Slave_InpUseNetExposureHedge = true; // Net-Exposure Hedging (Eliminates Zone/Grid Double Friction)
+input double Slave_InpMaxRatioDriftPct = 18.0; // Max Dynamic Sync Ratio Correction (+/- %)
 
 
 // ============================================================================
@@ -8406,7 +8410,11 @@ void Master_OnDeinit(const int reason)
             deinitState.master_pnl = totalPnL;
             deinitState.master_balance_pnl = totalPnL;
             deinitState.master_daily_pnl = dailyPnL;
-            deinitState.master_target_risk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+            double deinitEffRisk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+            double deinitHwm = (G_MasterChannelBaselines[dSlot].high_water_mark > 0.0)
+                               ? G_MasterChannelBaselines[dSlot].high_water_mark
+                               : MathMax(chStartEq, currentEquity);
+            deinitState.master_target_risk = deinitEffRisk;
             deinitState.master_target_profit = InpMasterTargetProfit;
             deinitState.master_daily_limit = InpMasterDailyLoss;
             deinitState.master_daily_target = InpMasterDailyProfit;
@@ -8416,6 +8424,10 @@ void Master_OnDeinit(const int reason)
             deinitState.is_paused = isHotReload ? IsPaused : true;
             deinitState.reset_id = (ulong)G_MasterChannelBaselines[dSlot].reset_id;
             deinitState.last_heartbeat = (ulong)TimeGMT();
+            deinitState.master_risk_mode = (InpMasterRiskMode == RISK_TRAILING ? 1 : 0);
+            deinitState.master_stop_floor_eq = (InpMasterRiskMode == RISK_TRAILING)
+                                               ? (deinitHwm - deinitEffRisk)
+                                               : (chStartEq - deinitEffRisk);
 
             MBP_WriteMasterStateFileAtomic(dChannels[dc], deinitState);
             if(InpV3_EnableSQLiteBridge && (GetTickCount64() - deinitStartMs) < 1200)
@@ -10330,6 +10342,9 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
 
             signal.sl_dist_points = slDistPoints;
             signal.risk_money = riskMoney;
+            signal.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(sym);
+            signal.master_sl_price = (sl > 0.0 ? sl : 0.0);
+            signal.master_tp_price = (tp > 0.0 ? tp : 0.0);
 
             if(Master_HasRecentBridgeSignal(posID, signal.action))
             {
@@ -10371,6 +10386,73 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Bridge close signal emitted: ticket=%I64u | symbol=%s",
                         posID,
                         baseSym);
+         }
+      }
+   }
+
+   if(trans.type == TRADE_TRANSACTION_REQUEST &&
+      request.action == TRADE_ACTION_SLTP &&
+      result.retcode == TRADE_RETCODE_DONE &&
+      IsBridgeRuntimeEnabled())
+   {
+      ulong posId = request.position;
+      if(posId > 0 && PositionSelectByTicket(posId))
+      {
+         long posMagic = PositionGetInteger(POSITION_MAGIC);
+         string posSym = PositionGetString(POSITION_SYMBOL);
+         if(IsAppTrade(posMagic) &&
+            MasterRuntimeShouldHandleTradeSymbol(posSym) &&
+            !SmartHedge_IsProtectedTicket(posId))
+         {
+            double newSl = PositionGetDouble(POSITION_SL);
+            double newTp = PositionGetDouble(POSITION_TP);
+            double pt = SymbolInfoDouble(posSym, SYMBOL_POINT);
+            if(pt <= 0.0) pt = 1e-5;
+
+            static ulong  s_lastModTicket[64];
+            static double s_lastModSl[64];
+            static double s_lastModTp[64];
+            static int    s_lastModCursor = 0;
+            bool isDup = false;
+            int foundSlot = -1;
+            for(int mi = 0; mi < 64; mi++)
+            {
+               if(s_lastModTicket[mi] == posId)
+               {
+                  foundSlot = mi;
+                  if(MathAbs(s_lastModSl[mi] - newSl) < (pt * 0.5) &&
+                     MathAbs(s_lastModTp[mi] - newTp) < (pt * 0.5))
+                     isDup = true;
+                  break;
+               }
+            }
+            if(!isDup)
+            {
+               int writeSlot = (foundSlot >= 0) ? foundSlot : (s_lastModCursor++ % 64);
+               s_lastModTicket[writeSlot] = posId;
+               s_lastModSl[writeSlot] = newSl;
+               s_lastModTp[writeSlot] = newTp;
+
+               string baseSym = GetBaseSymbol(posSym);
+               HedgeSignal modSig;
+               ZeroMemory(modSig);
+               modSig.time_msc = GetTickCount();
+               modSig.ticket = posId;
+               modSig.action = 3; // MODIFY_SLTP
+               modSig.type = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? 0 : 1);
+               modSig.lots = PositionGetDouble(POSITION_VOLUME);
+               modSig.master_sl_price = (newSl > 0.0 ? newSl : 0.0);
+               modSig.master_tp_price = (newTp > 0.0 ? newTp : 0.0);
+               modSig.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(posSym);
+               StringToCharArray(baseSym, modSig.symbol);
+
+               int qSize = ArraySize(G_SignalQueue);
+               ArrayResize(G_SignalQueue, qSize + 1);
+               G_SignalQueue[qSize] = modSig;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+                  PrintFormat(EmojiShield() + " Bridge SL/TP modify emitted: ticket=%I64u | symbol=%s | sl=%.5f | tp=%.5f",
+                              posId, baseSym, modSig.master_sl_price, modSig.master_tp_price);
+            }
          }
       }
    }
@@ -11417,7 +11499,11 @@ void MasterPublishBridgeState(const bool forcePublish = false)
       state.master_pnl            = totalPnL;
       state.master_balance_pnl    = totalPnL;
       state.master_daily_pnl      = dailyPnL;
-      state.master_target_risk    = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+      double effRisk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
+      double chHwm = (G_MasterChannelBaselines[slot].high_water_mark > 0.0)
+                     ? G_MasterChannelBaselines[slot].high_water_mark
+                     : MathMax(chStartEq, currentEquity);
+      state.master_target_risk    = effRisk;
       state.master_target_profit  = InpMasterTargetProfit;
       state.master_daily_limit    = InpMasterDailyLoss;
       state.master_daily_target   = InpMasterDailyProfit;
@@ -11428,6 +11514,10 @@ void MasterPublishBridgeState(const bool forcePublish = false)
       state.is_paused             = IsPaused;
       state.reset_id              = (ulong)G_MasterChannelBaselines[slot].reset_id;
       state.last_heartbeat        = hbNow;
+      state.master_risk_mode      = (InpMasterRiskMode == RISK_TRAILING ? 1 : 0);
+      state.master_stop_floor_eq  = (InpMasterRiskMode == RISK_TRAILING)
+                                    ? (chHwm - effRisk)
+                                    : (chStartEq - effRisk);
 
       if(sqliteEnabled)
          V3_WriteMasterStateRow(InpV3_SQLitePath, ch, state);
@@ -11462,6 +11552,7 @@ bool SendAsyncBridgeProposal(int symbolIndex, int type, double lots, string sym,
    prop.action     = 10; // 10 = Proposal Request
    prop.time_msc   = (long)TimeCurrent();
    prop.risk_money = riskMoney;
+   prop.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(sym);
    StringToCharArray(sym, prop.symbol);
 
    // 4. Define file names

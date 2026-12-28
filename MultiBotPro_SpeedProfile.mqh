@@ -73,7 +73,7 @@ int MBP_Speed_Pick(const int gear, const int g1, const int g2, const int g3,
 // --- Tier 1: Core Pump & Active IPC ---
 int  MBP_Speed_WorkerTimerMs()       { return MBP_Speed_Pick(MBP_Speed_BaseGear(), 250, 200, 150, 100, 60, 35, 16); }
 int  MBP_Speed_CoordinatorTimerMs()  { return MBP_Speed_Pick(MBP_Speed_BaseGear(), 500, 400, 300, 250, 150, 100, 50); }
-int  MBP_Speed_SlaveTimerMs()        { return MBP_Speed_Pick(MBP_Speed_BaseGear(), 500, 400, 300, 250, 150, 100, 50); }
+int  MBP_Speed_SlaveTimerMs()        { return MBP_Speed_Pick(MBP_Speed_BaseGear(), 150, 120, 100, 80, 60, 50, 50); }
 uint MBP_Speed_SyntheticPumpMs()     { return (uint)MBP_Speed_Pick(MBP_Speed_EffectiveGear(), 300, 220, 160, 100, 60, 40, 20); }
 int  MBP_Speed_HandshakePollMs()     { return MBP_Speed_Pick(MBP_Speed_EffectiveGear(), 250, 200, 150, 100, 60, 35, 20); }
 int  MBP_Speed_SpreadCheckMs()       { return MBP_Speed_Pick(MBP_Speed_EffectiveGear(), 3000, 2000, 1500, 1000, 600, 400, 200); }

@@ -31,7 +31,26 @@ string   g_SlaveSignalFileName    = "";
 string   g_SlaveStateFileName     = "";
 string   g_SlaveFeedbackFileName  = "";
 string   g_SlaveActiveFileName    = "";
+string   g_SlaveNetLegsFileName   = "";
 CHedgePanel g_SlavePanel;
+
+struct SlaveLotCarry
+{
+   string symbol;
+   double carry;
+};
+SlaveLotCarry g_SlaveLotCarries[];
+
+struct SlaveNetLeg
+{
+   ulong  masterTicket;
+   char   symbol[32];
+   int    masterType;      // 0 = Master BUY (wants Slave SELL), 1 = Master SELL (wants Slave BUY)
+   double targetSlaveLots; // Positive lot size computed at open
+   double masterSlPrice;
+   double masterTpPrice;
+};
+SlaveNetLeg g_SlaveNetLegs[];
 
 enum ENUM_MBP_SLAVE_MASTER_STATE_SOURCE
 {
@@ -359,6 +378,22 @@ bool Slave_CanUseFileFallback(const bool sqliteEnabled);
 double Slave_ClampDouble(const double value, const double minValue, const double maxValue);
 int Slave_VolumeDigitsFromStep(double step);
 double Slave_NormalizeVolumeDown(double volume, double minVolume, double step);
+double Slave_NormalizeVolumeNearest(double volume, double minVolume, double step);
+double Slave_GetLotCarry(const string sym);
+void   Slave_SetLotCarry(const string sym, const double val);
+void   Slave_ResetAllLotCarries();
+void   Slave_LoadNetLegs();
+void   Slave_SaveNetLegs();
+int    Slave_FindNetLegIndex(const ulong masterTicket);
+void   Slave_UpsertNetLeg(const ulong masterTicket, const string mySym, const int masterType, const double slaveLots, const double slPrice, const double tpPrice);
+bool   Slave_RemoveNetLeg(const ulong masterTicket, string &outSymbol);
+void   Slave_ClearAllNetLegs();
+int    Slave_CountNetLegsForSymbol(const string mySym);
+void   Slave_ComputeNetDesiredForSymbol(const string mySym, double &outSignedLots, double &outSingleSl, double &outSingleTp, int &outLegCount);
+void   Slave_ComputeMirrorSLTP(const string mySym, const ENUM_ORDER_TYPE slaveType, const double masterSlPrice, const double masterTpPrice, double &outSlaveSl, double &outSlaveTp);
+void   Slave_ModifyMirrorSLTP(const ulong masterTicket, const string mySym, const double masterSlPrice, const double masterTpPrice);
+bool   Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong triggerMasterTicket, const string comment);
+void   Slave_PollIncomingBridgeSignals();
 bool Slave_TryGetOrderType(const int masterType, ENUM_ORDER_TYPE &slaveType);
 string Slave_SignalTypeToText(const int signalType);
 string Slave_OrderTypeToText(const ENUM_ORDER_TYPE orderType);
@@ -375,8 +410,8 @@ bool Slave_IsSymbolCapacityAvailable(const string requestedSymbol, const HedgeSt
 double Slave_EstimateSplitMargin(string symbol, ENUM_ORDER_TYPE orderType, double totalLots, double minVolume, double maxVolume, double step, double price);
 double Slave_FitLotsToMargin(string symbol, ENUM_ORDER_TYPE orderType, double totalLots, double minVolume, double maxVolume, double step, double price);
 double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &state, ENUM_ORDER_TYPE slaveType, string stageLabel);
-bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double sl_pts, double tp_pts, string comment, ulong masterTicket, ulong &slaveTicket);
-bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalLots, double sl_pts, double tp_pts, string comment, ulong masterTicket);
+bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double masterSlPrice, double masterTpPrice, string comment, ulong masterTicket, ulong &slaveTicket, const bool applyMirrorSLTP = true);
+bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalLots, double masterSlPrice, double masterTpPrice, string comment, ulong masterTicket);
 bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedbackAction, int reasonCode);
 void Slave_CloseLinkedSlaveTradesByMaster(ulong masterTicket, int feedbackAction, int reasonCode);
 void Slave_SaveTargetStopState();
@@ -423,6 +458,7 @@ int Slave_OnInit()
    g_SlaveStateFileName = GetSlaveFile(cfg.channel);
    g_SlaveFeedbackFileName = GetFeedbackFile(cfg.channel);
    g_SlaveActiveFileName = "HedgeSlaveActive_" + cfg.channel + ".bin";
+   g_SlaveNetLegsFileName = "HedgeNetLegs_" + cfg.channel + ".bin";
 
    if(Slave_IsSQLiteRuntimeEnabled())
    {
@@ -441,6 +477,7 @@ int Slave_OnInit()
    Slave_LoadTargetStopState();
 
    Slave_LoadMap();
+   Slave_LoadNetLegs();
 
    if(!g_SlavePanel.CreatePanel("HedgeSlave", false))
    {
@@ -538,6 +575,9 @@ void Slave_OnTimer()
             g_SlaveResetPendingAck = true;
             g_SlaveResetPendingAtMs = nowMs;
             g_SlaveHasPersistedResetId = true;
+            Slave_ResetAllLotCarries();
+            if(!Slave_HasOpenSlavePositionsOrOrders())
+               Slave_ClearAllNetLegs();
             Slave_ClearStopFlagsForReset();
             Slave_SaveBaseline();
             forceStateWrite = true;
@@ -556,36 +596,7 @@ void Slave_OnTimer()
 
    if(Slave_IsBridgeEnabled())
    {
-      bool sqliteEnabled = Slave_IsSQLiteRuntimeEnabled();
-      if(sqliteEnabled)
-      {
-         int processedSignals = 0;
-         while(processedSignals < MBP_SLAVE_MAX_SQLITE_SIGNALS_PER_TIMER)
-         {
-            long signalRowId = -1;
-            HedgeSignal sig;
-            if(!V3_SelectPendingSignalRow(Slave_InpV3_SQLitePath, ch, signalRowId, sig))
-               break;
-
-            if(sig.time_msc > g_SlaveLastProcessedTime)
-               g_SlaveLastProcessedTime = sig.time_msc;
-
-            Slave_ProcessSignal(sig);
-            V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId, ch);
-            processedSignals++;
-         }
-      }
-
-      string procFileName = "HedgeSignal_" + ch + "_PROC.bin";
-      if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(g_SlaveSignalFileName, FILE_COMMON))
-      {
-         if(!FileIsExist(procFileName, FILE_COMMON))
-            FileMove(g_SlaveSignalFileName, FILE_COMMON, procFileName, FILE_COMMON);
-      }
-
-      if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(procFileName, FILE_COMMON))
-         Slave_ProcessSignalFileBatch(procFileName, MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER);
-
+      Slave_PollIncomingBridgeSignals();
       stateLoaded = Slave_LoadLatestMasterState(state);
    }
 
@@ -608,6 +619,9 @@ void Slave_OnTimer()
          g_SlaveResetPendingAck = false;
          g_SlaveLocalResetID = state.reset_id;
          Slave_SyncMasterBaseEquity(state, true);
+         Slave_ResetAllLotCarries();
+         if(!Slave_HasOpenSlavePositionsOrOrders())
+            Slave_ClearAllNetLegs();
          Slave_ClearStopFlagsForReset();
          Slave_SaveBaseline();
       }
@@ -622,6 +636,9 @@ void Slave_OnTimer()
          if(curBal > 0.0)
             g_SlaveStartBalance = curBal;
          Slave_SyncMasterBaseEquity(state, true);
+         Slave_ResetAllLotCarries();
+         if(!Slave_HasOpenSlavePositionsOrOrders())
+            Slave_ClearAllNetLegs();
          Slave_ClearStopFlagsForReset();
          Slave_SaveBaseline();
          forceStateWrite = true;
@@ -668,13 +685,61 @@ void Slave_OnTimer()
 //+------------------------------------------------------------------+
 //| Slave_OnTick                                                    |
 //+------------------------------------------------------------------+
+void Slave_PollIncomingBridgeSignals()
+{
+   if(!Slave_IsBridgeEnabled())
+      return;
+
+   string ch = Slave_GetChannelName();
+   Slave_CheckProposals();
+
+   bool sqliteEnabled = Slave_IsSQLiteRuntimeEnabled();
+   if(sqliteEnabled)
+   {
+      int processedSignals = 0;
+      while(processedSignals < MBP_SLAVE_MAX_SQLITE_SIGNALS_PER_TIMER)
+      {
+         long signalRowId = -1;
+         HedgeSignal sig;
+         ZeroMemory(sig);
+         if(!V3_SelectPendingSignalRow(Slave_InpV3_SQLitePath, ch, signalRowId, sig))
+            break;
+
+         if(sig.time_msc > g_SlaveLastProcessedTime)
+            g_SlaveLastProcessedTime = sig.time_msc;
+
+         Slave_ProcessSignal(sig);
+         V3_MarkSignalProcessed(Slave_InpV3_SQLitePath, signalRowId, ch);
+         processedSignals++;
+      }
+   }
+
+   string procFileName = "HedgeSignal_" + ch + "_PROC.bin";
+   if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(g_SlaveSignalFileName, FILE_COMMON))
+   {
+      if(!FileIsExist(procFileName, FILE_COMMON))
+         FileMove(g_SlaveSignalFileName, FILE_COMMON, procFileName, FILE_COMMON);
+   }
+
+   if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(procFileName, FILE_COMMON))
+      Slave_ProcessSignalFileBatch(procFileName, MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER);
+}
+
 void Slave_OnTick()
 {
    if(!g_SlaveInitialized || BotSystemMode == BOT_MODE_MASTER)
       return;
 
+   static ulong s_lastTickPollMs = 0;
    static ulong s_lastTickStopCheckMs = 0;
    ulong nowMs = GetTickCount64();
+
+   if(Slave_IsBridgeEnabled() && (s_lastTickPollMs == 0 || nowMs < s_lastTickPollMs || (nowMs - s_lastTickPollMs) >= 50))
+   {
+      s_lastTickPollMs = nowMs;
+      Slave_PollIncomingBridgeSignals();
+   }
+
    if(s_lastTickStopCheckMs > 0 && nowMs >= s_lastTickStopCheckMs && (nowMs - s_lastTickStopCheckMs) < 150)
       return;
    s_lastTickStopCheckMs = nowMs;
@@ -848,6 +913,326 @@ double Slave_NormalizeVolumeDown(double volume, double minVolume, double step)
    return normalized;
 }
 
+double Slave_NormalizeVolumeNearest(double volume, double minVolume, double step)
+{
+   if(step <= 0.0) step = minVolume;
+   if(step <= 0.0) step = 0.01;
+   if(volume <= 0.0) return 0.0;
+
+   int digits = Slave_VolumeDigitsFromStep(step);
+   double normalized = MathRound(volume / step) * step;
+   normalized = NormalizeDouble(normalized, digits);
+
+   if(normalized < minVolume)
+   {
+      if(volume >= minVolume * 0.5)
+         return NormalizeDouble(minVolume, digits);
+      return 0.0;
+   }
+   return normalized;
+}
+
+double Slave_GetLotCarry(const string sym)
+{
+   for(int i = 0; i < ArraySize(g_SlaveLotCarries); i++)
+   {
+      if(StringCompare(g_SlaveLotCarries[i].symbol, sym, false) == 0)
+         return g_SlaveLotCarries[i].carry;
+   }
+   return 0.0;
+}
+
+void Slave_SetLotCarry(const string sym, const double val)
+{
+   if(sym == "") return;
+   for(int i = 0; i < ArraySize(g_SlaveLotCarries); i++)
+   {
+      if(StringCompare(g_SlaveLotCarries[i].symbol, sym, false) == 0)
+      {
+         g_SlaveLotCarries[i].carry = val;
+         return;
+      }
+   }
+   int n = ArraySize(g_SlaveLotCarries);
+   ArrayResize(g_SlaveLotCarries, n + 1, 16);
+   g_SlaveLotCarries[n].symbol = sym;
+   g_SlaveLotCarries[n].carry = val;
+}
+
+void Slave_ResetAllLotCarries()
+{
+   ArrayResize(g_SlaveLotCarries, 0);
+}
+
+void Slave_LoadNetLegs()
+{
+   if(g_SlaveNetLegsFileName == "")
+      g_SlaveNetLegsFileName = "HedgeNetLegs_" + Slave_GetChannelName() + ".bin";
+   if(!FileIsExist(g_SlaveNetLegsFileName, FILE_COMMON))
+   {
+      ArrayResize(g_SlaveNetLegs, 0);
+      return;
+   }
+   int h = FileOpen(g_SlaveNetLegsFileName, FILE_READ|FILE_BIN|FILE_COMMON);
+   if(h == INVALID_HANDLE)
+      return;
+   ulong fileSize = FileSize(h);
+   int recSize = (int)sizeof(SlaveNetLeg);
+   if(fileSize == 0 || recSize <= 0 || (fileSize % (ulong)recSize) != 0)
+   {
+      ArrayResize(g_SlaveNetLegs, 0);
+      FileClose(h);
+      if(fileSize > 0)
+         FileDelete(g_SlaveNetLegsFileName, FILE_COMMON);
+      return;
+   }
+   int count = (int)(fileSize / (ulong)recSize);
+   if(count < 0 || count > MBP_SLAVE_MAX_TRADE_LINKS)
+   {
+      ArrayResize(g_SlaveNetLegs, 0);
+      FileClose(h);
+      FileDelete(g_SlaveNetLegsFileName, FILE_COMMON);
+      return;
+   }
+   ArrayResize(g_SlaveNetLegs, count);
+   if(count > 0)
+      FileReadArray(h, g_SlaveNetLegs);
+   FileClose(h);
+}
+
+void Slave_SaveNetLegs()
+{
+   if(g_SlaveNetLegsFileName == "")
+      g_SlaveNetLegsFileName = "HedgeNetLegs_" + Slave_GetChannelName() + ".bin";
+   string tmpFile = g_SlaveNetLegsFileName + ".tmp";
+   int h = FileOpen(tmpFile, FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      if(ArraySize(g_SlaveNetLegs) > 0)
+         FileWriteArray(h, g_SlaveNetLegs);
+      FileFlush(h);
+      FileClose(h);
+      if(!FileMove(tmpFile, FILE_COMMON, g_SlaveNetLegsFileName, FILE_COMMON | FILE_REWRITE))
+      {
+         int hf = FileOpenRobust(g_SlaveNetLegsFileName, FILE_WRITE|FILE_BIN|FILE_COMMON);
+         if(hf != INVALID_HANDLE)
+         {
+            if(ArraySize(g_SlaveNetLegs) > 0)
+               FileWriteArray(hf, g_SlaveNetLegs);
+            FileClose(hf);
+         }
+         if(FileIsExist(tmpFile, FILE_COMMON))
+            FileDelete(tmpFile, FILE_COMMON);
+      }
+   }
+}
+
+int Slave_FindNetLegIndex(const ulong masterTicket)
+{
+   if(masterTicket == 0) return -1;
+   for(int i = 0; i < ArraySize(g_SlaveNetLegs); i++)
+   {
+      if(g_SlaveNetLegs[i].masterTicket == masterTicket)
+         return i;
+   }
+   return -1;
+}
+
+void Slave_UpsertNetLeg(const ulong masterTicket, const string mySym, const int masterType,
+                        const double slaveLots, const double slPrice, const double tpPrice)
+{
+   if(masterTicket == 0 || mySym == "" || slaveLots <= 0.0) return;
+   int idx = Slave_FindNetLegIndex(masterTicket);
+   if(idx < 0)
+   {
+      idx = ArraySize(g_SlaveNetLegs);
+      ArrayResize(g_SlaveNetLegs, idx + 1, 64);
+      ZeroMemory(g_SlaveNetLegs[idx]);
+   }
+   g_SlaveNetLegs[idx].masterTicket = masterTicket;
+   ArrayInitialize(g_SlaveNetLegs[idx].symbol, 0);
+   StringToCharArray(mySym, g_SlaveNetLegs[idx].symbol, 0, ArraySize(g_SlaveNetLegs[idx].symbol));
+   g_SlaveNetLegs[idx].masterType = masterType;
+   g_SlaveNetLegs[idx].targetSlaveLots = slaveLots;
+   g_SlaveNetLegs[idx].masterSlPrice = slPrice;
+   g_SlaveNetLegs[idx].masterTpPrice = tpPrice;
+   Slave_SaveNetLegs();
+}
+
+bool Slave_RemoveNetLeg(const ulong masterTicket, string &outSymbol)
+{
+   outSymbol = "";
+   int idx = Slave_FindNetLegIndex(masterTicket);
+   if(idx < 0) return false;
+   outSymbol = CharArrayToString(g_SlaveNetLegs[idx].symbol);
+   int s = ArraySize(g_SlaveNetLegs);
+   for(int j = idx; j < s - 1; j++)
+      g_SlaveNetLegs[j] = g_SlaveNetLegs[j + 1];
+   ArrayResize(g_SlaveNetLegs, s - 1);
+   Slave_SaveNetLegs();
+   return true;
+}
+
+void Slave_ClearAllNetLegs()
+{
+   if(ArraySize(g_SlaveNetLegs) == 0) return;
+   ArrayResize(g_SlaveNetLegs, 0);
+   Slave_SaveNetLegs();
+}
+
+int Slave_CountNetLegsForSymbol(const string mySym)
+{
+   int count = 0;
+   for(int i = 0; i < ArraySize(g_SlaveNetLegs); i++)
+   {
+      if(StringCompare(CharArrayToString(g_SlaveNetLegs[i].symbol), mySym, false) == 0)
+         count++;
+   }
+   return count;
+}
+
+void Slave_ComputeNetDesiredForSymbol(const string mySym, double &outSignedLots,
+                                      double &outSingleSl, double &outSingleTp, int &outLegCount)
+{
+   outSignedLots = 0.0;
+   outSingleSl = 0.0;
+   outSingleTp = 0.0;
+   outLegCount = 0;
+   for(int i = 0; i < ArraySize(g_SlaveNetLegs); i++)
+   {
+      if(StringCompare(CharArrayToString(g_SlaveNetLegs[i].symbol), mySym, false) != 0)
+         continue;
+      outLegCount++;
+      // Master BUY (0) -> Slave SELL (-); Master SELL (1) -> Slave BUY (+)
+      if(g_SlaveNetLegs[i].masterType == 1)
+         outSignedLots += g_SlaveNetLegs[i].targetSlaveLots;
+      else if(g_SlaveNetLegs[i].masterType == 0)
+         outSignedLots -= g_SlaveNetLegs[i].targetSlaveLots;
+      outSingleSl = g_SlaveNetLegs[i].masterSlPrice;
+      outSingleTp = g_SlaveNetLegs[i].masterTpPrice;
+   }
+}
+
+void Slave_ComputeMirrorSLTP(const string mySym, const ENUM_ORDER_TYPE slaveType,
+                             const double masterSlPrice, const double masterTpPrice,
+                             double &outSlaveSl, double &outSlaveTp)
+{
+   outSlaveSl = 0.0;
+   outSlaveTp = 0.0;
+   if(!Slave_InpMirrorBrokerSLTP || mySym == "")
+      return;
+   if(masterSlPrice <= 0.0 && masterTpPrice <= 0.0)
+      return;
+
+   int digits = (int)SymbolInfoInteger(mySym, SYMBOL_DIGITS);
+   double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
+   if(point <= 0.0) point = 0.00001;
+   long stopsLevelPts = SymbolInfoInteger(mySym, SYMBOL_TRADE_STOPS_LEVEL);
+   double minStopDist = (double)(MathMax((long)0, stopsLevelPts) + 2) * point;
+   double ask = SymbolInfoDouble(mySym, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(mySym, SYMBOL_BID);
+   if(ask <= 0.0 || bid <= 0.0) return;
+
+   double spreadPrice = MathMax(point, ask - bid);
+   double slBuffer = MathMax(2.0 * spreadPrice, 5.0 * point);
+
+   if(slaveType == ORDER_TYPE_BUY)
+   {
+      // Master SELL -> Slave BUY: Master SL becomes Slave TP (exact); Master TP becomes Slave SL (buffered below)
+      if(masterSlPrice > bid + minStopDist)
+         outSlaveTp = NormalizeDouble(masterSlPrice, digits);
+      if(masterTpPrice > 0.0)
+      {
+         double candSl = NormalizeDouble(masterTpPrice - slBuffer, digits);
+         if(candSl > 0.0 && candSl < bid - minStopDist)
+            outSlaveSl = candSl;
+      }
+   }
+   else if(slaveType == ORDER_TYPE_SELL)
+   {
+      // Master BUY -> Slave SELL: Master SL becomes Slave TP (exact); Master TP becomes Slave SL (buffered above)
+      if(masterSlPrice > 0.0 && masterSlPrice < ask - minStopDist)
+         outSlaveTp = NormalizeDouble(masterSlPrice, digits);
+      if(masterTpPrice > 0.0)
+      {
+         double candSl = NormalizeDouble(masterTpPrice + slBuffer, digits);
+         if(candSl > ask + minStopDist)
+            outSlaveSl = candSl;
+      }
+   }
+}
+
+void Slave_ModifyMirrorSLTP(const ulong masterTicket, const string mySym,
+                            const double masterSlPrice, const double masterTpPrice)
+{
+   if(masterTicket == 0 || mySym == "")
+      return;
+
+   double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
+   if(point <= 0.0) point = 0.00001;
+
+   if(Slave_InpUseNetExposureHedge)
+   {
+      int legIdx = Slave_FindNetLegIndex(masterTicket);
+      if(legIdx >= 0)
+      {
+         g_SlaveNetLegs[legIdx].masterSlPrice = masterSlPrice;
+         g_SlaveNetLegs[legIdx].masterTpPrice = masterTpPrice;
+         Slave_SaveNetLegs();
+
+         string legSym = CharArrayToString(g_SlaveNetLegs[legIdx].symbol);
+         if(legSym == "") legSym = mySym;
+         int legCount = 0;
+         double signedLots = 0.0, singleSl = 0.0, singleTp = 0.0;
+         Slave_ComputeNetDesiredForSymbol(legSym, signedLots, singleSl, singleTp, legCount);
+
+         for(int i = PositionsTotal() - 1; i >= 0; i--)
+         {
+            ulong ticket = PositionGetTicket(i);
+            if(!PositionSelectByTicket(ticket)) continue;
+            if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+            if(StringCompare(PositionGetString(POSITION_SYMBOL), legSym, false) != 0) continue;
+
+            double curSl = PositionGetDouble(POSITION_SL);
+            double curTp = PositionGetDouble(POSITION_TP);
+            double newSl = 0.0, newTp = 0.0;
+            if(legCount == 1)
+            {
+               ENUM_ORDER_TYPE pType = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+               Slave_ComputeMirrorSLTP(legSym, pType, singleSl, singleTp, newSl, newTp);
+            }
+            if(MathAbs(curSl - newSl) >= point || MathAbs(curTp - newTp) >= point)
+            {
+               if(!Trade.PositionModify(ticket, newSl, newTp))
+               {
+                  if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG))
+                     PrintFormat(EmojiWarning() + " Net mirror SL/TP modify skipped: ticket=%I64u sym=%s sl=%.5f tp=%.5f ret=%u",
+                                 ticket, legSym, newSl, newTp, Trade.ResultRetcode());
+               }
+            }
+         }
+         return;
+      }
+   }
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong slaveTicket = PositionGetTicket(i);
+      if(!PositionSelectByTicket(slaveTicket)) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+      if(Slave_ResolveMasterTicketForOpenPosition(slaveTicket) != masterTicket) continue;
+
+      string posSym = PositionGetString(POSITION_SYMBOL);
+      ENUM_ORDER_TYPE pType = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+      double newSl = 0.0, newTp = 0.0;
+      Slave_ComputeMirrorSLTP(posSym, pType, masterSlPrice, masterTpPrice, newSl, newTp);
+      double curSl = PositionGetDouble(POSITION_SL);
+      double curTp = PositionGetDouble(POSITION_TP);
+      if(MathAbs(curSl - newSl) >= point || MathAbs(curTp - newTp) >= point)
+         Trade.PositionModify(slaveTicket, newSl, newTp);
+   }
+}
+
 bool Slave_TryGetOrderType(const int masterType, ENUM_ORDER_TYPE &slaveType)
 {
    if(masterType == 0)
@@ -1011,6 +1396,7 @@ void Slave_CloseAllPositionsForStop(const string reason)
    if(!Slave_HasOpenSlavePositionsOrOrders())
    {
       s_nextCloseAttemptMs = 0;
+      Slave_ClearAllNetLegs();
       return;
    }
 
@@ -1049,6 +1435,7 @@ void Slave_CloseAllPositionsForStop(const string reason)
    if(!Slave_HasOpenSlavePositionsOrOrders())
    {
       s_nextCloseAttemptMs = 0;
+      Slave_ClearAllNetLegs();
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          PrintFormat("%s [SlaveStop] All slave positions and pending orders closed (%s).", EmojiCheck(), reason);
    }
@@ -1264,6 +1651,9 @@ bool Slave_HasLinkedTradesForMaster(const ulong masterTicket)
    if(masterTicket == 0)
       return false;
 
+   if(Slave_InpUseNetExposureHedge && Slave_FindNetLegIndex(masterTicket) >= 0)
+      return true;
+
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong slaveTicket = PositionGetTicket(i);
@@ -1297,6 +1687,9 @@ bool Slave_HasActiveLinkedSymbol(const string symbol)
    if(symbol == "")
       return false;
 
+   if(Slave_InpUseNetExposureHedge && Slave_CountNetLegsForSymbol(symbol) > 0)
+      return true;
+
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
@@ -1319,6 +1712,28 @@ int Slave_CountActiveLinkedSymbols()
 {
    string activeSymbols[];
    int uniqueCount = 0;
+
+   if(Slave_InpUseNetExposureHedge)
+   {
+      for(int n = 0; n < ArraySize(g_SlaveNetLegs); n++)
+      {
+         string currentSymbol = CharArrayToString(g_SlaveNetLegs[n].symbol);
+         if(currentSymbol == "") continue;
+         bool exists = false;
+         for(int j = 0; j < uniqueCount; j++)
+         {
+            if(StringCompare(activeSymbols[j], currentSymbol, false) == 0)
+            {
+               exists = true;
+               break;
+            }
+         }
+         if(exists) continue;
+         ArrayResize(activeSymbols, uniqueCount + 1, 128);
+         activeSymbols[uniqueCount] = currentSymbol;
+         uniqueCount++;
+      }
+   }
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -1585,6 +2000,17 @@ void Slave_WriteActiveMasterTickets()
 
    ulong tickets[];
    int count = 0;
+   if(Slave_InpUseNetExposureHedge)
+   {
+      for(int n = 0; n < ArraySize(g_SlaveNetLegs); n++)
+      {
+         ulong mTkt = g_SlaveNetLegs[n].masterTicket;
+         if(mTkt == 0 || count >= MBP_SLAVE_MAX_ACTIVE_TICKETS) continue;
+         ArrayResize(tickets, count + 1, 128);
+         tickets[count] = mTkt;
+         count++;
+      }
+   }
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
@@ -1596,6 +2022,12 @@ void Slave_WriteActiveMasterTickets()
       ulong linkedMasterTicket = Slave_GetLinkedMaster(ticket);
       if(linkedMasterTicket == 0)
          continue;
+      bool dup = false;
+      for(int k = 0; k < count; k++)
+      {
+         if(tickets[k] == linkedMasterTicket) { dup = true; break; }
+      }
+      if(dup) continue;
       if(count >= MBP_SLAVE_MAX_ACTIVE_TICKETS)
          break;
 
@@ -1681,46 +2113,69 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && slaveDelta >= state.slave_target_gain))
       return -1.0;
 
-   // Simplified equity-delta ratio:
-   // - masterDelta > 0 means Master equity rose above base (more room before Master hits -master_target_risk).
-   // - masterDelta < 0 means Master equity fell below base (less room before Master hits -master_target_risk).
-   // - slaveDelta  > 0 means Slave equity rose above base (less remaining gain needed to reach +slave_target_gain).
-   // - slaveDelta  < 0 means Slave equity fell below base (more remaining gain needed to reach +slave_target_gain).
-   double remainingMasterRisk = MathMax(0.10 * state.master_target_risk, state.master_target_risk + masterDelta);
-   double remainingSlaveGain  = state.slave_target_gain - slaveDelta;
-   double effectiveRatio = baseRatio;
-   if(remainingSlaveGain > 0.0)
-      effectiveRatio = Slave_ClampDouble(remainingSlaveGain / remainingMasterRisk, 0.50 * baseRatio, 1.50 * baseRatio);
+   // Compute remaining room respecting both RISK_STATIC (0) and RISK_TRAILING (1).
+   double remainingMasterRoom = MathMax(0.15 * state.master_target_risk, state.master_target_risk + masterDelta);
+   if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_current_equity > 0.0)
+      remainingMasterRoom = MathMax(0.15 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq);
 
-   double desiredTradeCash = sig.risk_money * effectiveRatio;
-   if(desiredTradeCash <= 0.0)
-      return -1.0;
+   double remainingSlaveGain = state.slave_target_gain - slaveDelta;
+   double maxDrift = Slave_ClampDouble(Slave_InpMaxRatioDriftPct / 100.0, 0.0, 0.50);
+   double trailingRaised = (state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_start_equity > 0.0)
+                           ? MathMax(0.0, state.master_stop_floor_eq - (state.master_start_equity - state.master_target_risk))
+                           : 0.0;
+   double upperMult = (trailingRaised > 1.0) ? MathMax(1.0 + maxDrift, 1.25) : (1.0 + maxDrift);
+   double lowerMult = MathMax(0.50, 1.0 - maxDrift);
+   double rawDynRatio = (remainingSlaveGain > 0.0) ? (remainingSlaveGain / remainingMasterRoom) : baseRatio;
+   double effectiveRatio = Slave_ClampDouble(rawDynRatio, lowerMult * baseRatio, upperMult * baseRatio);
 
    double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
    if(point <= 0.0) point = 0.00001;
    double tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_PROFIT);
    double tickSize = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_SIZE);
    if(tickSize <= 0.0) tickSize = point;
 
+   double slaveDollarPerUnit = (tickSize > 0.0 && tickVal > 0.0) ? (tickVal / tickSize) : 0.0;
    long liveSpreadPoints = SymbolInfoInteger(mySym, SYMBOL_SPREAD);
-   double spreadCostPerLot = 0.0;
-   if(tickVal > 0.0 && tickSize > 0.0)
-      spreadCostPerLot = (liveSpreadPoints * point / tickSize) * tickVal;
+   double spreadCostPerLot = (liveSpreadPoints * point) * slaveDollarPerUnit;
+   double frictionPerLot = spreadCostPerLot + MathMax(0.0, Slave_InpEstCommCost);
 
-   double totalLots = 0.0;
    double actualPhysicalDist = (sig.sl_dist_points > 0.0) ? (sig.sl_dist_points * point) : 0.0;
-   if(actualPhysicalDist > 0.0 && tickVal > 0.0 && tickSize > 0.0)
-   {
-      double costPerLot = ((actualPhysicalDist / tickSize) * tickVal) + spreadCostPerLot + Slave_InpEstCommCost;
-      if(costPerLot > 0.0)
-         totalLots = desiredTradeCash / costPerLot;
-   }
+   double grossPerLot = (actualPhysicalDist > 0.0 && slaveDollarPerUnit > 0.0) ? (actualPhysicalDist * slaveDollarPerUnit) : 0.0;
 
-   if(totalLots <= 0.0)
+   // Friction compensation multiplier (>= 1.0): offsets spread+commission drag without shrinking Slave lots.
+   double frictionMult = 1.04;
+   if(grossPerLot > frictionPerLot * 1.5 && (grossPerLot - frictionPerLot) > 0.0)
+      frictionMult = Slave_ClampDouble(grossPerLot / (grossPerLot - frictionPerLot), 1.0, 1.12);
+
+   double rawLots = 0.0;
+   double desiredTradeCash = sig.risk_money * effectiveRatio;
+   if(Slave_InpUseExposureParity && sig.lots > 0.0 && slaveDollarPerUnit > 0.0)
    {
-      if(sig.lots <= 0.0)
-         return -1.0;
-      totalLots = sig.lots * (desiredTradeCash / sig.risk_money);
+      // Universal Direct Exposure-Parity Sizing across Normal, Grid, Zone, Stack, and Trailing modes.
+      double masterDollarPerUnit = sig.master_dollar_per_unit;
+      if(masterDollarPerUnit <= 0.0 && sig.risk_money > 0.0 && actualPhysicalDist > 0.0)
+         masterDollarPerUnit = sig.risk_money / (sig.lots * actualPhysicalDist);
+      if(masterDollarPerUnit <= 0.0)
+         masterDollarPerUnit = slaveDollarPerUnit;
+
+      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit) * frictionMult;
+   }
+   else
+   {
+      // Legacy risk-money sizing with backwards friction sign FIXED (subtract friction from gross move).
+      if(grossPerLot > 0.0)
+      {
+         double netGainPerLot = MathMax(0.50 * grossPerLot, grossPerLot - frictionPerLot);
+         rawLots = desiredTradeCash / netGainPerLot;
+      }
+      else
+      {
+         if(sig.lots <= 0.0)
+            return -1.0;
+         rawLots = sig.lots * effectiveRatio;
+      }
    }
 
    double minVolume = SymbolInfoDouble(mySym, SYMBOL_VOLUME_MIN);
@@ -1729,14 +2184,18 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(step <= 0.0) step = minVolume;
    if(step <= 0.0) step = 0.01;
 
-   double rawLots = totalLots;
-   totalLots = Slave_NormalizeVolumeDown(totalLots, minVolume, step);
+   bool commitCarry = (stageLabel == "executed");
+   double carry = Slave_GetLotCarry(mySym);
+   double targetLots = rawLots + carry;
+   double totalLots = Slave_NormalizeVolumeNearest(targetLots, minVolume, step);
+   if(totalLots < minVolume && rawLots >= (minVolume * 0.50))
+      totalLots = minVolume;
    if(totalLots < minVolume)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
-         PrintFormat(EmojiWarning() + " Hedge sizing [%s] failed (below min lot): symbol=%s ticket=%I64u | raw_lots=%.6f < min=%.4f (step=%.4f) | desired_cash=$%.2f (master_risk=$%.2f * slave_target=$%.2f / master_target=$%.2f) | sl_pts=%.1f",
-                     stageLabel, mySym, sig.ticket, rawLots, minVolume, step,
-                     desiredTradeCash, sig.risk_money, state.slave_target_gain, state.master_target_risk, sig.sl_dist_points);
+         PrintFormat(EmojiWarning() + " Hedge sizing [%s] failed (below min lot): symbol=%s ticket=%I64u | raw_lots=%.6f carry=%.6f < min=%.4f (step=%.4f) | desired_cash=$%.2f (master_risk=$%.2f * eff_ratio=%.4f) | sl_pts=%.1f",
+                     stageLabel, mySym, sig.ticket, rawLots, carry, minVolume, step,
+                     desiredTradeCash, sig.risk_money, effectiveRatio, sig.sl_dist_points);
       return -1.0;
    }
 
@@ -1750,22 +2209,47 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
       return -1.0;
    }
 
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | master=%s -> slave=%s | Desired=$%.2f -> Total Lots: %.2f",
-               stageLabel, sig.ticket, Slave_SignalTypeToText(sig.type), Slave_OrderTypeToText(slaveType), desiredTradeCash, fittedLots);
+   if(commitCarry && fittedLots >= minVolume)
+      Slave_SetLotCarry(mySym, Slave_ClampDouble(targetLots - fittedLots, -step, step));
+
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | mode=%s | master=%s %.2f -> slave=%s %.2f (raw=%.4f carry=%.4f effR=%.4f fricM=%.3f)",
+               stageLabel, sig.ticket, (Slave_InpUseExposureParity ? "PARITY" : "RISK"),
+               Slave_SignalTypeToText(sig.type), sig.lots, Slave_OrderTypeToText(slaveType), fittedLots,
+               rawLots, carry, effectiveRatio, frictionMult);
    return fittedLots;
 }
 
-bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double sl_pts, double tp_pts, string comment, ulong masterTicket, ulong &slaveTicket)
+bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double masterSlPrice, double masterTpPrice, string comment, ulong masterTicket, ulong &slaveTicket, const bool applyMirrorSLTP)
 {
    slaveTicket = 0;
    double price = (type == ORDER_TYPE_BUY) ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+   double slaveSl = 0.0, slaveTp = 0.0;
+   if(applyMirrorSLTP)
+      Slave_ComputeMirrorSLTP(sym, type, masterSlPrice, masterTpPrice, slaveSl, slaveTp);
 
    Trade.SetExpertMagicNumber(Slave_InpSlaveMagic);
-   if(!Trade.PositionOpen(sym, type, lots, price, 0.0, 0.0, comment))
+   if(!Trade.PositionOpen(sym, type, lots, price, slaveSl, slaveTp, comment))
    {
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat(EmojiWarning() + " Hedge order failed: sym=%s side=%s lots=%.2f retcode=%u err=%d",
-                  sym, Slave_OrderTypeToText(type), lots, Trade.ResultRetcode(), GetLastError());
-      return false;
+      uint ret = Trade.ResultRetcode();
+      if((slaveSl > 0.0 || slaveTp > 0.0) &&
+         (ret == TRADE_RETCODE_INVALID_STOPS || ret == TRADE_RETCODE_INVALID_PRICE))
+      {
+         price = (type == ORDER_TYPE_BUY) ? SymbolInfoDouble(sym, SYMBOL_ASK) : SymbolInfoDouble(sym, SYMBOL_BID);
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat(EmojiWarning() + " Mirror SL/TP rejected (ret=%u) for %s; retrying hedge open without broker SL/TP.", ret, sym);
+         if(!Trade.PositionOpen(sym, type, lots, price, 0.0, 0.0, comment))
+         {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat(EmojiWarning() + " Hedge order failed: sym=%s side=%s lots=%.2f retcode=%u err=%d",
+                        sym, Slave_OrderTypeToText(type), lots, Trade.ResultRetcode(), GetLastError());
+            return false;
+         }
+      }
+      else
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat(EmojiWarning() + " Hedge order failed: sym=%s side=%s lots=%.2f retcode=%u err=%d",
+                     sym, Slave_OrderTypeToText(type), lots, ret, GetLastError());
+         return false;
+      }
    }
 
    slaveTicket = Trade.ResultOrder();
@@ -1775,12 +2259,13 @@ bool Slave_OpenTrade(string sym, ENUM_ORDER_TYPE type, double lots, double sl_pt
       return false;
    }
 
-   Slave_AddLink(slaveTicket, masterTicket);
+   if(masterTicket > 0)
+      Slave_AddLink(slaveTicket, masterTicket);
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiShield(), " Hedge child opened. Linked slave #", slaveTicket, " to master #", masterTicket);
    return true;
 }
 
-bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalLots, double sl_pts, double tp_pts, string comment, ulong masterTicket)
+bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalLots, double masterSlPrice, double masterTpPrice, string comment, ulong masterTicket)
 {
    double minVolume = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
    double maxVolume = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
@@ -1803,7 +2288,7 @@ bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalL
          break;
 
       ulong slaveTicket = 0;
-      if(!Slave_OpenTrade(sym, type, chunk, sl_pts, tp_pts, comment, masterTicket, slaveTicket))
+      if(!Slave_OpenTrade(sym, type, chunk, masterSlPrice, masterTpPrice, comment, masterTicket, slaveTicket, true))
       {
          if(ArraySize(openedTickets) == 0)
          {
@@ -1825,6 +2310,176 @@ bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalL
    }
 
    return (executedLots > 0.0);
+}
+
+bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong triggerMasterTicket, const string comment)
+{
+   if(mySym == "" || !SymbolSelect(mySym, true))
+      return false;
+
+   double minVolume = SymbolInfoDouble(mySym, SYMBOL_VOLUME_MIN);
+   double maxVolume = SymbolInfoDouble(mySym, SYMBOL_VOLUME_MAX);
+   double step = SymbolInfoDouble(mySym, SYMBOL_VOLUME_STEP);
+   if(step <= 0.0) step = (minVolume > 0.0 ? minVolume : 0.01);
+   if(minVolume <= 0.0) minVolume = step;
+   double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
+   if(point <= 0.0) point = 0.00001;
+
+   double desiredSigned = 0.0, singleSl = 0.0, singleTp = 0.0;
+   int legCount = 0;
+   Slave_ComputeNetDesiredForSymbol(mySym, desiredSigned, singleSl, singleTp, legCount);
+
+   bool wantBuy = (desiredSigned >= 0.0);
+   double desiredMag = Slave_NormalizeVolumeNearest(MathAbs(desiredSigned), minVolume, step);
+   if(MathAbs(desiredSigned) < minVolume * 0.50)
+      desiredMag = 0.0;
+
+   // Close opposite-side positions first to immediately eliminate opposing spread/commission/swap.
+   double currentBuy = 0.0, currentSell = 0.0;
+   ulong buyTickets[], sellTickets[];
+   double buyVols[], sellVols[];
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tkt = PositionGetTicket(i);
+      if(!PositionSelectByTicket(tkt)) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+      if(StringCompare(PositionGetString(POSITION_SYMBOL), mySym, false) != 0) continue;
+
+      double v = PositionGetDouble(POSITION_VOLUME);
+      long pType = PositionGetInteger(POSITION_TYPE);
+      if(pType == POSITION_TYPE_BUY)
+      {
+         int n = ArraySize(buyTickets);
+         ArrayResize(buyTickets, n + 1, 16);
+         ArrayResize(buyVols, n + 1, 16);
+         buyTickets[n] = tkt;
+         buyVols[n] = v;
+         currentBuy += v;
+      }
+      else if(pType == POSITION_TYPE_SELL)
+      {
+         int n = ArraySize(sellTickets);
+         ArrayResize(sellTickets, n + 1, 16);
+         ArrayResize(sellVols, n + 1, 16);
+         sellTickets[n] = tkt;
+         sellVols[n] = v;
+         currentSell += v;
+      }
+   }
+
+   // Close opposite-side positions
+   if(wantBuy || desiredMag <= 0.0)
+   {
+      for(int s = 0; s < ArraySize(sellTickets); s++)
+      {
+         if(Trade.PositionClose(sellTickets[s]))
+            Slave_RemoveLink(sellTickets[s]);
+      }
+      currentSell = 0.0;
+   }
+   if(!wantBuy || desiredMag <= 0.0)
+   {
+      for(int b = 0; b < ArraySize(buyTickets); b++)
+      {
+         if(Trade.PositionClose(buyTickets[b]))
+            Slave_RemoveLink(buyTickets[b]);
+      }
+      currentBuy = 0.0;
+   }
+
+   if(desiredMag <= 0.0)
+      return true;
+
+   ENUM_ORDER_TYPE targetSide = wantBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double currentSame = wantBuy ? currentBuy : currentSell;
+   double diff = desiredMag - currentSame;
+   double tol = step * 0.5;
+   bool openOk = true;
+
+   // Reduce excess volume on the same side (handling sub-minVolume dust cleanly)
+   if(diff < -tol)
+   {
+      double toClose = Slave_NormalizeVolumeDown(MathAbs(diff), minVolume, step);
+      int posCount = wantBuy ? ArraySize(buyTickets) : ArraySize(sellTickets);
+      for(int i = 0; i < posCount && toClose >= minVolume; i++)
+      {
+         ulong tkt = wantBuy ? buyTickets[i] : sellTickets[i];
+         double vol = wantBuy ? buyVols[i] : sellVols[i];
+         if(!PositionSelectByTicket(tkt)) continue;
+         if(vol <= toClose + tol)
+         {
+            if(Trade.PositionClose(tkt))
+            {
+               Slave_RemoveLink(tkt);
+               toClose = MathMax(0.0, toClose - vol);
+            }
+         }
+         else
+         {
+            double rem = vol - toClose;
+            if(rem < minVolume)
+            {
+               // Closing partial would leave sub-min dust: close full and reopen desired remainder.
+               if(Trade.PositionClose(tkt))
+               {
+                  Slave_RemoveLink(tkt);
+                  double reopenVol = Slave_NormalizeVolumeNearest(rem, minVolume, step);
+                  if(reopenVol >= minVolume)
+                  {
+                     ulong newTkt = 0;
+                     openOk = Slave_OpenTrade(mySym, targetSide, reopenVol, singleSl, singleTp, comment, triggerMasterTicket, newTkt, (legCount == 1));
+                  }
+               }
+               toClose = 0.0;
+            }
+            else
+            {
+               double chunkClose = Slave_NormalizeVolumeDown(toClose, minVolume, step);
+               if(chunkClose >= minVolume && Trade.PositionClosePartial(tkt, chunkClose))
+                  toClose = MathMax(0.0, toClose - chunkClose);
+            }
+         }
+      }
+   }
+   // Open additional volume on the target side
+   else if(diff > tol)
+   {
+      double remaining = Slave_NormalizeVolumeNearest(diff, minVolume, step);
+      while(remaining >= minVolume)
+      {
+         double chunk = MathMin(maxVolume, remaining);
+         chunk = Slave_NormalizeVolumeDown(chunk, minVolume, step);
+         if(chunk < minVolume) break;
+         ulong newTkt = 0;
+         if(!Slave_OpenTrade(mySym, targetSide, chunk, singleSl, singleTp, comment, (legCount == 1 ? triggerMasterTicket : 0), newTkt, (legCount == 1)))
+         {
+            openOk = false;
+            break;
+         }
+         remaining = Slave_NormalizeVolumeDown(remaining - chunk, minVolume, step);
+      }
+   }
+
+   // Sync Broker Mirror SL/TP: active ONLY when legCount == 1; clear when > 1 (merged net hedge).
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tkt = PositionGetTicket(i);
+      if(!PositionSelectByTicket(tkt)) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+      if(StringCompare(PositionGetString(POSITION_SYMBOL), mySym, false) != 0) continue;
+
+      double curSl = PositionGetDouble(POSITION_SL);
+      double curTp = PositionGetDouble(POSITION_TP);
+      double newSl = 0.0, newTp = 0.0;
+      if(legCount == 1)
+      {
+         ENUM_ORDER_TYPE pType = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+         Slave_ComputeMirrorSLTP(mySym, pType, singleSl, singleTp, newSl, newTp);
+      }
+      if(MathAbs(curSl - newSl) >= point || MathAbs(curTp - newTp) >= point)
+         Trade.PositionModify(tkt, newSl, newTp);
+   }
+   return openOk;
 }
 
 bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedbackAction, int reasonCode)
@@ -1969,14 +2624,49 @@ void Slave_ProcessSignal(HedgeSignal &sig)
 
       string masterCmt = CharArrayToString(sig.comment);
       string finalCmt = masterCmt;
-      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Hedge open: executed master %s -> slave %s | ticket=%I64u | symbol=%s | lots=%.2f",
-                  Slave_SignalTypeToText(sig.type), Slave_OrderTypeToText(slaveType), sig.ticket, mySym, myLots);
-      if(Slave_OpenLinkedHedgeTrades(mySym, slaveType, myLots, sig.sl_dist_points, sig.tp_dist_points, finalCmt, sig.ticket))
-         g_SlaveLastProcessedMasterTicket = sig.ticket;
+      if(Slave_InpUseNetExposureHedge)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat(EmojiShield() + " Hedge open [NET]: master %s %.2f -> slave %s %.2f | ticket=%I64u | symbol=%s",
+                        Slave_SignalTypeToText(sig.type), sig.lots, Slave_OrderTypeToText(slaveType), myLots, sig.ticket, mySym);
+         Slave_UpsertNetLeg(sig.ticket, mySym, sig.type, myLots, sig.master_sl_price, sig.master_tp_price);
+         if(Slave_ReconcileNetExposureForSymbol(mySym, sig.ticket, finalCmt))
+            g_SlaveLastProcessedMasterTicket = sig.ticket;
+         else
+         {
+            string rollbackSym = "";
+            Slave_RemoveNetLeg(sig.ticket, rollbackSym);
+            Slave_ReconcileNetExposureForSymbol(mySym, sig.ticket, finalCmt);
+            Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_FAIL, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_OPEN_FAILURE));
+         }
+      }
+      else
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Hedge open: executed master %s -> slave %s | ticket=%I64u | symbol=%s | lots=%.2f",
+                     Slave_SignalTypeToText(sig.type), Slave_OrderTypeToText(slaveType), sig.ticket, mySym, myLots);
+         if(Slave_OpenLinkedHedgeTrades(mySym, slaveType, myLots, sig.master_sl_price, sig.master_tp_price, finalCmt, sig.ticket))
+            g_SlaveLastProcessedMasterTicket = sig.ticket;
+      }
    }
    else if(sig.action == 2)
    {
+      if(Slave_InpUseNetExposureHedge)
+      {
+         string legSym = "";
+         if(Slave_RemoveNetLeg(sig.ticket, legSym))
+         {
+            if(legSym == "") legSym = mySym;
+            Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
+            if(!Slave_HasFeedbackState(sig.ticket))
+               Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
+            return;
+         }
+      }
       Slave_CloseLinkedSlaveTradesByMaster(sig.ticket, MBP_FEEDBACK_ACTION_ACK, MBP_CLOSE_REASON_MASTER_CLOSE);
+   }
+   else if(sig.action == 3)
+   {
+      Slave_ModifyMirrorSLTP(sig.ticket, mySym, sig.master_sl_price, sig.master_tp_price);
    }
 }
 
@@ -2100,6 +2790,9 @@ void Slave_CheckProposals()
    sig.sl_dist_points = prop.sl_dist_points;
    sig.tp_dist_points = prop.tp_dist_points;
    sig.risk_money = prop.risk_money;
+   sig.master_dollar_per_unit = prop.master_dollar_per_unit;
+   sig.master_sl_price = prop.master_sl_price;
+   sig.master_tp_price = prop.master_tp_price;
    ArrayCopy(sig.symbol, prop.symbol);
 
    string masterSym = proposalSymbol;

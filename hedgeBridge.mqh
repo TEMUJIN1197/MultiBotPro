@@ -40,7 +40,10 @@ struct HedgeSignal {
    long   time_msc; 
    int    action;
    double risk_money; 
-   char   comment[64]; 
+   char   comment[64];
+   double master_dollar_per_unit;
+   double master_sl_price;
+   double master_tp_price;
 };
 
 
@@ -56,6 +59,9 @@ struct BridgeProposal {
    int    action;
    double risk_money;
    char   comment[64];
+   double master_dollar_per_unit;
+   double master_sl_price;
+   double master_tp_price;
 };
 
 struct BridgeReply {
@@ -87,6 +93,8 @@ struct HedgeState
    
    ulong  last_heartbeat;
    ulong  reset_id;
+   int    master_risk_mode;
+   double master_stop_floor_eq;
 };
 
 bool V3_RuntimeEnabled(const bool enabled, const string sqlitePath)
@@ -819,7 +827,7 @@ string V3_BuildSignalPayload(HedgeSignal &sig)
 {
    string symbol = V3_JsonEscape(CharArrayToString(sig.symbol));
    string comment = V3_JsonEscape(CharArrayToString(sig.comment));
-   return StringFormat("{\"ticket\":%I64u,\"action\":%d,\"type\":%d,\"lots\":%.8f,\"symbol\":\"%s\",\"sl_dist_points\":%.5f,\"tp_dist_points\":%.5f,\"risk_money\":%.5f,\"time_msc\":%I64d,\"comment\":\"%s\"}",
+   return StringFormat("{\"ticket\":%I64u,\"action\":%d,\"type\":%d,\"lots\":%.8f,\"symbol\":\"%s\",\"sl_dist_points\":%.5f,\"tp_dist_points\":%.5f,\"risk_money\":%.5f,\"time_msc\":%I64d,\"comment\":\"%s\",\"master_dollar_per_unit\":%.8f,\"master_sl_price\":%.8f,\"master_tp_price\":%.8f}",
                        sig.ticket,
                        sig.action,
                        sig.type,
@@ -829,7 +837,10 @@ string V3_BuildSignalPayload(HedgeSignal &sig)
                        sig.tp_dist_points,
                        sig.risk_money,
                        sig.time_msc,
-                       comment);
+                       comment,
+                       sig.master_dollar_per_unit,
+                       sig.master_sl_price,
+                       sig.master_tp_price);
 }
 
 bool V3_ParseSignalPayload(string payload, HedgeSignal &sig)
@@ -880,6 +891,18 @@ bool V3_ParseSignalPayload(string payload, HedgeSignal &sig)
       StringToCharArray(rawComment, sig.comment, 0, ArraySize(sig.comment));
    }
 
+   raw = V3_ExtractJSONValue(payload, "master_dollar_per_unit");
+   if(raw != "")
+      sig.master_dollar_per_unit = StringToDouble(raw);
+
+   raw = V3_ExtractJSONValue(payload, "master_sl_price");
+   if(raw != "")
+      sig.master_sl_price = StringToDouble(raw);
+
+   raw = V3_ExtractJSONValue(payload, "master_tp_price");
+   if(raw != "")
+      sig.master_tp_price = StringToDouble(raw);
+
    return true;
 }
 
@@ -887,7 +910,7 @@ string V3_BuildProposalPayload(BridgeProposal &prop)
 {
    string symbol = V3_JsonEscape(CharArrayToString(prop.symbol));
    string comment = V3_JsonEscape(CharArrayToString(prop.comment));
-   return StringFormat("{\"ticket\":%I64u,\"action\":%d,\"type\":%d,\"lots\":%.8f,\"symbol\":\"%s\",\"sl_dist_points\":%.5f,\"tp_dist_points\":%.5f,\"risk_money\":%.5f,\"time_msc\":%I64d,\"comment\":\"%s\"}",
+   return StringFormat("{\"ticket\":%I64u,\"action\":%d,\"type\":%d,\"lots\":%.8f,\"symbol\":\"%s\",\"sl_dist_points\":%.5f,\"tp_dist_points\":%.5f,\"risk_money\":%.5f,\"time_msc\":%I64d,\"comment\":\"%s\",\"master_dollar_per_unit\":%.8f,\"master_sl_price\":%.8f,\"master_tp_price\":%.8f}",
                        prop.ticket,
                        prop.action,
                        prop.type,
@@ -897,7 +920,10 @@ string V3_BuildProposalPayload(BridgeProposal &prop)
                        prop.tp_dist_points,
                        prop.risk_money,
                        prop.time_msc,
-                       comment);
+                       comment,
+                       prop.master_dollar_per_unit,
+                       prop.master_sl_price,
+                       prop.master_tp_price);
 }
 
 bool V3_ParseProposalPayload(string payload, BridgeProposal &prop)
@@ -923,6 +949,12 @@ bool V3_ParseProposalPayload(string payload, BridgeProposal &prop)
    if(raw != "") StringToCharArray(raw, prop.symbol, 0, ArraySize(prop.symbol));
    raw = V3_ExtractJSONValue(payload, "comment");
    if(raw != "") StringToCharArray(raw, prop.comment, 0, ArraySize(prop.comment));
+   raw = V3_ExtractJSONValue(payload, "master_dollar_per_unit");
+   if(raw != "") prop.master_dollar_per_unit = StringToDouble(raw);
+   raw = V3_ExtractJSONValue(payload, "master_sl_price");
+   if(raw != "") prop.master_sl_price = StringToDouble(raw);
+   raw = V3_ExtractJSONValue(payload, "master_tp_price");
+   if(raw != "") prop.master_tp_price = StringToDouble(raw);
    return true;
 }
 
@@ -933,7 +965,7 @@ string V3_BuildReplyPayload(const string note)
 
 string V3_BuildStatePayload(HedgeState &state)
 {
-   return StringFormat("{\"master_current_equity\":%.5f,\"master_start_equity\":%.5f,\"master_target_risk\":%.5f,\"master_target_profit\":%.5f,\"master_daily_limit\":%.5f,\"master_daily_target\":%.5f,\"master_daily_pnl\":%.5f,\"master_pnl\":%.5f,\"master_balance_pnl\":%.5f,\"slave_pnl\":%.5f,\"slave_target_gain\":%.5f,\"is_daily_stopped\":%d,\"is_total_stopped\":%d,\"is_paused\":%d,\"last_heartbeat\":%I64u,\"reset_id\":%I64u}",
+   return StringFormat("{\"master_current_equity\":%.5f,\"master_start_equity\":%.5f,\"master_target_risk\":%.5f,\"master_target_profit\":%.5f,\"master_daily_limit\":%.5f,\"master_daily_target\":%.5f,\"master_daily_pnl\":%.5f,\"master_pnl\":%.5f,\"master_balance_pnl\":%.5f,\"slave_pnl\":%.5f,\"slave_target_gain\":%.5f,\"is_daily_stopped\":%d,\"is_total_stopped\":%d,\"is_paused\":%d,\"last_heartbeat\":%I64u,\"reset_id\":%I64u,\"master_risk_mode\":%d,\"master_stop_floor_eq\":%.5f}",
                        state.master_current_equity,
                        state.master_start_equity,
                        state.master_target_risk,
@@ -949,7 +981,9 @@ string V3_BuildStatePayload(HedgeState &state)
                        state.is_total_stopped ? 1 : 0,
                        state.is_paused ? 1 : 0,
                        state.last_heartbeat,
-                       state.reset_id);
+                       state.reset_id,
+                       state.master_risk_mode,
+                       state.master_stop_floor_eq);
 }
 
 bool V3_ParseStatePayload(string payload, HedgeState &state)
@@ -987,6 +1021,10 @@ bool V3_ParseStatePayload(string payload, HedgeState &state)
    if(raw != "") state.last_heartbeat = (ulong)StringToInteger(raw);
    raw = V3_ExtractJSONValue(payload, "reset_id");
    if(raw != "") state.reset_id = (ulong)StringToInteger(raw);
+   raw = V3_ExtractJSONValue(payload, "master_risk_mode");
+   if(raw != "") state.master_risk_mode = (int)StringToInteger(raw);
+   raw = V3_ExtractJSONValue(payload, "master_stop_floor_eq");
+   if(raw != "") state.master_stop_floor_eq = StringToDouble(raw);
    return true;
 }
 
@@ -1636,8 +1674,9 @@ bool CreatePanel(string name, bool isMaster)
       ObjectSetInteger(0, m_prefix+"ValM", OBJPROP_COLOR, m_color);
 
       // Title Details
-      string m_title = "MASTER (Risk:" + IntegerToString((int)st.master_target_risk) + 
-                       " | DL:"        + IntegerToString((int)st.master_daily_limit) + 
+      string modeTag = (st.master_risk_mode == 1) ? "[TRL]" : "[STC]";
+      string m_title = "MASTER " + modeTag + " (Risk:" + IntegerToString((int)st.master_target_risk) +
+                       " | DL:"        + IntegerToString((int)st.master_daily_limit) +
                        " | DT:"        + IntegerToString((int)st.master_daily_target) + ")";
       ObjectSetString(0, m_prefix+"TitM", OBJPROP_TEXT, m_title);
       
@@ -1697,7 +1736,7 @@ bool CreatePanel(string name, bool isMaster)
       
       color finalColor = filCol;
       if(isSync) {
-         if(displayPct < 80.0) finalColor = c_bar_sync_bad;
+         if(displayPct < 85.0) finalColor = c_bar_sync_bad;
          else finalColor = c_bar_sync_good;
       }
       ObjectSetInteger(0, m_prefix+id+"_Fil", OBJPROP_BGCOLOR, finalColor);
