@@ -1018,7 +1018,7 @@ input double Slave_InpTargetGain = 0.0; // Slave Target Gain ($, 0=Master Defaul
 input int    Slave_InpMaxConcurrentSymbols = 0; // Max Concurrent Slave Symbols (0 = No Cap)
 input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 1 Symbol Near Risk Limit
 input bool   Slave_InpUseExposureParity = true; // Size by Exact $/Point Exposure Parity (All Modes)
-input bool   Slave_InpMirrorBrokerSLTP = true; // Mirror Master Broker SL/TP onto Slave (Inverted)
+input bool   Slave_InpMirrorBrokerSLTP = false; // Mirror Master Broker SL/TP onto Slave (Opt-In)
 input bool   Slave_InpUseNetExposureHedge = true; // Net-Exposure Hedging (Eliminates Zone/Grid Double Friction)
 input double Slave_InpMaxRatioDriftPct = 6.0; // Max Dynamic Sync Ratio Correction (+/- %)
 
@@ -8298,6 +8298,8 @@ void Master_OnDeinit(const int reason)
     ShutdownMasterAnalysisEngine();
     G_CoordinatorReloading = false;
     SaveAllBankStates();
+    if(IsBridgeRuntimeEnabled() && ArraySize(G_SignalQueue) > 0)
+       FlushBridgeSignalQueue();
     G_WorkerBootstrapCompleted = false;
      
     G_IS_DEINIT = true; // Raise the flag first
@@ -8879,6 +8881,141 @@ void MasterEvaluatePendingRenkoEntriesOnTimer()
    }
 }
 
+void Master_ReconcileSlaveActiveTickets()
+{
+   if(IsParallelWorkerMode() || !IsBridgeRuntimeEnabled() || G_InitInProgress || G_IS_DEINIT || IsStopped())
+      return;
+
+   static ulong s_missingTicket[64];
+   static ulong s_firstMissingMs[64];
+   static ulong s_lastEmitMs[64];
+   static int   s_missingCount = 0;
+
+   ulong nowMs = GetTickCount64();
+   string channels[];
+   int chCount = MBP_ParseMasterBridgeChannels(channels);
+   ulong seenMissing[];
+   int seenCount = 0;
+
+   for(int c = 0; c < chCount; c++)
+   {
+      string ch = channels[c];
+      string activeFile = "HedgeSlaveActive_" + ch + ".bin";
+      if(!FileIsExist(activeFile, FILE_COMMON))
+         continue;
+
+      long modTime = FileGetInteger(activeFile, FILE_MODIFY_DATE, true);
+      if(modTime > 0 && ((long)TimeLocal() - modTime) > 120)
+         continue;
+
+      int h = FileOpen(activeFile, FILE_READ|FILE_BIN|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+      if(h == INVALID_HANDLE)
+         continue;
+      if(FileSize(h) < 4)
+      {
+         FileClose(h);
+         continue;
+      }
+      int ticketCount = FileReadInteger(h, INT_VALUE);
+      if(ticketCount <= 0 || ticketCount > 4096)
+      {
+         FileClose(h);
+         continue;
+      }
+      ulong tickets[];
+      ArrayResize(tickets, ticketCount);
+      uint readCount = FileReadArray(h, tickets, 0, ticketCount);
+      FileClose(h);
+      if(readCount == 0)
+         continue;
+
+      for(int i = 0; i < (int)readCount; i++)
+      {
+         ulong mTkt = tickets[i];
+         if(mTkt == 0 || SmartHedge_IsProtectedTicket(mTkt))
+            continue;
+         if(SelectOpenPositionByIdentifier(mTkt))
+            continue;
+
+         ArrayResize(seenMissing, seenCount + 1, 32);
+         seenMissing[seenCount++] = mTkt;
+
+         int idx = -1;
+         for(int k = 0; k < s_missingCount; k++)
+         {
+            if(s_missingTicket[k] == mTkt) { idx = k; break; }
+         }
+         if(idx < 0)
+         {
+            if(s_missingCount < 64)
+            {
+               idx = s_missingCount++;
+               s_missingTicket[idx] = mTkt;
+               s_firstMissingMs[idx] = nowMs;
+               s_lastEmitMs[idx] = 0;
+            }
+            continue;
+         }
+
+         if(nowMs >= s_firstMissingMs[idx] && (nowMs - s_firstMissingMs[idx]) >= 1200 &&
+            (s_lastEmitMs[idx] == 0 || nowMs < s_lastEmitMs[idx] || (nowMs - s_lastEmitMs[idx]) >= 3000))
+         {
+            string baseSym = "SYNC";
+            if(HistorySelectByPosition((long)mTkt))
+            {
+               int deals = HistoryDealsTotal();
+               for(int d = 0; d < deals; d++)
+               {
+                  ulong dTkt = HistoryDealGetTicket(d);
+                  if(dTkt == 0) continue;
+                  string dSym = HistoryDealGetString(dTkt, DEAL_SYMBOL);
+                  if(dSym != "")
+                  {
+                     baseSym = GetBaseSymbol(dSym);
+                     if(baseSym == "") baseSym = dSym;
+                     break;
+                  }
+               }
+            }
+            HedgeSignal closeSig;
+            ZeroMemory(closeSig);
+            closeSig.time_msc = GetTickCount();
+            closeSig.ticket = mTkt;
+            closeSig.action = 2;
+            StringToCharArray(baseSym, closeSig.symbol);
+            if(WriteSignal(closeSig))
+            {
+               s_lastEmitMs[idx] = nowMs;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                  PrintFormat(EmojiShield() + " Re-emitted close for closed Master ticket #%I64u still active on Slave [%s] (sym=%s).",
+                              mTkt, ch, baseSym);
+            }
+         }
+      }
+   }
+
+   int writeIdx = 0;
+   for(int k = 0; k < s_missingCount; k++)
+   {
+      bool stillMissing = false;
+      for(int s = 0; s < seenCount; s++)
+      {
+         if(seenMissing[s] == s_missingTicket[k]) { stillMissing = true; break; }
+      }
+      if(stillMissing)
+      {
+         if(writeIdx != k)
+         {
+            s_missingTicket[writeIdx] = s_missingTicket[k];
+            s_firstMissingMs[writeIdx] = s_firstMissingMs[k];
+            s_lastEmitMs[writeIdx] = s_lastEmitMs[k];
+         }
+         writeIdx++;
+      }
+   }
+   s_missingCount = writeIdx;
+}
+
 void Master_OnTimer()
 {
    const bool uiBurst = (IsDragging || G_DashboardDragArmed ||
@@ -8936,7 +9073,7 @@ void Master_OnTimer()
       MasterPublishWorkerHeartbeat();
 
       static ulong s_lastWorkerBridgeMs = 0;
-      bool bridgeUrgent = (G_BridgePending.active || G_BridgePending.approved);
+      bool bridgeUrgent = (G_BridgePending.active || G_BridgePending.approved || ArraySize(G_SignalQueue) > 0);
       if(bridgeUrgent || s_lastWorkerBridgeMs == 0 || workerNowMs < s_lastWorkerBridgeMs ||
          (workerNowMs - s_lastWorkerBridgeMs) >= 500)
       {
@@ -9025,6 +9162,13 @@ void Master_OnTimer()
       {
          MasterCheckDailyEquityRollover();
          lastDailyRolloverCheckMs = rolloverNowMs;
+      }
+      static ulong lastSlaveReconcileMs = 0;
+      if(IsBridgeRuntimeEnabled() &&
+         (lastSlaveReconcileMs == 0 || rolloverNowMs < lastSlaveReconcileMs || (rolloverNowMs - lastSlaveReconcileMs) >= 1000))
+      {
+         Master_ReconcileSlaveActiveTickets();
+         lastSlaveReconcileMs = rolloverNowMs;
       }
       MasterConsumeSlaveCounterResetRequests();
    }
@@ -10355,10 +10499,11 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
             }
             Master_RememberBridgeSignal(posID, signal.action);
             
-            // Queue the signal instead of writing synchronously
+            // Queue and immediately flush so Slave mirrors OPEN in ~0ms.
             int qSize = ArraySize(G_SignalQueue);
             ArrayResize(G_SignalQueue, qSize + 1);
             G_SignalQueue[qSize] = signal;
+            FlushBridgeSignalQueue();
 
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Bridge signal emitted: ticket=%I64u | executed master %s | source=%s | symbol=%s | risk_source=%s | stop=%.5f | sl_pts=%.1f | risk=%.2f",
                         posID,
@@ -10371,18 +10516,24 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
                         signal.risk_money);
          }
          // CASE 2: TRADE CLOSED
-         else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY) {
+         else if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY || entry == DEAL_ENTRY_INOUT) {
             if(SmartHedge_IsProtectedTicket(posID))
+               return;
+
+            // Partial close guard: only emit CLOSE when Master position is fully closed or reversed.
+            if(entry != DEAL_ENTRY_INOUT && SelectOpenPositionByIdentifier(posID) &&
+               PositionGetDouble(POSITION_VOLUME) > 1e-8)
                return;
 
             signal.action = 2; // CLOSE
             if(Master_HasRecentBridgeSignal(posID, signal.action))
                return;
             Master_RememberBridgeSignal(posID, signal.action);
-            // Queue the signal
+            // Queue and immediately flush so Slave closes its hedge in ~0ms.
             int qSize = ArraySize(G_SignalQueue);
             ArrayResize(G_SignalQueue, qSize + 1);
             G_SignalQueue[qSize] = signal;
+            FlushBridgeSignalQueue();
             if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) PrintFormat(EmojiShield() + " Bridge close signal emitted: ticket=%I64u | symbol=%s",
                         posID,
                         baseSym);

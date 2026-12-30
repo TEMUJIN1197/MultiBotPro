@@ -53,6 +53,7 @@ struct SlaveNetLeg
 SlaveNetLeg g_SlaveNetLegs[];
 bool        g_SlaveDeferNetReconcile = false;
 string      g_SlaveDeferredNetSymbols[];
+ulong       g_SlavePendingCloseMasterTickets[];
 
 enum ENUM_MBP_SLAVE_MASTER_STATE_SOURCE
 {
@@ -396,6 +397,7 @@ void   Slave_ComputeMirrorSLTP(const string mySym, const ENUM_ORDER_TYPE slaveTy
 void   Slave_ModifyMirrorSLTP(const ulong masterTicket, const string mySym, const double masterSlPrice, const double masterTpPrice);
 bool   Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong triggerMasterTicket, const string comment);
 void   Slave_PollIncomingBridgeSignals();
+void   Slave_VerifyCloseAndNetIntegrity();
 bool Slave_TryGetOrderType(const int masterType, ENUM_ORDER_TYPE &slaveType);
 string Slave_SignalTypeToText(const int signalType);
 string Slave_OrderTypeToText(const ENUM_ORDER_TYPE orderType);
@@ -480,6 +482,19 @@ int Slave_OnInit()
 
    Slave_LoadMap();
    Slave_LoadNetLegs();
+
+   if(!Slave_InpMirrorBrokerSLTP)
+   {
+      // Honor disabled SL/TP mirroring immediately by clearing any leftover stops from prior versions.
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         ulong tkt = PositionGetTicket(i);
+         if(!PositionSelectByTicket(tkt)) continue;
+         if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+         if(PositionGetDouble(POSITION_SL) > 0.0 || PositionGetDouble(POSITION_TP) > 0.0)
+            Trade.PositionModify(tkt, 0.0, 0.0);
+      }
+   }
 
    if(!g_SlavePanel.CreatePanel("HedgeSlave", false))
    {
@@ -670,6 +685,14 @@ void Slave_OnTimer()
 
     if(Slave_IsBridgeEnabled())
     {
+       static ulong s_lastIntegrityMs = 0;
+       ulong integrityNowMs = GetTickCount64();
+       if(!g_SlaveDeferNetReconcile &&
+          (s_lastIntegrityMs == 0 || integrityNowMs < s_lastIntegrityMs || (integrityNowMs - s_lastIntegrityMs) >= 1000))
+       {
+          s_lastIntegrityMs = integrityNowMs;
+          Slave_VerifyCloseAndNetIntegrity();
+       }
        Slave_WriteRuntimeState(state, forceStateWrite);
        Slave_WriteActiveMasterTickets();
     }
@@ -2337,6 +2360,7 @@ bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalL
          {
             for(int i = 0; i < ArraySize(openedTickets); i++)
                Slave_CloseTrackedPosition(openedTickets[i], masterTicket, MBP_FEEDBACK_ACTION_FAIL, MBP_CLOSE_REASON_OPEN_FAILURE);
+            Slave_SendFeedback(masterTicket, MBP_FEEDBACK_ACTION_FAIL, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_OPEN_FAILURE));
          }
          return false;
       }
@@ -2407,12 +2431,15 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
    }
 
    // Close opposite-side positions
+   bool closeOk = true;
    if(wantBuy || desiredMag <= 0.0)
    {
       for(int s = 0; s < ArraySize(sellTickets); s++)
       {
          if(Trade.PositionClose(sellTickets[s]))
             Slave_RemoveLink(sellTickets[s]);
+         else
+            closeOk = false;
       }
       currentSell = 0.0;
    }
@@ -2422,12 +2449,14 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
       {
          if(Trade.PositionClose(buyTickets[b]))
             Slave_RemoveLink(buyTickets[b]);
+         else
+            closeOk = false;
       }
       currentBuy = 0.0;
    }
 
    if(desiredMag <= 0.0)
-      return true;
+      return closeOk;
 
    ENUM_ORDER_TYPE targetSide = wantBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    double currentSame = wantBuy ? currentBuy : currentSell;
@@ -2452,6 +2481,8 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
                Slave_RemoveLink(tkt);
                toClose = MathMax(0.0, toClose - vol);
             }
+            else
+               closeOk = false;
          }
          else
          {
@@ -2468,14 +2499,21 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
                      ulong newTkt = 0;
                      openOk = Slave_OpenTrade(mySym, targetSide, reopenVol, singleSl, singleTp, comment, triggerMasterTicket, newTkt, (legCount == 1));
                   }
+                  toClose = 0.0;
                }
-               toClose = 0.0;
+               else
+                  closeOk = false;
             }
             else
             {
                double chunkClose = Slave_NormalizeVolumeDown(toClose, minVolume, step);
-               if(chunkClose >= minVolume && Trade.PositionClosePartial(tkt, chunkClose))
-                  toClose = MathMax(0.0, toClose - chunkClose);
+               if(chunkClose >= minVolume)
+               {
+                  if(Trade.PositionClosePartial(tkt, chunkClose))
+                     toClose = MathMax(0.0, toClose - chunkClose);
+                  else
+                     closeOk = false;
+               }
             }
          }
       }
@@ -2518,7 +2556,154 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
       if(MathAbs(curSl - newSl) >= point || MathAbs(curTp - newTp) >= point)
          Trade.PositionModify(tkt, newSl, newTp);
    }
-   return openOk;
+   return (openOk && closeOk);
+}
+
+void Slave_QueuePendingCloseMasterTicket(const ulong masterTicket)
+{
+   if(masterTicket == 0) return;
+   for(int i = 0; i < ArraySize(g_SlavePendingCloseMasterTickets); i++)
+   {
+      if(g_SlavePendingCloseMasterTickets[i] == masterTicket)
+         return;
+   }
+   int n = ArraySize(g_SlavePendingCloseMasterTickets);
+   ArrayResize(g_SlavePendingCloseMasterTickets, n + 1, 32);
+   g_SlavePendingCloseMasterTickets[n] = masterTicket;
+}
+
+void Slave_RemovePendingCloseMasterTicket(const ulong masterTicket)
+{
+   int s = ArraySize(g_SlavePendingCloseMasterTickets);
+   for(int i = 0; i < s; i++)
+   {
+      if(g_SlavePendingCloseMasterTickets[i] == masterTicket)
+      {
+         for(int j = i; j < s - 1; j++)
+            g_SlavePendingCloseMasterTickets[j] = g_SlavePendingCloseMasterTickets[j + 1];
+         ArrayResize(g_SlavePendingCloseMasterTickets, s - 1);
+         return;
+      }
+   }
+}
+
+void Slave_PruneClosedLinksFromMap()
+{
+   int s = ArraySize(TradeMap);
+   if(s <= 0) return;
+   int writeIdx = 0;
+   for(int i = 0; i < s; i++)
+   {
+      ulong sTkt = TradeMap[i].slaveTicket;
+      if(sTkt > 0 && PositionSelectByTicket(sTkt) &&
+         PositionGetInteger(POSITION_MAGIC) == Slave_InpSlaveMagic)
+      {
+         if(writeIdx != i)
+            TradeMap[writeIdx] = TradeMap[i];
+         writeIdx++;
+      }
+   }
+   if(writeIdx != s)
+   {
+      ArrayResize(TradeMap, writeIdx);
+      Slave_SaveMap();
+   }
+}
+
+void Slave_RetryPendingCloses()
+{
+   int n = ArraySize(g_SlavePendingCloseMasterTickets);
+   if(n <= 0) return;
+   ulong copy[];
+   ArrayResize(copy, n);
+   for(int i = 0; i < n; i++)
+      copy[i] = g_SlavePendingCloseMasterTickets[i];
+   for(int i = 0; i < n; i++)
+      Slave_CloseLinkedSlaveTradesByMaster(copy[i], MBP_FEEDBACK_ACTION_ACK, MBP_CLOSE_REASON_MASTER_CLOSE);
+}
+
+void Slave_VerifyCloseAndNetIntegrity()
+{
+   Slave_RetryPendingCloses();
+
+   static ulong s_lastPruneMs = 0;
+   ulong nowMs = GetTickCount64();
+   if(s_lastPruneMs == 0 || nowMs < s_lastPruneMs || (nowMs - s_lastPruneMs) >= 10000)
+   {
+      s_lastPruneMs = nowMs;
+      Slave_PruneClosedLinksFromMap();
+   }
+
+   if(!Slave_InpUseNetExposureHedge)
+      return;
+
+   string syms[];
+   int symCount = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong tkt = PositionGetTicket(i);
+      if(!PositionSelectByTicket(tkt)) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+      string ps = PositionGetString(POSITION_SYMBOL);
+      if(ps == "") continue;
+      bool found = false;
+      for(int k = 0; k < symCount; k++)
+         if(StringCompare(syms[k], ps, false) == 0) { found = true; break; }
+      if(!found)
+      {
+         ArrayResize(syms, symCount + 1, 16);
+         syms[symCount++] = ps;
+      }
+   }
+   for(int n = 0; n < ArraySize(g_SlaveNetLegs); n++)
+   {
+      string ls = CharArrayToString(g_SlaveNetLegs[n].symbol);
+      if(ls == "") continue;
+      bool found = false;
+      for(int k = 0; k < symCount; k++)
+         if(StringCompare(syms[k], ls, false) == 0) { found = true; break; }
+      if(!found)
+      {
+         ArrayResize(syms, symCount + 1, 16);
+         syms[symCount++] = ls;
+      }
+   }
+
+   for(int s = 0; s < symCount; s++)
+   {
+      string sym = syms[s];
+      double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+      double minVol = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+      if(step <= 0.0) step = (minVol > 0.0 ? minVol : 0.01);
+      double tol = step * 0.5;
+
+      double desiredSigned = 0.0, singleSl = 0.0, singleTp = 0.0;
+      int legCount = 0;
+      Slave_ComputeNetDesiredForSymbol(sym, desiredSigned, singleSl, singleTp, legCount);
+
+      double liveBuy = 0.0, liveSell = 0.0;
+      for(int i = PositionsTotal() - 1; i >= 0; i--)
+      {
+         ulong tkt = PositionGetTicket(i);
+         if(!PositionSelectByTicket(tkt)) continue;
+         if(PositionGetInteger(POSITION_MAGIC) != Slave_InpSlaveMagic) continue;
+         if(StringCompare(PositionGetString(POSITION_SYMBOL), sym, false) != 0) continue;
+         long pType = PositionGetInteger(POSITION_TYPE);
+         double v = PositionGetDouble(POSITION_VOLUME);
+         if(pType == POSITION_TYPE_BUY) liveBuy += v;
+         else if(pType == POSITION_TYPE_SELL) liveSell += v;
+      }
+
+      double liveSigned = liveBuy - liveSell;
+      bool oppositeExists = (liveBuy > tol && liveSell > tol);
+      if(oppositeExists || MathAbs(liveSigned - desiredSigned) > tol)
+      {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+            PrintFormat(EmojiShield() + " [NetIntegrity] Reconciling %s: live=%.2f (B=%.2f/S=%.2f) vs desired=%.2f (legs=%d)",
+                        sym, liveSigned, liveBuy, liveSell, desiredSigned, legCount);
+         Slave_ReconcileNetExposureForSymbol(sym, 0, "NetIntegrity");
+      }
+   }
 }
 
 bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedbackAction, int reasonCode)
@@ -2537,8 +2722,6 @@ bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedb
    }
 
    Slave_RemoveLink(slaveTicket);
-   if(masterTicket > 0)
-      Slave_SendFeedback(masterTicket, feedbackAction, Slave_GetCloseReasonNote(reasonCode));
    return true;
 }
 
@@ -2548,6 +2731,7 @@ void Slave_CloseLinkedSlaveTradesByMaster(ulong masterTicket, int feedbackAction
       return;
 
    int matches = 0;
+   bool anyFailed = false;
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong slaveTicket = PositionGetTicket(i);
@@ -2559,10 +2743,18 @@ void Slave_CloseLinkedSlaveTradesByMaster(ulong masterTicket, int feedbackAction
          continue;
 
       matches++;
-      Slave_CloseTrackedPosition(slaveTicket, masterTicket, feedbackAction, reasonCode);
+      if(!Slave_CloseTrackedPosition(slaveTicket, masterTicket, feedbackAction, reasonCode))
+         anyFailed = true;
    }
 
-   if(matches == 0 && feedbackAction == MBP_FEEDBACK_ACTION_ACK && !Slave_HasFeedbackState(masterTicket))
+   if(anyFailed)
+   {
+      Slave_QueuePendingCloseMasterTicket(masterTicket);
+      return;
+   }
+
+   Slave_RemovePendingCloseMasterTicket(masterTicket);
+   if(feedbackAction == MBP_FEEDBACK_ACTION_ACK && !Slave_HasFeedbackState(masterTicket))
       Slave_SendFeedback(masterTicket, feedbackAction, Slave_GetCloseReasonNote(reasonCode));
 }
 
