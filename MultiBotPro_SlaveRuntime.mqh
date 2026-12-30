@@ -51,6 +51,8 @@ struct SlaveNetLeg
    double masterTpPrice;
 };
 SlaveNetLeg g_SlaveNetLegs[];
+bool        g_SlaveDeferNetReconcile = false;
+string      g_SlaveDeferredNetSymbols[];
 
 enum ENUM_MBP_SLAVE_MASTER_STATE_SOURCE
 {
@@ -63,8 +65,8 @@ HedgeState g_SlaveCachedMasterState;
 bool g_SlaveHasCachedMasterState = false;
 ENUM_MBP_SLAVE_MASTER_STATE_SOURCE g_SlavePreferredMasterStateSource = MBP_SLAVE_MASTER_STATE_SQLITE;
 
-#define MBP_SLAVE_MAX_SQLITE_SIGNALS_PER_TIMER 4
-#define MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER   4
+#define MBP_SLAVE_MAX_SQLITE_SIGNALS_PER_TIMER 16
+#define MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER   16
 #define MBP_SLAVE_MAX_TRADE_LINKS              4096
 #define MBP_SLAVE_MAX_ACTIVE_TICKETS           4096
 #define MBP_SLAVE_MIN_TIMER_MS                 50
@@ -685,6 +687,45 @@ void Slave_OnTimer()
 //+------------------------------------------------------------------+
 //| Slave_OnTick                                                    |
 //+------------------------------------------------------------------+
+void Slave_MarkDirtyNetSymbol(const string sym)
+{
+   if(sym == "") return;
+   for(int i = 0; i < ArraySize(g_SlaveDeferredNetSymbols); i++)
+   {
+      if(StringCompare(g_SlaveDeferredNetSymbols[i], sym, false) == 0)
+         return;
+   }
+   int n = ArraySize(g_SlaveDeferredNetSymbols);
+   ArrayResize(g_SlaveDeferredNetSymbols, n + 1, 16);
+   g_SlaveDeferredNetSymbols[n] = sym;
+}
+
+bool Slave_IsDirtyNetSymbol(const string sym)
+{
+   for(int i = 0; i < ArraySize(g_SlaveDeferredNetSymbols); i++)
+   {
+      if(StringCompare(g_SlaveDeferredNetSymbols[i], sym, false) == 0)
+         return true;
+   }
+   return false;
+}
+
+void Slave_FlushDeferredNetReconciles()
+{
+   int n = ArraySize(g_SlaveDeferredNetSymbols);
+   if(n <= 0) return;
+   string toFlush[];
+   ArrayResize(toFlush, n);
+   for(int i = 0; i < n; i++)
+      toFlush[i] = g_SlaveDeferredNetSymbols[i];
+   ArrayResize(g_SlaveDeferredNetSymbols, 0);
+   for(int i = 0; i < n; i++)
+   {
+      if(toFlush[i] != "")
+         Slave_ReconcileNetExposureForSymbol(toFlush[i], 0, "NetBatch");
+   }
+}
+
 void Slave_PollIncomingBridgeSignals()
 {
    if(!Slave_IsBridgeEnabled())
@@ -692,6 +733,9 @@ void Slave_PollIncomingBridgeSignals()
 
    string ch = Slave_GetChannelName();
    Slave_CheckProposals();
+
+   bool prevDefer = g_SlaveDeferNetReconcile;
+   g_SlaveDeferNetReconcile = Slave_InpUseNetExposureHedge;
 
    bool sqliteEnabled = Slave_IsSQLiteRuntimeEnabled();
    if(sqliteEnabled)
@@ -723,6 +767,10 @@ void Slave_PollIncomingBridgeSignals()
 
    if(Slave_CanUseFileFallback(sqliteEnabled) && FileIsExist(procFileName, FILE_COMMON))
       Slave_ProcessSignalFileBatch(procFileName, MBP_SLAVE_MAX_FILE_SIGNALS_PER_TIMER);
+
+   g_SlaveDeferNetReconcile = prevDefer;
+   if(!g_SlaveDeferNetReconcile)
+      Slave_FlushDeferredNetReconciles();
 }
 
 void Slave_OnTick()
@@ -2113,20 +2161,16 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && slaveDelta >= state.slave_target_gain))
       return -1.0;
 
-   // Compute remaining room respecting both RISK_STATIC (0) and RISK_TRAILING (1).
-   double remainingMasterRoom = MathMax(0.15 * state.master_target_risk, state.master_target_risk + masterDelta);
-   if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_current_equity > 0.0)
-      remainingMasterRoom = MathMax(0.15 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq);
-
-   double remainingSlaveGain = state.slave_target_gain - slaveDelta;
-   double maxDrift = Slave_ClampDouble(Slave_InpMaxRatioDriftPct / 100.0, 0.0, 0.50);
-   double trailingRaised = (state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_start_equity > 0.0)
-                           ? MathMax(0.0, state.master_stop_floor_eq - (state.master_start_equity - state.master_target_risk))
-                           : 0.0;
-   double upperMult = (trailingRaised > 1.0) ? MathMax(1.0 + maxDrift, 1.25) : (1.0 + maxDrift);
-   double lowerMult = MathMax(0.50, 1.0 - maxDrift);
-   double rawDynRatio = (remainingSlaveGain > 0.0) ? (remainingSlaveGain / remainingMasterRoom) : baseRatio;
-   double effectiveRatio = Slave_ClampDouble(rawDynRatio, lowerMult * baseRatio, upperMult * baseRatio);
+   // Pure Sync-Error Proportional Control (both RISK_STATIC and RISK_TRAILING):
+   // Ideal Slave PnL for 100% Sync Health is (-baseRatio * masterDelta).
+   // syncLag > 0 means Slave lags behind ideal mirror; syncLag < 0 means Slave overshot.
+   // Strictly bounded to +/- Slave_InpMaxRatioDriftPct (never compounded with friction/trailing overrides).
+   double idealSlavePnL = -baseRatio * masterDelta;
+   double syncLag = idealSlavePnL - slaveDelta;
+   double maxDrift = Slave_ClampDouble(Slave_InpMaxRatioDriftPct / 100.0, 0.0, 0.20);
+   double lagFraction = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
+   double nudge = Slave_ClampDouble(lagFraction * 0.50, -maxDrift, maxDrift);
+   double effectiveRatio = baseRatio * (1.0 + nudge);
 
    double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
    if(point <= 0.0) point = 0.00001;
@@ -2144,30 +2188,25 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    double actualPhysicalDist = (sig.sl_dist_points > 0.0) ? (sig.sl_dist_points * point) : 0.0;
    double grossPerLot = (actualPhysicalDist > 0.0 && slaveDollarPerUnit > 0.0) ? (actualPhysicalDist * slaveDollarPerUnit) : 0.0;
 
-   // Friction compensation multiplier (>= 1.0): offsets spread+commission drag without shrinking Slave lots.
-   double frictionMult = 1.04;
-   if(grossPerLot > frictionPerLot * 1.5 && (grossPerLot - frictionPerLot) > 0.0)
-      frictionMult = Slave_ClampDouble(grossPerLot / (grossPerLot - frictionPerLot), 1.0, 1.12);
-
    double rawLots = 0.0;
    double desiredTradeCash = sig.risk_money * effectiveRatio;
    if(Slave_InpUseExposureParity && sig.lots > 0.0 && slaveDollarPerUnit > 0.0)
    {
-      // Universal Direct Exposure-Parity Sizing across Normal, Grid, Zone, Stack, and Trailing modes.
+      // Pure dollar-per-point exposure parity across Normal, Grid, Zone, Stack, and Trailing modes.
       double masterDollarPerUnit = sig.master_dollar_per_unit;
       if(masterDollarPerUnit <= 0.0 && sig.risk_money > 0.0 && actualPhysicalDist > 0.0)
          masterDollarPerUnit = sig.risk_money / (sig.lots * actualPhysicalDist);
       if(masterDollarPerUnit <= 0.0)
          masterDollarPerUnit = slaveDollarPerUnit;
 
-      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit) * frictionMult;
+      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit);
    }
    else
    {
-      // Legacy risk-money sizing with backwards friction sign FIXED (subtract friction from gross move).
+      // Legacy risk-money sizing with fixed friction sign, bounded to prevent tight-SL blowup.
       if(grossPerLot > 0.0)
       {
-         double netGainPerLot = MathMax(0.50 * grossPerLot, grossPerLot - frictionPerLot);
+         double netGainPerLot = MathMax(0.85 * grossPerLot, grossPerLot - frictionPerLot);
          rawLots = desiredTradeCash / netGainPerLot;
       }
       else
@@ -2212,10 +2251,10 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(commitCarry && fittedLots >= minVolume)
       Slave_SetLotCarry(mySym, Slave_ClampDouble(targetLots - fittedLots, -step, step));
 
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | mode=%s | master=%s %.2f -> slave=%s %.2f (raw=%.4f carry=%.4f effR=%.4f fricM=%.3f)",
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | mode=%s | master=%s %.2f -> slave=%s %.2f (raw=%.4f carry=%.4f effR=%.4f syncLag=$%.2f nudge=%.2f%%)",
                stageLabel, sig.ticket, (Slave_InpUseExposureParity ? "PARITY" : "RISK"),
                Slave_SignalTypeToText(sig.type), sig.lots, Slave_OrderTypeToText(slaveType), fittedLots,
-               rawLots, carry, effectiveRatio, frictionMult);
+               rawLots, carry, effectiveRatio, syncLag, nudge * 100.0);
    return fittedLots;
 }
 
@@ -2626,6 +2665,8 @@ void Slave_ProcessSignal(HedgeSignal &sig)
       string finalCmt = masterCmt;
       if(Slave_InpUseNetExposureHedge)
       {
+         if(g_SlaveDeferNetReconcile && Slave_IsDirtyNetSymbol(mySym))
+            Slave_FlushDeferredNetReconciles();
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
             PrintFormat(EmojiShield() + " Hedge open [NET]: master %s %.2f -> slave %s %.2f | ticket=%I64u | symbol=%s",
                         Slave_SignalTypeToText(sig.type), sig.lots, Slave_OrderTypeToText(slaveType), myLots, sig.ticket, mySym);
@@ -2656,7 +2697,10 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          if(Slave_RemoveNetLeg(sig.ticket, legSym))
          {
             if(legSym == "") legSym = mySym;
-            Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
+            if(g_SlaveDeferNetReconcile)
+               Slave_MarkDirtyNetSymbol(legSym);
+            else
+               Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
             if(!Slave_HasFeedbackState(sig.ticket))
                Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
             return;
@@ -2666,6 +2710,19 @@ void Slave_ProcessSignal(HedgeSignal &sig)
    }
    else if(sig.action == 3)
    {
+      if(Slave_InpUseNetExposureHedge && g_SlaveDeferNetReconcile)
+      {
+         int legIdx = Slave_FindNetLegIndex(sig.ticket);
+         if(legIdx >= 0)
+         {
+            g_SlaveNetLegs[legIdx].masterSlPrice = sig.master_sl_price;
+            g_SlaveNetLegs[legIdx].masterTpPrice = sig.master_tp_price;
+            Slave_SaveNetLegs();
+            string legSym = CharArrayToString(g_SlaveNetLegs[legIdx].symbol);
+            Slave_MarkDirtyNetSymbol(legSym != "" ? legSym : mySym);
+            return;
+         }
+      }
       Slave_ModifyMirrorSLTP(sig.ticket, mySym, sig.master_sl_price, sig.master_tp_price);
    }
 }
@@ -2696,6 +2753,8 @@ void Slave_ProcessSignalFileBatch(const string procFileName, const int maxSignal
       return;
    }
 
+   bool prevDefer = g_SlaveDeferNetReconcile;
+   g_SlaveDeferNetReconcile = Slave_InpUseNetExposureHedge;
    int processCount = MathMin(total, maxSignals);
    for(int i = 0; i < processCount; i++)
    {
@@ -2703,6 +2762,9 @@ void Slave_ProcessSignalFileBatch(const string procFileName, const int maxSignal
          g_SlaveLastProcessedTime = pending[i].time_msc;
       Slave_ProcessSignal(pending[i]);
    }
+   g_SlaveDeferNetReconcile = prevDefer;
+   if(!g_SlaveDeferNetReconcile)
+      Slave_FlushDeferredNetReconciles();
 
    if(processCount >= total)
    {

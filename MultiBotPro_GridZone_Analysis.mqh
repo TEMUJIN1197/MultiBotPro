@@ -2203,6 +2203,19 @@ void OpenStackTrade(int symbolIndex)
    price    = NormalizePrice(execSymbol, price);
    masterSL = NormalizePrice(execSymbol, masterSL);
 
+   double stackAsk = SymbolInfoDouble(execSymbol, SYMBOL_ASK);
+   double stackBid = SymbolInfoDouble(execSymbol, SYMBOL_BID);
+   double liveSpreadPrice = MathMax(SymbolInfoDouble(execSymbol, SYMBOL_POINT), stackAsk - stackBid);
+   double stackSlDist = MathAbs(price - masterSL);
+   double minSafeSlMult = IsBridgeRuntimeEnabled() ? 4.0 : 2.5;
+   if(masterSL > 0.0 && liveSpreadPrice > 0.0 && stackSlDist < (minSafeSlMult * liveSpreadPrice))
+   {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat("%s stack skipped: SL distance (%.5f) < %.1fx live spread (%.5f); avoids instant whipsaw.",
+                     execSymbol, stackSlDist, minSafeSlMult, liveSpreadPrice);
+      return;
+   }
+
 // 6. Send Trade
    ENUM_ORDER_TYPE stackOrderType = (masterType == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
    if(!ConfirmBridgeForDirectTrade(symbolIndex, stackOrderType, execSymbol, price, masterSL, 0.0, lotSize, comment))

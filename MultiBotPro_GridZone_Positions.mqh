@@ -1150,6 +1150,18 @@ bool ResolveEffectiveBridgeRisk(const int symbolIndex,
       return false;
    }
 
+   if(!entryAlreadyLive && source == "broker_sl")
+   {
+      double liveSpread = MathMax(0.0, SymbolInfoDouble(execSymbol, SYMBOL_ASK) - SymbolInfoDouble(execSymbol, SYMBOL_BID));
+      double stopDist = MathAbs(entryPrice - stopPrice);
+      if(liveSpread > 0.0 && stopDist > 0.0 && (liveSpread / stopDist) > 0.18)
+      {
+         outFailureReason = StringFormat("spread too wide vs SL (spread=%.1f pts, sl=%.1f pts, %.1f%% > 18%%)",
+                                         liveSpread / point, stopDist / point, (liveSpread / stopDist) * 100.0);
+         return false;
+      }
+   }
+
    outStopPrice = stopPrice;
    outSlDistPoints = MathAbs(entryPrice - stopPrice) / point;
    outRiskMoney = riskMoney;

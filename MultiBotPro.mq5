@@ -1020,7 +1020,7 @@ input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 
 input bool   Slave_InpUseExposureParity = true; // Size by Exact $/Point Exposure Parity (All Modes)
 input bool   Slave_InpMirrorBrokerSLTP = true; // Mirror Master Broker SL/TP onto Slave (Inverted)
 input bool   Slave_InpUseNetExposureHedge = true; // Net-Exposure Hedging (Eliminates Zone/Grid Double Friction)
-input double Slave_InpMaxRatioDriftPct = 18.0; // Max Dynamic Sync Ratio Correction (+/- %)
+input double Slave_InpMaxRatioDriftPct = 6.0; // Max Dynamic Sync Ratio Correction (+/- %)
 
 
 // ============================================================================
@@ -11186,6 +11186,9 @@ bool ValidateBridgeSignalForWrite(const HedgeSignal &sig, string &reason)
    }
 
    if(sig.action == 2)
+      return true;
+
+   if(sig.action == 3)
       return true;
 
    reason = "unsupported_action";
