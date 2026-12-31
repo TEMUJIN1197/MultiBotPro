@@ -620,6 +620,27 @@ bool V3_EnsureBridgeSchema(const string sqlitePath, const string channel)
    ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_state_slave_channel ON state_slave(channel, id)");
    ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE TABLE IF NOT EXISTS reset_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, request_id TEXT NOT NULL, processed INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(channel, request_id))");
    ok = ok && V3_DatabaseExecuteWithRetry(db, "CREATE INDEX IF NOT EXISTS idx_reset_requests_channel_processed ON reset_requests(channel, processed, id)");
+
+   // Non-blocking startup compaction if legacy freelist bloat exceeds ~8 MB (2048 x 4KB pages)
+   long freelistPages = 0;
+   int flStmt = DatabasePrepare(db, "PRAGMA freelist_count");
+   if(flStmt != INVALID_HANDLE)
+   {
+      if(DatabaseRead(flStmt))
+         DatabaseColumnLong(flStmt, 0, freelistPages);
+      DatabaseFinalize(flStmt);
+   }
+   if(freelistPages > 2048)
+   {
+      string escCh = V3_SqlEscape(channel);
+      DatabaseExecute(db, StringFormat("DELETE FROM signals WHERE channel='%s' AND processed=1 AND id NOT IN (SELECT id FROM signals WHERE channel='%s' ORDER BY id DESC LIMIT 64)", escCh, escCh));
+      DatabaseExecute(db, StringFormat("DELETE FROM proposals WHERE channel='%s' AND state<>'PENDING' AND id NOT IN (SELECT id FROM proposals WHERE channel='%s' ORDER BY id DESC LIMIT 64)", escCh, escCh));
+      DatabaseExecute(db, StringFormat("DELETE FROM replies WHERE channel='%s' AND id NOT IN (SELECT id FROM replies WHERE channel='%s' ORDER BY id DESC LIMIT 64)", escCh, escCh));
+      DatabaseExecute(db, StringFormat("DELETE FROM feedback WHERE channel='%s' AND consumed=1 AND id NOT IN (SELECT id FROM feedback WHERE channel='%s' ORDER BY id DESC LIMIT 64)", escCh, escCh));
+      DatabaseExecute(db, "PRAGMA wal_checkpoint(TRUNCATE)");
+      DatabaseExecute(db, "VACUUM");
+   }
+
    V3_ReleaseDatabase(db);
    return ok;
 }
@@ -1066,13 +1087,18 @@ bool V3_WriteStateRow(const string sqlitePath, const string tableName, const str
       s_v3PruneTick++;
       if((s_v3PruneTick % 250) == 0)
       {
-         string qTables[4] = {"signals", "proposals", "replies", "feedback"};
-         for(int qt = 0; qt < 4; qt++)
-         {
-            V3_DatabaseExecuteWithRetry(db,
-               StringFormat("DELETE FROM %s WHERE channel='%s' AND processed=1 AND id NOT IN (SELECT id FROM %s WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
-                            qTables[qt], escCh, qTables[qt], escCh));
-         }
+         V3_DatabaseExecuteWithRetry(db,
+            StringFormat("DELETE FROM signals WHERE channel='%s' AND processed=1 AND id NOT IN (SELECT id FROM signals WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
+                         escCh, escCh));
+         V3_DatabaseExecuteWithRetry(db,
+            StringFormat("DELETE FROM proposals WHERE channel='%s' AND state<>'PENDING' AND id NOT IN (SELECT id FROM proposals WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
+                         escCh, escCh));
+         V3_DatabaseExecuteWithRetry(db,
+            StringFormat("DELETE FROM replies WHERE channel='%s' AND id NOT IN (SELECT id FROM replies WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
+                         escCh, escCh));
+         V3_DatabaseExecuteWithRetry(db,
+            StringFormat("DELETE FROM feedback WHERE channel='%s' AND consumed=1 AND id NOT IN (SELECT id FROM feedback WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
+                         escCh, escCh));
       }
    }
 
@@ -1723,8 +1749,9 @@ bool CreatePanel(string name, bool isMaster)
          SetBarState("P3", "Sync Health", agree_pct, c_bar_sync_good, true);
          
       } else {
-         ObjectSetString(0, m_prefix+"ValS", OBJPROP_TEXT, "Waiting...");
-         ObjectSetInteger(0, m_prefix+"ValS", OBJPROP_COLOR, clrGray);
+         string s_prefix = (st.slave_pnl >= 0.0) ? "+$" : "-$";
+         ObjectSetString(0, m_prefix+"ValS", OBJPROP_TEXT, s_prefix + DoubleToString(MathAbs(st.slave_pnl), 2) + " / --");
+         ObjectSetInteger(0, m_prefix+"ValS", OBJPROP_COLOR, st.slave_pnl >= 0.0 ? C'120,255,120' : C'255,100,100');
          ObjectSetInteger(0, m_prefix+"P1_Fil", OBJPROP_XSIZE, S(1));
          ObjectSetInteger(0, m_prefix+"P2_Fil", OBJPROP_XSIZE, S(1));
          ObjectSetInteger(0, m_prefix+"P3_Fil", OBJPROP_XSIZE, S(1));

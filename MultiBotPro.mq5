@@ -1794,6 +1794,7 @@ void Master_AdjustAllChannelBaselinesForBalanceDeal(const ulong dealTicket, cons
       if(dealTicket > 0 && dealTicket <= G_MasterChannelBaselines[slot].last_balance_deal)
          continue;
       G_MasterChannelBaselines[slot].start_equity += balanceDelta;
+      G_MasterChannelBaselines[slot].start_balance += balanceDelta;
       G_MasterChannelBaselines[slot].day_start_equity += balanceDelta;
       if(G_MasterChannelBaselines[slot].high_water_mark > 0.0)
          G_MasterChannelBaselines[slot].high_water_mark = MathMax(0.0, G_MasterChannelBaselines[slot].high_water_mark + balanceDelta);
@@ -6990,6 +6991,8 @@ void FinishAsyncControlJob()
          if(rSlot >= 0)
          {
             G_MasterChannelBaselines[rSlot].start_equity = resetEquity;
+            double resetBal = AccountInfoDouble(ACCOUNT_BALANCE);
+            G_MasterChannelBaselines[rSlot].start_balance = (resetBal > 0.0 ? resetBal : resetEquity);
             G_MasterChannelBaselines[rSlot].day_start_equity = resetEquity;
             G_MasterChannelBaselines[rSlot].day_of_year = m_current_day_of_year;
             G_MasterChannelBaselines[rSlot].high_water_mark = resetHwm;
@@ -8373,10 +8376,15 @@ void Master_OnDeinit(const int reason)
 
             HedgeState deinitState;
             ZeroMemory(deinitState);
+            double deinitBal = AccountInfoDouble(ACCOUNT_BALANCE);
+            double deinitStartBal = (G_MasterChannelBaselines[dSlot].start_balance > 0.0)
+                                    ? G_MasterChannelBaselines[dSlot].start_balance
+                                    : chStartEq;
+            double deinitBalPnL = (deinitBal > 0.0) ? (deinitBal - deinitStartBal) : totalPnL;
             deinitState.master_current_equity = currentEquity;
             deinitState.master_start_equity = chStartEq;
             deinitState.master_pnl = totalPnL;
-            deinitState.master_balance_pnl = totalPnL;
+            deinitState.master_balance_pnl = deinitBalPnL;
             deinitState.master_daily_pnl = dailyPnL;
             double deinitEffRisk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
             double deinitHwm = (G_MasterChannelBaselines[dSlot].high_water_mark > 0.0)
@@ -9604,6 +9612,8 @@ void MasterApplyCounterResetFromSlave(const string channel, const string request
    double resetHwm = Master_GetTrailBasisValue(equity, AccountInfoDouble(ACCOUNT_BALANCE));
    long nextResetId = (long)MathMax((double)(G_MasterChannelBaselines[slot].reset_id + 1), (double)TimeGMT() + 1.0);
    G_MasterChannelBaselines[slot].start_equity = equity;
+   double rstBal = AccountInfoDouble(ACCOUNT_BALANCE);
+   G_MasterChannelBaselines[slot].start_balance = (rstBal > 0.0 ? rstBal : equity);
    G_MasterChannelBaselines[slot].day_start_equity = equity;
    G_MasterChannelBaselines[slot].day_of_year = nyDay;
    G_MasterChannelBaselines[slot].high_water_mark = resetHwm;
@@ -10509,7 +10519,7 @@ void Master_OnTradeTransaction(const MqlTradeTransaction& trans, const MqlTradeR
       {
          long posMagic = PositionGetInteger(POSITION_MAGIC);
          string posSym = PositionGetString(POSITION_SYMBOL);
-         if(IsAppTrade(posMagic) &&
+         if(IsAnyBotTrade(posMagic) &&
             MasterRuntimeShouldHandleTradeSymbol(posSym) &&
             !SmartHedge_IsProtectedTicket(posId))
          {
@@ -11606,10 +11616,15 @@ void MasterPublishBridgeState(const bool forcePublish = false)
 
       HedgeState state;
       ZeroMemory(state);
+      double currentBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+      double chStartBal = (G_MasterChannelBaselines[slot].start_balance > 0.0)
+                          ? G_MasterChannelBaselines[slot].start_balance
+                          : chStartEq;
+      double balPnL = (currentBalance > 0.0) ? (currentBalance - chStartBal) : totalPnL;
       state.master_current_equity = currentEquity;
       state.master_start_equity   = chStartEq;
       state.master_pnl            = totalPnL;
-      state.master_balance_pnl    = totalPnL;
+      state.master_balance_pnl    = balPnL;
       state.master_daily_pnl      = dailyPnL;
       double effRisk = Master_ComputeEffectiveRiskForStartEquity(chStartEq);
       double chHwm = (G_MasterChannelBaselines[slot].high_water_mark > 0.0)
@@ -11787,6 +11802,9 @@ void MBP_ReleaseRuntimeLeaseAndStopIfLast(const bool coordinatorDeinit)
 
 int OnInit()
 {
+   G_IS_DEINIT = false;
+   G_InitInProgress = false;
+   G_InTimerCycle = false;
    G_CoordinatorReloading = false;
    ChartMode = MBP_DataModeToChartMode(MBP_EffectiveDataMode());
    G_RuntimeRole = ResolveRuntimeRoleForCurrentChart();

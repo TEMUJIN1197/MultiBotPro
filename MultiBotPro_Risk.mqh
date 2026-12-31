@@ -226,18 +226,15 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
             double balance = AccountInfoDouble(ACCOUNT_BALANCE);
             double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
             
-            // B. Get Tick Data for Accuracy
+            // B. Ensure symbol is selected and gather broker valuation data
+            SymbolSelect(execSymbol, true);
             double tickVal  = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE);
+            if(tickVal <= 0.0) tickVal = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+            if(tickVal <= 0.0) tickVal = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_VALUE_PROFIT);
             double tickSize = SymbolInfoDouble(execSymbol, SYMBOL_TRADE_TICK_SIZE);
 
-            // C. Validate Data (Risk Calc requires a valid StopLoss and valid broker data)
-            if(tickSize <= 0)
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("WARNING: CalculateLotSize() for ", execSymbol, " — tickSize is ", tickSize, " (invalid). Unable to calculate lot size.");
-
-            if(tickVal <= 0)
-               if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("WARNING: CalculateLotSize() for ", execSymbol, " — tickVal is ", tickVal, " (invalid). Unable to calculate lot size.");
-
-            if(tickSize > 0 && tickVal > 0 && stopLoss > 0)
+            // C. Calculate exact 1.0-lot risk via OrderCalcProfit first; fallback to tick value
+            if(stopLoss > 0.0)
               {
                // 1. Calculate Distance in Price Units (e.g., 1.1000 - 1.0900 = 0.0100)
                double priceDist = MathAbs(entryPrice - stopLoss);
@@ -263,7 +260,9 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
 
                // 3. Calculate value of 1.0 Lot over this distance using exact broker valuation
                double exactOneLotRisk = ComputeBridgeRiskMoneyFromStop(execSymbol, orderType, entryPrice, stopLoss, 1.0);
-               double profitPerLot = (exactOneLotRisk > 0.000001) ? exactOneLotRisk : ((priceDist / tickSize) * tickVal);
+               double profitPerLot = (exactOneLotRisk > 0.000001)
+                                     ? exactOneLotRisk
+                                     : ((tickSize > 0.0 && tickVal > 0.0) ? ((priceDist / tickSize) * tickVal) : 0.0);
 
                // 4. Calculate Final Lots
                // If 1 lot loses $10, and we want to risk $50, we need 5 lots.
@@ -277,6 +276,13 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
                         " | Val/Lot=$", DoubleToString(profitPerLot, 2), 
                         " | TargetRisk=$", DoubleToString(riskAmt, 2), 
                         " -> Lots: ", DoubleToString(lotSize, 2));
+                 }
+               else
+                 {
+                  if(tickSize <= 0.0)
+                     if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("WARNING: CalculateLotSize() for ", execSymbol, " — tickSize is ", tickSize, " (invalid). Unable to calculate lot size.");
+                  if(tickVal <= 0.0)
+                     if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print("WARNING: CalculateLotSize() for ", execSymbol, " — tickVal is ", tickVal, " (invalid). Unable to calculate lot size.");
                  }
               }
             else

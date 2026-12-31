@@ -41,6 +41,19 @@ struct SlaveLotCarry
 };
 SlaveLotCarry g_SlaveLotCarries[];
 
+struct SlaveCommCache
+{
+   string symbol;
+   double roundTurnPerLot;
+   ulong  cachedAtMs;
+};
+SlaveCommCache g_SlaveCommCache[];
+
+ulong  g_SlavePreOpenSnapMs      = 0;
+string g_SlavePreOpenSym         = "";
+double g_SlavePreOpenMasterDelta = 0.0;
+double g_SlavePreOpenSlaveDelta  = 0.0;
+
 struct SlaveNetLeg
 {
    ulong  masterTicket;
@@ -375,6 +388,8 @@ bool Slave_IsSQLiteRuntimeEnabled();
    double Slave_GetLivePnL();
    void   Slave_SyncMasterBaseEquity(const HedgeState &state, const bool forceReset);
    double Slave_GetLiveMasterEquityDelta(const HedgeState &state);
+   void   Slave_RefreshPanelNow();
+   double Slave_GetMeasuredCommissionPerLot(const string sym);
 string BuildSlavePanelStatusText();
 datetime Slave_GetNewYorkTime();
 bool Slave_CanUseFileFallback(const bool sqliteEnabled);
@@ -431,6 +446,7 @@ void Slave_ProcessSignalFileBatch(const string procFileName, const int maxSignal
 //+------------------------------------------------------------------+
 int Slave_OnInit()
 {
+   G_IS_DEINIT = false;
    if(BotSystemMode != BOT_MODE_SLAVE)
       return INIT_SUCCEEDED;
 
@@ -502,7 +518,7 @@ int Slave_OnInit()
       return INIT_FAILED;
    }
    g_SlavePanel.Run();
-   g_SlavePanel.SetStatusText(BuildSlavePanelStatusText());
+   Slave_RefreshPanelNow();
 
    ChartSetInteger(0, CHART_EVENT_MOUSE_MOVE, true);
    int slaveTimerMs = MBP_Speed_SlaveTimerMs();
@@ -670,9 +686,10 @@ void Slave_OnTimer()
       }
    }
 
-   if(stateLoaded)
+   if(stateLoaded || g_SlaveHasCachedMasterState)
    {
-      Slave_SyncMasterBaseEquity(state, false);
+      if(stateLoaded)
+         Slave_SyncMasterBaseEquity(state, false);
       state.master_pnl = Slave_GetLiveMasterEquityDelta(state);
       state.master_start_equity = (g_SlaveMasterBaseEquity > 0.0 ? g_SlaveMasterBaseEquity : state.master_start_equity);
    }
@@ -938,15 +955,147 @@ double Slave_GetLivePnL()
 
 void Slave_SyncMasterBaseEquity(const HedgeState &state, const bool forceReset)
 {
-   double liveMasterEq = (state.master_current_equity > 0.0 ? state.master_current_equity : state.master_start_equity);
-   if(liveMasterEq <= 0.0)
+   double authStartEq = state.master_start_equity;
+   double liveMasterEq = (state.master_current_equity > 0.0 ? state.master_current_equity : authStartEq);
+   if(liveMasterEq <= 0.0 && authStartEq <= 0.0)
       return;
-   if(forceReset || g_SlaveMasterBaseEquity <= 0.0)
+
+   double targetBase = g_SlaveMasterBaseEquity;
+   if(forceReset)
    {
-      g_SlaveMasterBaseEquity = (forceReset ? liveMasterEq : (state.master_start_equity > 0.0 ? state.master_start_equity : liveMasterEq));
+      targetBase = (liveMasterEq > 0.0 ? liveMasterEq : authStartEq);
+   }
+   else if(!g_SlaveResetPendingAck && authStartEq > 0.0)
+   {
+      // Always follow Master's authoritative reset/balance-adjusted baseline.
+      targetBase = authStartEq;
+   }
+   else if(g_SlaveMasterBaseEquity <= 0.0)
+   {
+      targetBase = (authStartEq > 0.0 ? authStartEq : liveMasterEq);
+   }
+
+   if(targetBase > 0.0 && MathAbs(targetBase - g_SlaveMasterBaseEquity) >= 0.005)
+   {
+      g_SlaveMasterBaseEquity = targetBase;
       string ch = Slave_GetChannelName();
       GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
    }
+   else if(g_SlaveMasterBaseEquity <= 0.0 && targetBase > 0.0)
+   {
+      g_SlaveMasterBaseEquity = targetBase;
+   }
+}
+
+void Slave_RefreshPanelNow()
+{
+   HedgeState st;
+   ZeroMemory(st);
+   bool loaded = (Slave_IsBridgeEnabled() && Slave_LoadLatestMasterState(st));
+   if(!loaded && g_SlaveHasCachedMasterState)
+      st = g_SlaveCachedMasterState;
+   if(loaded || g_SlaveHasCachedMasterState)
+   {
+      if(loaded)
+         Slave_SyncMasterBaseEquity(st, false);
+      st.master_pnl = Slave_GetLiveMasterEquityDelta(st);
+      st.master_start_equity = (g_SlaveMasterBaseEquity > 0.0 ? g_SlaveMasterBaseEquity : st.master_start_equity);
+   }
+   st.slave_target_gain = Slave_GetEffectiveTargetGain(st);
+   st.slave_pnl = Slave_GetLivePnL();
+   g_SlavePanel.SetStatusText(BuildSlavePanelStatusText());
+   g_SlavePanel.UpdateStats(st);
+}
+
+double Slave_GetMeasuredCommissionPerLot(const string sym)
+{
+   ulong nowMs = GetTickCount64();
+   for(int i = 0; i < ArraySize(g_SlaveCommCache); i++)
+   {
+      if(StringCompare(g_SlaveCommCache[i].symbol, sym, false) == 0)
+      {
+         if(g_SlaveCommCache[i].cachedAtMs > 0 && nowMs >= g_SlaveCommCache[i].cachedAtMs &&
+            (nowMs - g_SlaveCommCache[i].cachedAtMs) < 60000)
+            return g_SlaveCommCache[i].roundTurnPerLot;
+         break;
+      }
+   }
+
+   double fallbackComm = MathMax(0.0, Slave_InpEstCommCost);
+   double measured = fallbackComm;
+   datetime toTime = TimeCurrent() + 60;
+   datetime fromTime = (datetime)MathMax((long)0, (long)toTime - (30 * 86400));
+
+   if(HistorySelect(fromTime, toTime))
+   {
+      int total = HistoryDealsTotal();
+      double symInComm = 0.0, symInVol = 0.0, symOutComm = 0.0, symOutVol = 0.0;
+      double allInComm = 0.0, allInVol = 0.0, allOutComm = 0.0, allOutVol = 0.0;
+      int scanned = 0;
+
+      for(int i = total - 1; i >= 0 && scanned < 400; i--)
+      {
+         ulong deal = HistoryDealGetTicket(i);
+         if(deal == 0) continue;
+         ENUM_DEAL_TYPE dt = (ENUM_DEAL_TYPE)HistoryDealGetInteger(deal, DEAL_TYPE);
+         if(dt != DEAL_TYPE_BUY && dt != DEAL_TYPE_SELL) continue;
+         double vol = HistoryDealGetDouble(deal, DEAL_VOLUME);
+         if(vol <= 0.0) continue;
+         double comm = MathAbs(HistoryDealGetDouble(deal, DEAL_COMMISSION));
+         ENUM_DEAL_ENTRY de = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal, DEAL_ENTRY);
+         string dSym = HistoryDealGetString(deal, DEAL_SYMBOL);
+         bool matchSym = (sym != "" && StringCompare(dSym, sym, false) == 0);
+
+         if(de == DEAL_ENTRY_IN)
+         {
+            allInComm += comm;
+            allInVol += vol;
+            if(matchSym) { symInComm += comm; symInVol += vol; }
+         }
+         else if(de == DEAL_ENTRY_OUT || de == DEAL_ENTRY_OUT_BY)
+         {
+            allOutComm += comm;
+            allOutVol += vol;
+            if(matchSym) { symOutComm += comm; symOutVol += vol; }
+         }
+         scanned++;
+      }
+
+      double inComm = (symInVol > 0.0 ? symInComm : allInComm);
+      double inVol  = (symInVol > 0.0 ? symInVol  : allInVol);
+      double outComm = (symOutVol > 0.0 ? symOutComm : allOutComm);
+      double outVol  = (symOutVol > 0.0 ? symOutVol  : allOutVol);
+
+      if(inVol > 0.0 && outVol > 0.0)
+         measured = (inComm / inVol) + (outComm / outVol);
+      else if(inVol > 0.0)
+      {
+         double inRate = inComm / inVol;
+         if(inRate <= 0.0)
+            measured = 0.0;
+         else
+            measured = (fallbackComm > 0.0 && inRate <= 0.65 * fallbackComm) ? (2.0 * inRate) : inRate;
+      }
+   }
+
+   int cacheIdx = -1;
+   for(int i = 0; i < ArraySize(g_SlaveCommCache); i++)
+   {
+      if(StringCompare(g_SlaveCommCache[i].symbol, sym, false) == 0)
+      {
+         cacheIdx = i;
+         break;
+      }
+   }
+   if(cacheIdx < 0)
+   {
+      cacheIdx = ArraySize(g_SlaveCommCache);
+      ArrayResize(g_SlaveCommCache, cacheIdx + 1, 16);
+      g_SlaveCommCache[cacheIdx].symbol = sym;
+   }
+   g_SlaveCommCache[cacheIdx].roundTurnPerLot = measured;
+   g_SlaveCommCache[cacheIdx].cachedAtMs = nowMs;
+   return measured;
 }
 
 double Slave_GetLiveMasterEquityDelta(const HedgeState &state)
@@ -2185,21 +2334,91 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
       return -1.0;
    }
 
-   double baseRatio = state.slave_target_gain / state.master_target_risk;
-   const double masterDelta = Slave_GetLiveMasterEquityDelta(state);
-   const double slaveDelta  = Slave_GetLivePnL();
+   // Refresh live tick data for accurate entry, spread, and OrderCalcProfit valuation
+   MqlTick liveTick;
+   ZeroMemory(liveTick);
+   SymbolInfoTick(mySym, liveTick);
+   double ask = (liveTick.ask > 0.0) ? liveTick.ask : SymbolInfoDouble(mySym, SYMBOL_ASK);
+   double bid = (liveTick.bid > 0.0) ? liveTick.bid : SymbolInfoDouble(mySym, SYMBOL_BID);
+   double entryPrice = (slaveType == ORDER_TYPE_BUY) ? ask : bid;
 
-   if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && slaveDelta >= state.slave_target_gain))
+   double baseRatio = state.slave_target_gain / state.master_target_risk;
+   double liveMasterDelta = Slave_GetLiveMasterEquityDelta(state);
+   double liveSlaveDelta  = Slave_GetLivePnL();
+   double estComm = Slave_GetMeasuredCommissionPerLot(mySym);
+
+   if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && liveSlaveDelta >= state.slave_target_gain))
       return -1.0;
 
-   // Drawdown-Gated Target Convergence + Bounded Sync-Error Control (both RISK_STATIC and RISK_TRAILING):
-   // Ideal Slave PnL for 100% Sync Health is (-baseRatio * masterDelta).
-   // syncLag > 0 means Slave lags behind ideal mirror; syncLag < 0 means Slave overshot.
+   // Eliminate phantom entry-commission syncLag between Master open and Slave open
+   double masterDelta = liveMasterDelta;
+   double slaveDelta  = liveSlaveDelta;
+   ulong snapNowMs = GetTickCount64();
+   if(stageLabel == "estimated")
+   {
+      g_SlavePreOpenSnapMs = snapNowMs;
+      g_SlavePreOpenSym = mySym;
+      g_SlavePreOpenMasterDelta = liveMasterDelta;
+      g_SlavePreOpenSlaveDelta = liveSlaveDelta;
+   }
+   else
+   {
+      if(g_SlavePreOpenSnapMs > 0 && snapNowMs >= g_SlavePreOpenSnapMs &&
+         (snapNowMs - g_SlavePreOpenSnapMs) <= 8000 &&
+         StringCompare(g_SlavePreOpenSym, mySym, false) == 0)
+      {
+         masterDelta = g_SlavePreOpenMasterDelta;
+         slaveDelta  = g_SlavePreOpenSlaveDelta;
+      }
+      else
+      {
+         masterDelta = liveMasterDelta + (0.5 * estComm * MathMax(0.0, sig.lots));
+      }
+   }
+
+   double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
+   if(point <= 0.0) point = 0.00001;
+   double tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_PROFIT);
+   double tickSize = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0) tickSize = point;
+
+   double slaveDollarPerUnit = (tickSize > 0.0 && tickVal > 0.0) ? (tickVal / tickSize) : 0.0;
+   double actualPhysicalDist = (sig.sl_dist_points > 0.0) ? (sig.sl_dist_points * point) : 0.0;
+   double liveSpreadPrice = MathMax(0.0, ask - bid);
+
+   // Exact 1.0-lot Slave gross value & spread cost via OrderCalcProfit (handles cross-currency & exit price)
+   double exactGrossPerLot = 0.0;
+   if(actualPhysicalDist > 0.0 && entryPrice > 0.0)
+   {
+      double targetExit = (slaveType == ORDER_TYPE_BUY)
+                          ? (entryPrice + actualPhysicalDist)
+                          : MathMax(point, entryPrice - actualPhysicalDist);
+      double calcProfit = 0.0;
+      if(OrderCalcProfit(slaveType, mySym, 1.0, entryPrice, targetExit, calcProfit) && MathAbs(calcProfit) > 0.0)
+         exactGrossPerLot = MathAbs(calcProfit);
+   }
+   if(exactGrossPerLot <= 0.0 && actualPhysicalDist > 0.0 && slaveDollarPerUnit > 0.0)
+      exactGrossPerLot = actualPhysicalDist * slaveDollarPerUnit;
+
+   double spreadCostPerLot = -1.0;
+   if(bid > 0.0 && ask > bid)
+   {
+      double spCalc = 0.0;
+      if(OrderCalcProfit(ORDER_TYPE_BUY, mySym, 1.0, bid, ask, spCalc))
+         spreadCostPerLot = MathAbs(spCalc);
+   }
+   if(spreadCostPerLot < 0.0)
+      spreadCostPerLot = liveSpreadPrice * slaveDollarPerUnit;
+
+   double frictionPerLot = spreadCostPerLot + estComm;
+
+   // Minimax-Exact Ratio & Drawdown-Convergent Bilateral Friction Parity (Static & Trailing modes)
    double idealSlavePnL = -baseRatio * masterDelta;
    double syncLag = idealSlavePnL - slaveDelta;
-   double maxDrift = Slave_ClampDouble(Slave_InpMaxSyncAdjustPct / 100.0, 0.0, 0.12);
+   double userMaxAdj = Slave_ClampDouble(Slave_InpMaxSyncAdjustPct / 100.0, 0.02, 0.25);
 
-   // 1. Compute Master drawdown progress toward stop-out [0..1] (supports Static & Trailing modes)
    double ddProgress = 0.0;
    if(masterDelta < 0.0 && state.master_target_risk > 0.0)
       ddProgress = Slave_ClampDouble((-masterDelta) / state.master_target_risk, 0.0, 1.0);
@@ -2213,70 +2432,68 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
          ddProgress = trailProg;
    }
 
-   // 2. When Master is flat or positive (masterDelta >= 0), cap positive nudge at +2%
-   //    so Slave NEVER over-sizes into Master winning streaks.
-   //    When Master is in drawdown (masterDelta < 0), smoothly blend toward remaining-to-target
-   //    convergence slope so both accounts reach their targets together, strictly within +/- maxDrift.
-   double lagFraction = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
-   double propNudge = lagFraction * 0.35;
-   double convNudge = 0.0;
-   if(ddProgress > 0.05 && state.master_target_risk > 0.0 && baseRatio > 0.0)
+   double effectiveRatio = baseRatio;
+   double nudge = 0.0;
+   if(masterDelta >= 0.0)
    {
+      // Flat or net profitable Master: pure 1:N minimax parity (no unconditional friction inflation!)
+      double lagFrac = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
+      double combMult = Slave_ClampDouble(1.0 + lagFrac * 0.40, 1.0 - userMaxAdj, 1.0 + MathMin(userMaxAdj, 0.03));
+      effectiveRatio = baseRatio * combMult;
+      nudge = combMult - 1.0;
+   }
+   else
+   {
+      // Master in drawdown: smoothly blend toward remaining-to-target slope + closed-SL bilateral friction
       double remMasterRisk = MathMax(0.20 * state.master_target_risk, state.master_target_risk + masterDelta);
       if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_current_equity > state.master_stop_floor_eq)
-         remMasterRisk = MathMax(0.20 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq);
+         remMasterRisk = MathMin(remMasterRisk, MathMax(0.20 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq));
       double remSlaveGain = MathMax(0.0, state.slave_target_gain - slaveDelta);
-      double reqRatio = remSlaveGain / remMasterRisk;
-      convNudge = ((reqRatio / baseRatio) - 1.0) * ddProgress;
+      double reqRatio = (remMasterRisk > 0.0) ? (remSlaveGain / remMasterRisk) : baseRatio;
+
+      double masterGrossPerLot = (sig.lots > 0.0) ? (sig.risk_money / sig.lots) : exactGrossPerLot;
+      double fullSlFric = 1.0;
+      if(exactGrossPerLot > 0.0 && masterGrossPerLot > 0.0)
+      {
+         double slNetDenom = MathMax(0.75 * exactGrossPerLot, exactGrossPerLot - (2.0 * spreadCostPerLot) - estComm);
+         fullSlFric = Slave_ClampDouble(((masterGrossPerLot + estComm) / masterGrossPerLot) * (exactGrossPerLot / slNetDenom), 1.0, 1.24);
+      }
+
+      double ratioMult = 1.0 + ((reqRatio / baseRatio) - 1.0) * Slave_ClampDouble(0.50 + 0.50 * ddProgress, 0.0, 1.0);
+      double fricBlend = 1.0 + (fullSlFric - 1.0) * ddProgress;
+      double dynUpCap  = MathMax(userMaxAdj, 0.04 + 0.20 * ddProgress);
+      double combMult  = Slave_ClampDouble(ratioMult * fricBlend, 1.0 - userMaxAdj, 1.0 + dynUpCap);
+      effectiveRatio = baseRatio * combMult;
+      nudge = combMult - 1.0;
    }
-   double rawNudge = (masterDelta < 0.0) ? (0.5 * propNudge + 0.5 * convNudge) : propNudge;
-   double upperCap = (masterDelta >= 0.0) ? MathMin(maxDrift, 0.02) : maxDrift;
-   double nudge = Slave_ClampDouble(rawNudge, -maxDrift, upperCap);
-   double effectiveRatio = baseRatio * (1.0 + nudge);
-
-   double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
-   if(point <= 0.0) point = 0.00001;
-   double tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE);
-   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_LOSS);
-   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_VALUE_PROFIT);
-   double tickSize = SymbolInfoDouble(mySym, SYMBOL_TRADE_TICK_SIZE);
-   if(tickSize <= 0.0) tickSize = point;
-
-   double slaveDollarPerUnit = (tickSize > 0.0 && tickVal > 0.0) ? (tickVal / tickSize) : 0.0;
-   long liveSpreadPoints = SymbolInfoInteger(mySym, SYMBOL_SPREAD);
-   double spreadCostPerLot = (liveSpreadPoints * point) * slaveDollarPerUnit;
-   double frictionPerLot = spreadCostPerLot + MathMax(0.0, Slave_InpEstCommCost);
-
-   double actualPhysicalDist = (sig.sl_dist_points > 0.0) ? (sig.sl_dist_points * point) : 0.0;
-   double grossPerLot = (actualPhysicalDist > 0.0 && slaveDollarPerUnit > 0.0) ? (actualPhysicalDist * slaveDollarPerUnit) : 0.0;
 
    double rawLots = 0.0;
    double desiredTradeCash = sig.risk_money * effectiveRatio;
-   if(Slave_InpUseExposureParity && sig.lots > 0.0 && slaveDollarPerUnit > 0.0)
+   if(Slave_InpUseExposureParity && sig.lots > 0.0)
    {
-      // Pure dollar-per-point exposure parity across Normal, Grid, Zone, Stack, and Trailing modes.
-      double masterDollarPerUnit = sig.master_dollar_per_unit;
-      if(masterDollarPerUnit <= 0.0 && sig.risk_money > 0.0 && actualPhysicalDist > 0.0)
-         masterDollarPerUnit = sig.risk_money / (sig.lots * actualPhysicalDist);
-      if(masterDollarPerUnit <= 0.0)
-         masterDollarPerUnit = slaveDollarPerUnit;
-
-      double fricFactor = 1.0;
-      if(grossPerLot > 0.0)
+      if(exactGrossPerLot > 0.0 && sig.risk_money > 0.0)
       {
-         double estComm = MathMax(0.0, Slave_InpEstCommCost);
-         double masterLossPerDollar = grossPerLot + 0.5 * estComm;
-         double slaveGainPerDollar  = MathMax(0.80 * grossPerLot, grossPerLot - spreadCostPerLot - 0.5 * estComm);
-         fricFactor = Slave_ClampDouble(masterLossPerDollar / slaveGainPerDollar, 1.0, 1.05);
+         // Exact OrderCalcProfit-to-OrderCalcProfit exposure parity across all quote currencies and exit prices
+         rawLots = desiredTradeCash / exactGrossPerLot;
       }
-      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit) * fricFactor;
+      else if(slaveDollarPerUnit > 0.0)
+      {
+         double masterDollarPerUnit = sig.master_dollar_per_unit;
+         if(masterDollarPerUnit <= 0.0 && sig.risk_money > 0.0 && actualPhysicalDist > 0.0)
+            masterDollarPerUnit = sig.risk_money / (sig.lots * actualPhysicalDist);
+         if(masterDollarPerUnit <= 0.0)
+            masterDollarPerUnit = slaveDollarPerUnit;
+         rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit);
+      }
+      else
+         return -1.0;
    }
    else
    {
       // Legacy risk-money sizing with fixed friction sign, bounded to prevent tight-SL blowup.
-      if(grossPerLot > 0.0)
+      if(exactGrossPerLot > 0.0)
       {
-         double netGainPerLot = MathMax(0.85 * grossPerLot, grossPerLot - frictionPerLot);
+         double netGainPerLot = MathMax(0.85 * exactGrossPerLot, exactGrossPerLot - frictionPerLot);
          rawLots = desiredTradeCash / netGainPerLot;
       }
       else
@@ -2308,7 +2525,6 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
       return -1.0;
    }
 
-   double entryPrice = (slaveType == ORDER_TYPE_BUY) ? SymbolInfoDouble(mySym, SYMBOL_ASK) : SymbolInfoDouble(mySym, SYMBOL_BID);
    double fittedLots = Slave_FitLotsToMargin(mySym, slaveType, totalLots, minVolume, maxVolume, step, entryPrice);
    if(fittedLots < minVolume)
    {
@@ -2954,6 +3170,7 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          if(Slave_OpenLinkedHedgeTrades(mySym, slaveType, myLots, sig.master_sl_price, sig.master_tp_price, finalCmt, sig.ticket))
             g_SlaveLastProcessedMasterTicket = sig.ticket;
       }
+      Slave_RefreshPanelNow();
    }
    else if(sig.action == 2)
    {
@@ -2969,10 +3186,12 @@ void Slave_ProcessSignal(HedgeSignal &sig)
                Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
             if(!Slave_HasFeedbackState(sig.ticket))
                Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
+            Slave_RefreshPanelNow();
             return;
          }
       }
       Slave_CloseLinkedSlaveTradesByMaster(sig.ticket, MBP_FEEDBACK_ACTION_ACK, MBP_CLOSE_REASON_MASTER_CLOSE);
+      Slave_RefreshPanelNow();
    }
    else if(sig.action == 3)
    {
