@@ -1935,6 +1935,9 @@ bool ConfirmBridgeForDirectTrade(int symbolIndex,
       return false;
      }
    prop.risk_money = riskMoney;
+   prop.master_dollar_per_unit = MBP_ComputeDollarPerPriceUnit(execSymbol);
+   prop.master_sl_price = (sl > 0.0 ? sl : 0.0);
+   prop.master_tp_price = (tp > 0.0 ? tp : 0.0);
 
    ArrayInitialize(prop.symbol, 0);
    StringToCharArray(execSymbol, prop.symbol, 0, ArraySize(prop.symbol));
@@ -2207,12 +2210,18 @@ void OpenStackTrade(int symbolIndex)
    double stackBid = SymbolInfoDouble(execSymbol, SYMBOL_BID);
    double liveSpreadPrice = MathMax(SymbolInfoDouble(execSymbol, SYMBOL_POINT), stackAsk - stackBid);
    double stackSlDist = MathAbs(price - masterSL);
-   double minSafeSlMult = IsBridgeRuntimeEnabled() ? 4.0 : 2.5;
-   if(masterSL > 0.0 && liveSpreadPrice > 0.0 && stackSlDist < (minSafeSlMult * liveSpreadPrice))
+   double minSafeSlDist = 2.5 * liveSpreadPrice;
+   if(IsBridgeRuntimeEnabled())
+   {
+      double dpu = MBP_ComputeDollarPerPriceUnit(execSymbol);
+      double estCommDist = (dpu > 0.0) ? (8.0 / dpu) : 0.0;
+      minSafeSlDist = MathMax(4.0 * liveSpreadPrice, 2.5 * (liveSpreadPrice + estCommDist));
+   }
+   if(masterSL > 0.0 && stackSlDist < minSafeSlDist)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-         PrintFormat("%s stack skipped: SL distance (%.5f) < %.1fx live spread (%.5f); avoids instant whipsaw.",
-                     execSymbol, stackSlDist, minSafeSlMult, liveSpreadPrice);
+         PrintFormat("%s stack skipped: SL distance (%.5f) < min safe friction distance (%.5f, spread=%.5f); avoids whipsaw sync burn.",
+                     execSymbol, stackSlDist, minSafeSlDist, liveSpreadPrice);
       return;
    }
 
@@ -2460,6 +2469,23 @@ void OpenGridStackTrade(int symbolIndex)
         {
          if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(execSymbol," Basket B#",SymbolData[symbolIndex].BasketId," Stack Aborted: Price is through the basket SL.");
          return;
+        }
+      if(IsBridgeRuntimeEnabled())
+        {
+         double stackAsk = SymbolInfoDouble(execSymbol, SYMBOL_ASK);
+         double stackBid = SymbolInfoDouble(execSymbol, SYMBOL_BID);
+         double liveSpreadPrice = MathMax(SymbolInfoDouble(execSymbol, SYMBOL_POINT), stackAsk - stackBid);
+         double stackSlDist = MathAbs(price - basketSL);
+         double dpu = MBP_ComputeDollarPerPriceUnit(execSymbol);
+         double estCommDist = (dpu > 0.0) ? (8.0 / dpu) : 0.0;
+         double minSafeSlDist = MathMax(4.0 * liveSpreadPrice, 2.5 * (liveSpreadPrice + estCommDist));
+         if(stackSlDist < minSafeSlDist)
+           {
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               PrintFormat("%s grid stack skipped: SL distance (%.5f) < min safe friction distance (%.5f, spread=%.5f); avoids whipsaw sync burn.",
+                           execSymbol, stackSlDist, minSafeSlDist, liveSpreadPrice);
+            return;
+           }
         }
      }
 
@@ -2949,6 +2975,9 @@ void ReconcileNormalTrade(int symbolIndex)
       SymbolData[symbolIndex].MasterSL = 0;
       SymbolData[symbolIndex].MasterEntry = 0;
       SymbolData[symbolIndex].MasterHasValidSL = false;
+      SymbolData[symbolIndex].StackMultiplier = 1.0;
+      SymbolData[symbolIndex].LastUsedStackRawLot = 0.0;
+      SymbolData[symbolIndex].RawNextStackLot = 0.0;
    }
 }
 

@@ -1290,7 +1290,19 @@ void ManageManualSystem()
 
 void DestroyDashboard()
 {
+   IsDragging = false;
+   G_DashboardDragArmed = false;
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   Comment("");
+
    ObjectsDeleteAll(0, "WK_");
+   ObjectsDeleteAll(0, "Dash_");
+   ObjectsDeleteAll(0, "Btn_");
+   ObjectsDeleteAll(0, "Header_");
+   ObjectsDeleteAll(0, "Row_");
+   ObjectsDeleteAll(0, DASH_SETTINGS_PREFIX);
+   ObjectsDeleteAll(0, "HedgeSlave_");
+   ObjectsDeleteAll(0, "HedgeMaster_");
    ObjectDelete(0, "Dash_BG");
    ObjectDelete(0, "Dash_RobotPic");
    ObjectDelete(0, "Dash_Title");
@@ -1315,7 +1327,6 @@ void DestroyDashboard()
    ObjectDelete(0, "Btn_Settings_Mode_Select");
    ObjectDelete(0, "Btn_Settings_Mode_OK");
    ObjectDelete(0, "Btn_Settings_GovMode");
-   ObjectsDeleteAll(0, DASH_SETTINGS_PREFIX);
    ObjectDelete(0, DASH_HEARTBEAT_DOT);
    ObjectDelete(0, DASH_HEARTBEAT_TEXT);
    
@@ -1325,7 +1336,8 @@ void DestroyDashboard()
    ObjectDelete(0, "Header_Crit");
    ObjectDelete(0, "Header_Stat");
 
-   for(int i = 0; i < 50; i++) 
+   int maxRows = MathMax(50, ArraySize(SymbolData) + 8);
+   for(int i = 0; i < maxRows; i++) 
    {
       ObjectDelete(0, "Row_Sym_" + IntegerToString(i));
       ObjectDelete(0, "Row_PL_" + IntegerToString(i));
@@ -1335,6 +1347,7 @@ void DestroyDashboard()
    }
    
    DestroyManualElements();
+   ChartRedraw(0);
 }
 
 struct SDashRowCache

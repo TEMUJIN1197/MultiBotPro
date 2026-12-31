@@ -2689,7 +2689,10 @@ void ForceDeleteAllBotObjects()
       "Grid_NextLevel_",                 // Grid Lines
       "OR_High_", "OR_Low_",             // OR Lines
       "NewsLine_", "NewsPaint_", "NewsIcon_", // News
-      "MAN_", "BTN_",                    // GUI Panel & Buttons
+      "MAN_", "BTN_", "Btn_",            // GUI Panel & Buttons
+      "Dash_", "Header_", "Row_", "WK_", // Master Dashboard Elements
+      "Set2_", "Trd_", "Mod_",           // Settings / Trade / Modify Panels
+      "HedgeSlave_", "HedgeMaster_",     // Hedge Bridge Panels
       "MP_",                             // Modification Lines (SL/TP Draggers)
       "SignalArrow", "Arrow", "Signal_", // Signal Arrows
       "Debt_",                           // Visual Debt debugs
@@ -2714,7 +2717,9 @@ void ForceDeleteAllBotObjects()
       }
    }
    
-   // 3. Force strict redraw to clear "ghost" pixels
+   // 3. Restore scroll lock, clear comment, and force strict redraw to clear "ghost" pixels
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   Comment("");
    ChartRedraw(0);
 }
 

@@ -1050,12 +1050,31 @@ bool V3_WriteStateRow(const string sqlitePath, const string tableName, const str
    if(db == INVALID_HANDLE)
       return false;
 
+   string escCh = V3_SqlEscape(channel);
    bool ok = V3_DatabaseExecuteWithRetry(db,
                              StringFormat("INSERT INTO %s(channel, payload_json, created_at) VALUES('%s','%s','%s')",
                                           tableName,
-                                          V3_SqlEscape(channel),
+                                          escCh,
                                           V3_SqlEscape(payloadJson),
                                           V3_NowIso()));
+   if(ok)
+   {
+      V3_DatabaseExecuteWithRetry(db,
+         StringFormat("DELETE FROM %s WHERE channel='%s' AND id < (SELECT MAX(id) FROM %s WHERE channel='%s')",
+                      tableName, escCh, tableName, escCh));
+      static uint s_v3PruneTick = 0;
+      s_v3PruneTick++;
+      if((s_v3PruneTick % 250) == 0)
+      {
+         string qTables[4] = {"signals", "proposals", "replies", "feedback"};
+         for(int qt = 0; qt < 4; qt++)
+         {
+            V3_DatabaseExecuteWithRetry(db,
+               StringFormat("DELETE FROM %s WHERE channel='%s' AND processed=1 AND id NOT IN (SELECT id FROM %s WHERE channel='%s' ORDER BY id DESC LIMIT 64)",
+                            qTables[qt], escCh, qTables[qt], escCh));
+         }
+      }
+   }
 
    V3_ReleaseDatabase(db);
    return ok;
@@ -1841,7 +1860,16 @@ bool CreatePanel(string name, bool isMaster)
    }
    
    void Run() { MovePanel(m_x, m_y); }
-   void Destroy() { ObjectsDeleteAll(0, m_prefix); }
+   void Destroy()
+   {
+      m_dragging = false;
+      string p = (StringLen(m_prefix) > 0) ? m_prefix : "HedgeSlave_";
+      ObjectsDeleteAll(0, p);
+      if(p != "HedgeSlave_")
+         ObjectsDeleteAll(0, "HedgeSlave_");
+      ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+      ChartRedraw(0);
+   }
 
 private:
    // --- INTERNAL HELPERS ---

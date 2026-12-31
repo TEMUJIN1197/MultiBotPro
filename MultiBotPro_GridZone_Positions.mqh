@@ -1160,6 +1160,14 @@ bool ResolveEffectiveBridgeRisk(const int symbolIndex,
                                          liveSpread / point, stopDist / point, (liveSpread / stopDist) * 100.0);
          return false;
       }
+      double dpu = MBP_ComputeDollarPerPriceUnit(execSymbol);
+      double estCommDist = (dpu > 0.0) ? (8.0 / dpu) : 0.0;
+      if(stopDist > 0.0 && ((liveSpread + estCommDist) / stopDist) > 0.35)
+      {
+         outFailureReason = StringFormat("friction too high vs SL (spread+comm=%.1f pts, sl=%.1f pts, %.1f%% > 35%%)",
+                                         (liveSpread + estCommDist) / point, stopDist / point, ((liveSpread + estCommDist) / stopDist) * 100.0);
+         return false;
+      }
    }
 
    outStopPrice = stopPrice;
@@ -2037,8 +2045,11 @@ void OpenTrade(int symbolIndex, ENUM_ORDER_TYPE orderType, double overrideLot = 
       lotPerTrade = totalLotSize / numTrades;
       // Re-normalize the chunk size
       lotPerTrade = NormalizeDouble(lotPerTrade / lotStep, 0) * lotStep;
+      if(lotPerTrade > effectiveMax)
+         lotPerTrade = NormalizeDouble(MathFloor(effectiveMax / lotStep) * lotStep, 8);
       if(lotPerTrade < minLot)
          lotPerTrade = minLot;
+      totalLotSize = NormalizeDouble(lotPerTrade * numTrades, 8);
      }
 
    // =========================================================
@@ -2702,7 +2713,10 @@ void UpdatePositionTracking(int symbolIndex)
          SymbolData[symbolIndex].MasterHasValidSL = false;
       }
 
-      SymbolData[symbolIndex].StackMultiplier = StackInitial;
+      SymbolData[symbolIndex].StackMultiplier = 1.0;
+      SymbolData[symbolIndex].LastUsedStackRawLot = 0.0;
+      SymbolData[symbolIndex].RawNextStackLot = 0.0;
+      SymbolData[symbolIndex].LastStackEntryPrice = 0.0;
       SymbolData[symbolIndex].StackUpdates = 0;
       SymbolData[symbolIndex].TrailUpdateCount = 0;
       SymbolData[symbolIndex].LastSLPrice = 0;

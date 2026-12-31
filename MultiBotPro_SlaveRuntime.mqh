@@ -483,9 +483,9 @@ int Slave_OnInit()
    Slave_LoadMap();
    Slave_LoadNetLegs();
 
-   if(!Slave_InpMirrorBrokerSLTP)
+   if(!Slave_InpCopyStopsToBroker)
    {
-      // Honor disabled SL/TP mirroring immediately by clearing any leftover stops from prior versions.
+      // Honor disabled SL/TP copying immediately by clearing any leftover stops from prior versions.
       for(int i = PositionsTotal() - 1; i >= 0; i--)
       {
          ulong tkt = PositionGetTicket(i);
@@ -524,11 +524,19 @@ int Slave_OnInit()
 //+------------------------------------------------------------------+
 void Slave_OnDeinit(const int reason)
 {
-   Slave_SaveMap();
    g_SlaveInitialized = false;
-   g_SlavePanel.Destroy();
-   V3_CloseCachedDatabase();
    EventKillTimer();
+   g_SlavePanel.Destroy();
+   ObjectsDeleteAll(0, "HedgeSlave_");
+   DestroyDashboard();
+   DestroyManualPanel();
+   ForceDeleteAllBotObjects();
+   Comment("");
+   ChartRedraw(0);
+
+   Slave_SaveMap();
+   V3_CloseCachedDatabase();
+   ChartRedraw(0);
 }
 
 //+------------------------------------------------------------------+
@@ -1190,7 +1198,7 @@ void Slave_ComputeMirrorSLTP(const string mySym, const ENUM_ORDER_TYPE slaveType
 {
    outSlaveSl = 0.0;
    outSlaveTp = 0.0;
-   if(!Slave_InpMirrorBrokerSLTP || mySym == "")
+   if(!Slave_InpCopyStopsToBroker || mySym == "")
       return;
    if(masterSlPrice <= 0.0 && masterTpPrice <= 0.0)
       return;
@@ -2184,15 +2192,46 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(g_SlaveTargetStopHit || (state.slave_target_gain > 0.0 && slaveDelta >= state.slave_target_gain))
       return -1.0;
 
-   // Pure Sync-Error Proportional Control (both RISK_STATIC and RISK_TRAILING):
+   // Drawdown-Gated Target Convergence + Bounded Sync-Error Control (both RISK_STATIC and RISK_TRAILING):
    // Ideal Slave PnL for 100% Sync Health is (-baseRatio * masterDelta).
    // syncLag > 0 means Slave lags behind ideal mirror; syncLag < 0 means Slave overshot.
-   // Strictly bounded to +/- Slave_InpMaxRatioDriftPct (never compounded with friction/trailing overrides).
    double idealSlavePnL = -baseRatio * masterDelta;
    double syncLag = idealSlavePnL - slaveDelta;
-   double maxDrift = Slave_ClampDouble(Slave_InpMaxRatioDriftPct / 100.0, 0.0, 0.20);
+   double maxDrift = Slave_ClampDouble(Slave_InpMaxSyncAdjustPct / 100.0, 0.0, 0.12);
+
+   // 1. Compute Master drawdown progress toward stop-out [0..1] (supports Static & Trailing modes)
+   double ddProgress = 0.0;
+   if(masterDelta < 0.0 && state.master_target_risk > 0.0)
+      ddProgress = Slave_ClampDouble((-masterDelta) / state.master_target_risk, 0.0, 1.0);
+   if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 &&
+      state.master_current_equity > state.master_stop_floor_eq &&
+      state.master_target_risk > 0.0 && masterDelta < 0.0)
+   {
+      double remTrail = state.master_current_equity - state.master_stop_floor_eq;
+      double trailProg = Slave_ClampDouble(1.0 - (remTrail / state.master_target_risk), 0.0, 1.0);
+      if(trailProg > ddProgress)
+         ddProgress = trailProg;
+   }
+
+   // 2. When Master is flat or positive (masterDelta >= 0), cap positive nudge at +2%
+   //    so Slave NEVER over-sizes into Master winning streaks.
+   //    When Master is in drawdown (masterDelta < 0), smoothly blend toward remaining-to-target
+   //    convergence slope so both accounts reach their targets together, strictly within +/- maxDrift.
    double lagFraction = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
-   double nudge = Slave_ClampDouble(lagFraction * 0.50, -maxDrift, maxDrift);
+   double propNudge = lagFraction * 0.35;
+   double convNudge = 0.0;
+   if(ddProgress > 0.05 && state.master_target_risk > 0.0 && baseRatio > 0.0)
+   {
+      double remMasterRisk = MathMax(0.20 * state.master_target_risk, state.master_target_risk + masterDelta);
+      if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_current_equity > state.master_stop_floor_eq)
+         remMasterRisk = MathMax(0.20 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq);
+      double remSlaveGain = MathMax(0.0, state.slave_target_gain - slaveDelta);
+      double reqRatio = remSlaveGain / remMasterRisk;
+      convNudge = ((reqRatio / baseRatio) - 1.0) * ddProgress;
+   }
+   double rawNudge = (masterDelta < 0.0) ? (0.5 * propNudge + 0.5 * convNudge) : propNudge;
+   double upperCap = (masterDelta >= 0.0) ? MathMin(maxDrift, 0.02) : maxDrift;
+   double nudge = Slave_ClampDouble(rawNudge, -maxDrift, upperCap);
    double effectiveRatio = baseRatio * (1.0 + nudge);
 
    double point = SymbolInfoDouble(mySym, SYMBOL_POINT);
@@ -2222,7 +2261,15 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
       if(masterDollarPerUnit <= 0.0)
          masterDollarPerUnit = slaveDollarPerUnit;
 
-      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit);
+      double fricFactor = 1.0;
+      if(grossPerLot > 0.0)
+      {
+         double estComm = MathMax(0.0, Slave_InpEstCommCost);
+         double masterLossPerDollar = grossPerLot + 0.5 * estComm;
+         double slaveGainPerDollar  = MathMax(0.80 * grossPerLot, grossPerLot - spreadCostPerLot - 0.5 * estComm);
+         fricFactor = Slave_ClampDouble(masterLossPerDollar / slaveGainPerDollar, 1.0, 1.05);
+      }
+      rawLots = sig.lots * effectiveRatio * (masterDollarPerUnit / slaveDollarPerUnit) * fricFactor;
    }
    else
    {
@@ -2350,7 +2397,7 @@ bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalL
          break;
 
       ulong slaveTicket = 0;
-      if(!Slave_OpenTrade(sym, type, chunk, masterSlPrice, masterTpPrice, comment, masterTicket, slaveTicket, true))
+      if(!Slave_OpenTrade(sym, type, chunk, masterSlPrice, masterTpPrice, comment, masterTicket, slaveTicket, Slave_InpCopyStopsToBroker))
       {
          if(ArraySize(openedTickets) == 0)
          {
@@ -2464,14 +2511,41 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
    double tol = step * 0.5;
    bool openOk = true;
 
-   // Reduce excess volume on the same side (handling sub-minVolume dust cleanly)
+   // Reduce excess volume on the same side (prefer exact linked master ticket / exact volume match first)
    if(diff < -tol)
    {
       double toClose = Slave_NormalizeVolumeDown(MathAbs(diff), minVolume, step);
       int posCount = wantBuy ? ArraySize(buyTickets) : ArraySize(sellTickets);
+
+      // Pass 1: Close exact matching linked-master ticket(s) or exact volume match before partial-closing larger tickets
       for(int i = 0; i < posCount && toClose >= minVolume; i++)
       {
          ulong tkt = wantBuy ? buyTickets[i] : sellTickets[i];
+         if(tkt == 0) continue;
+         double vol = wantBuy ? buyVols[i] : sellVols[i];
+         bool exactMasterMatch = (triggerMasterTicket > 0 && Slave_GetLinkedMaster(tkt) == triggerMasterTicket && vol <= toClose + tol);
+         bool exactVolMatch = (MathAbs(vol - toClose) <= tol);
+         if(!exactMasterMatch && !exactVolMatch) continue;
+         if(!PositionSelectByTicket(tkt))
+         {
+            if(wantBuy) buyTickets[i] = 0; else sellTickets[i] = 0;
+            continue;
+         }
+         if(Trade.PositionClose(tkt))
+         {
+            Slave_RemoveLink(tkt);
+            toClose = MathMax(0.0, toClose - vol);
+            if(wantBuy) buyTickets[i] = 0; else sellTickets[i] = 0;
+         }
+         else
+            closeOk = false;
+      }
+
+      // Pass 2: General reduction / partial-close fallback on remaining open tickets
+      for(int i = 0; i < posCount && toClose >= minVolume; i++)
+      {
+         ulong tkt = wantBuy ? buyTickets[i] : sellTickets[i];
+         if(tkt == 0) continue;
          double vol = wantBuy ? buyVols[i] : sellVols[i];
          if(!PositionSelectByTicket(tkt)) continue;
          if(vol <= toClose + tol)
@@ -2497,7 +2571,7 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
                   if(reopenVol >= minVolume)
                   {
                      ulong newTkt = 0;
-                     openOk = Slave_OpenTrade(mySym, targetSide, reopenVol, singleSl, singleTp, comment, triggerMasterTicket, newTkt, (legCount == 1));
+                     openOk = Slave_OpenTrade(mySym, targetSide, reopenVol, singleSl, singleTp, comment, triggerMasterTicket, newTkt, (Slave_InpCopyStopsToBroker && legCount == 1));
                   }
                   toClose = 0.0;
                }
@@ -2528,7 +2602,7 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
          chunk = Slave_NormalizeVolumeDown(chunk, minVolume, step);
          if(chunk < minVolume) break;
          ulong newTkt = 0;
-         if(!Slave_OpenTrade(mySym, targetSide, chunk, singleSl, singleTp, comment, (legCount == 1 ? triggerMasterTicket : 0), newTkt, (legCount == 1)))
+         if(!Slave_OpenTrade(mySym, targetSide, chunk, singleSl, singleTp, comment, triggerMasterTicket, newTkt, (Slave_InpCopyStopsToBroker && legCount == 1)))
          {
             openOk = false;
             break;
@@ -2537,7 +2611,7 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
       }
    }
 
-   // Sync Broker Mirror SL/TP: active ONLY when legCount == 1; clear when > 1 (merged net hedge).
+   // Sync Broker Mirror SL/TP: active ONLY when opted-in AND legCount == 1; clear otherwise.
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong tkt = PositionGetTicket(i);
@@ -2548,7 +2622,7 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
       double curSl = PositionGetDouble(POSITION_SL);
       double curTp = PositionGetDouble(POSITION_TP);
       double newSl = 0.0, newTp = 0.0;
-      if(legCount == 1)
+      if(Slave_InpCopyStopsToBroker && legCount == 1)
       {
          ENUM_ORDER_TYPE pType = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
          Slave_ComputeMirrorSLTP(mySym, pType, singleSl, singleTp, newSl, newTp);

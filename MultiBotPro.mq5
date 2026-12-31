@@ -1018,9 +1018,9 @@ input double Slave_InpTargetGain = 0.0; // Slave Target Gain ($, 0=Master Defaul
 input int    Slave_InpMaxConcurrentSymbols = 0; // Max Concurrent Slave Symbols (0 = No Cap)
 input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 1 Symbol Near Risk Limit
 input bool   Slave_InpUseExposureParity = true; // Size by Exact $/Point Exposure Parity (All Modes)
-input bool   Slave_InpMirrorBrokerSLTP = false; // Mirror Master Broker SL/TP onto Slave (Opt-In)
+input bool   Slave_InpCopyStopsToBroker = false; // Copy Master SL/TP to Slave Broker Orders (Opt-In; Off = Close With Master Only)
 input bool   Slave_InpUseNetExposureHedge = true; // Net-Exposure Hedging (Eliminates Zone/Grid Double Friction)
-input double Slave_InpMaxRatioDriftPct = 6.0; // Max Dynamic Sync Ratio Correction (+/- %)
+input double Slave_InpMaxSyncAdjustPct = 8.0; // Max Dynamic Sync Lot Adjustment (+/- %)
 
 
 // ============================================================================
@@ -8247,43 +8247,9 @@ void Master_OnDeinit(const int reason)
           ChartClose(workerChartId);
        }
 
-       // 4. Bounded verification wait loop (skip Sleep on REASON_CLOSE so terminal exits cleanly <200ms)
-       int closedCount = 0;
-       if(totalWorkers > 0 && reason != REASON_CLOSE)
-       {
-          bool retriedClose = false;
-          while(true)
-          {
-             int aliveCount = 0;
-             ulong elapsedMs = GetTickCount64() - deinitStartMs;
-             bool doRetry = (!retriedClose && elapsedMs >= 150);
-             for(int w = 0; w < totalWorkers; w++)
-             {
-                long workerChartId = workerCharts[w];
-                if(workerChartId <= 0 || workerChartId == myChartId)
-                   continue;
-                if(MBP_IsChartAlive(workerChartId))
-                {
-                   aliveCount++;
-                   if(doRetry)
-                   {
-                      ResetLastError();
-                      ChartClose(workerChartId);
-                   }
-                }
-             }
-             if(doRetry)
-                retriedClose = true;
-             closedCount = totalWorkers - aliveCount;
-             if(aliveCount == 0 || (GetTickCount64() - deinitStartMs) >= 300)
-                break;
-             Sleep(25);
-          }
-       }
-
        if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-          PrintFormat("%s Coordinator closed %d/%d worker chart(s) before completing deinit; leaving coordinator chart %I64d open.",
-                      EmojiBrain(), closedCount, totalWorkers, myChartId);
+          PrintFormat("%s Coordinator dispatched ChartClose to %d worker chart(s) before completing deinit; leaving coordinator chart %I64d open.",
+                      EmojiBrain(), totalWorkers, myChartId);
     }
 
     const bool closeWorkerChartOnDeinit =
@@ -8432,7 +8398,7 @@ void Master_OnDeinit(const int reason)
                                                : (chStartEq - deinitEffRisk);
 
             MBP_WriteMasterStateFileAtomic(dChannels[dc], deinitState);
-            if(InpV3_EnableSQLiteBridge && (GetTickCount64() - deinitStartMs) < 1200)
+            if(isHotReload && InpV3_EnableSQLiteBridge && (GetTickCount64() - deinitStartMs) < 500)
                V3_WriteMasterStateRow(InpV3_SQLitePath, dChannels[dc], deinitState);
          }
       }
@@ -8456,16 +8422,8 @@ void Master_OnDeinit(const int reason)
    V3_CloseCachedDatabase();
    ResetBridgePendingRequest();
 
-// 3. Destroy Dashboard (Panel, Labels, & Buttons)
-   DestroyDashboard();
-
-// Insert this:
-   DestroyManualPanel();
-
-   ForceDeleteAllBotObjects();
-    
-// Final safety redraw
-   ChartRedraw(0);
+// 3. Final sweep to guarantee both panels and all visuals are destroyed
+   MBP_ImmediateDestroyAllPanelsAndVisuals();
 
    if(closeWorkerChartOnDeinit && !IsParallelCoordinatorMode())
    {
@@ -11811,6 +11769,8 @@ void MBP_ReleaseRuntimeLeaseAndStopIfLast(const bool coordinatorDeinit)
 {
    string ownLease = MBP_InstanceLeaseFile();
    if(FileIsExist(ownLease, FILE_COMMON)) FileDelete(ownLease, FILE_COMMON);
+   if(IsSlaveModeSelected())
+      return;
    if(!coordinatorDeinit && MBP_HasOtherLiveInstanceLease())
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
@@ -11887,8 +11847,24 @@ string ComputeBackendToText(ENUM_COMPUTE_BACKEND backend)
    return "UNKNOWN";
 }
 
+void MBP_ImmediateDestroyAllPanelsAndVisuals()
+{
+   G_IS_DEINIT = true;
+   EventKillTimer();
+   g_SlavePanel.Destroy();
+   ObjectsDeleteAll(0, "HedgeSlave_");
+   DestroyDashboard();
+   DestroyManualPanel();
+   DestroyIndicatorOverlay();
+   ForceDeleteAllBotObjects();
+   Comment("");
+   ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   ChartRedraw(0);
+}
+
 void OnDeinit(const int reason)
 {
+   MBP_ImmediateDestroyAllPanelsAndVisuals();
    TouchLicenseReloadGrace((long)AccountInfoInteger(ACCOUNT_LOGIN), reason);
    bool coordinatorShutdown = IsParallelCoordinatorMode() &&
                               !MBP_ShouldMarkWorkerReloadingOnDeinit(reason);

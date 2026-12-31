@@ -261,9 +261,9 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
                   riskAmt = balance * (RiskPercent/100.0);
                  }
 
-               // 3. Calculate value of 1.0 Lot over this distance
-               // Formula: (PriceDistance / TickSize) * TickValue
-               double profitPerLot = (priceDist / tickSize) * tickVal;
+               // 3. Calculate value of 1.0 Lot over this distance using exact broker valuation
+               double exactOneLotRisk = ComputeBridgeRiskMoneyFromStop(execSymbol, orderType, entryPrice, stopLoss, 1.0);
+               double profitPerLot = (exactOneLotRisk > 0.000001) ? exactOneLotRisk : ((priceDist / tickSize) * tickVal);
 
                // 4. Calculate Final Lots
                // If 1 lot loses $10, and we want to risk $50, we need 5 lots.
@@ -290,10 +290,6 @@ double CalculateLotSize(int symbolIndex, double entryPrice, double stopLoss, ENU
          // Apply Dynamic Stake Multiplier (e.g. Martingale or Custom logic)
          if(UseDynamicStake)
             lotSize *= SymbolData[symbolIndex].CurrentStakeMultiplier;
-
-         // Apply Stack Multiplier (Only for Normal Mode)
-         if(StackMode)
-            lotSize *= SymbolData[symbolIndex].StackMultiplier;
         }
 
    // ==============================================================================
@@ -381,7 +377,7 @@ double CalculateAggressiveGridLot(int symbolIndex, ENUM_ORDER_TYPE type, double 
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == execSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             string c = PositionGetString(POSITION_COMMENT);
             if(InpEnableMultiBaskets && !IsPositionInBasket(symbolIndex, c))
@@ -511,6 +507,7 @@ double CalculateZoneRecoveryLot(int symbolIndex, ENUM_ORDER_TYPE nextType)
 
 // 2. PROJECT EQUITY OF EXISTING TRADES AT TARGET PRICE
    double projectedEquity = 0.0;
+   double maxPreviousLot  = 0.0;
 
    for(int i = 0; i < PositionsTotal(); i++)
      {
@@ -518,7 +515,7 @@ double CalculateZoneRecoveryLot(int symbolIndex, ENUM_ORDER_TYPE nextType)
       if(PositionSelectByTicket(ticket))
         {
          if(PositionGetString(POSITION_SYMBOL) == execSymbol &&
-            IsAppTrade(PositionGetInteger(POSITION_MAGIC)))
+            IsAnyBotTrade(PositionGetInteger(POSITION_MAGIC)))
            {
             // Only count Zone trades involved in the hedge
             string c = PositionGetString(POSITION_COMMENT);
@@ -527,6 +524,8 @@ double CalculateZoneRecoveryLot(int symbolIndex, ENUM_ORDER_TYPE nextType)
             if(StringFind(c, "Zone") >= 0)
               {
                double vol = PositionGetDouble(POSITION_VOLUME);
+               if(vol > maxPreviousLot)
+                  maxPreviousLot = vol;
                double entry = PositionGetDouble(POSITION_PRICE_OPEN);
                ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
 
@@ -563,6 +562,14 @@ double CalculateZoneRecoveryLot(int symbolIndex, ENUM_ORDER_TYPE nextType)
 // NewTradeProfit = GridTargetProfit - ProjectedEquity
 
    double requiredFromNewTrade = SymbolData[symbolIndex].GridTargetProfit - projectedEquity;
+   double minLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_STEP);
+   if(lotStep <= 0.0) lotStep = minLot;
+   if(lotStep <= 0.0) lotStep = 0.01;
+
+   if(requiredFromNewTrade <= 0.0)
+      return minLot;
 
 // Calculate profit of 1.0 Lot for the new trade traveling the full distance
 // Distance is from Entry (Current Price) to Target Price
@@ -573,26 +580,46 @@ double CalculateZoneRecoveryLot(int symbolIndex, ENUM_ORDER_TYPE nextType)
    else
       travelDistance = currentBid - targetPriceLevel; // Selling at Bid, Target is lower
 
-   if(travelDistance <= 0)
-      travelDistance = tickSize; // Safety calc
+   if(travelDistance <= 0.0)
+     {
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+         Print(execSymbol, " WARNING: CalculateZoneRecoveryLot aborted — travelDistance <= 0 (price already past target).");
+      return 0.0;
+     }
 
    double profitPerLot = (travelDistance / tickSize) * tickVal;
+   if(profitPerLot <= 0.00001)
+      return 0.0;
 
    double calculatedLot = requiredFromNewTrade / profitPerLot;
 
-// 4. NORMALIZE
-   double minLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MIN);
-   double maxLot = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_MAX);
-   double lotStep = SymbolInfoDouble(execSymbol, SYMBOL_VOLUME_STEP);
+   if(maxPreviousLot > 0.0)
+     {
+      double safetyCap = (MaxStakeMultiplier > 0.0) ? (maxPreviousLot * MaxStakeMultiplier) : (maxPreviousLot * lotCap);
+      if(safetyCap > 0.0 && calculatedLot > safetyCap)
+        {
+         if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+            Print(execSymbol, " WARNING: Zone Math requested ", calculatedLot, " lots. Capped at ", safetyCap, " (Safety Limit).");
+         calculatedLot = safetyCap;
+        }
+     }
 
+// 4. NORMALIZE
 // Check limits
    if(calculatedLot < minLot)
       calculatedLot = minLot;
+   if(calculatedLot > maxLot)
+      calculatedLot = maxLot;
    if(calculatedLot > MaxLotSizePerTrade)
       calculatedLot = MaxLotSizePerTrade; // Global Cap
 
 // Rounding
    calculatedLot = NormalizeDouble(calculatedLot / lotStep, 0) * lotStep;
+   double effectiveMaxCap = MathMin(maxLot, MaxLotSizePerTrade);
+   if(calculatedLot < minLot)
+      calculatedLot = minLot;
+   if(calculatedLot > effectiveMaxCap)
+      calculatedLot = NormalizeDouble(MathFloor(effectiveMaxCap / lotStep) * lotStep, 8);
 
    if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) Print(execSymbol, " Zone Math | TargetPrice: ", targetPriceLevel,
          " | Projected Equity: $", DoubleToString(projectedEquity, 2),
