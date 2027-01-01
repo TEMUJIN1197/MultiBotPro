@@ -25,6 +25,17 @@ string   g_SlaveStopReason        = "";
 ulong    g_SlaveLastProcessedMasterTicket = 0;
 bool     g_SlaveResetPendingAck   = false;
 ulong    g_SlaveResetPendingAtMs  = 0;
+bool     g_SlaveDeferredResetClick = false;
+ulong    g_SlaveDeferredResetLogMs = 0;
+
+struct SlaveSymbolCloseBackoff
+{
+   string symbol;
+   ulong  retryAfterMs;
+   ulong  lastWarnMs;
+   uint   lastRetcode;
+};
+SlaveSymbolCloseBackoff g_SlaveCloseBackoffs[];
 bool     g_SlaveMasterStateFresh  = false;
 ulong    g_SlaveMasterHeartbeatAgeSec = 0;
 string   g_SlaveSignalFileName    = "";
@@ -574,60 +585,82 @@ void Slave_OnTimer()
       Slave_CheckProposals();
 
    bool forceStateWrite = false;
+   ulong timerNowMs = GetTickCount64();
+   if(g_SlaveResetPendingAck && timerNowMs >= g_SlaveResetPendingAtMs && (timerNowMs - g_SlaveResetPendingAtMs) > 60000)
+   {
+      g_SlaveResetPendingAck = false;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         Print(EmojiWarning(), " Slave pending reset ack expired after 60s; resuming authoritative Master baseline sync.");
+   }
+
    if(g_SlavePanel.CheckResetRequest())
+      g_SlaveDeferredResetClick = true;
+
+   if(g_SlaveDeferredResetClick)
    {
       ulong nowMs = GetTickCount64();
-      if(g_SlaveLastResetClickMs == 0 || nowMs < g_SlaveLastResetClickMs || nowMs-g_SlaveLastResetClickMs >= 1500)
+      if(g_SlaveLastResetClickMs == 0 || nowMs < g_SlaveLastResetClickMs || nowMs - g_SlaveLastResetClickMs >= 1500)
       {
-         g_SlaveLastResetClickMs = nowMs;
-         string requestId = StringFormat("%I64d-%I64u-%I64d", (long)TimeGMT(), nowMs, ChartID());
-         bool sent = false;
-         if(Slave_IsSQLiteRuntimeEnabled())
-            sent = V3_InsertCounterResetRequest(Slave_InpV3_SQLitePath, ch, requestId);
-
-         // Common-files fallback is used only when the configured SQLite IPC
-         // path is unavailable. The master consumes and deletes this request.
-         if(!sent && Slave_InpV3_EnableFileFallback)
+         double curEq = AccountInfoDouble(ACCOUNT_EQUITY);
+         double curBal = AccountInfoDouble(ACCOUNT_BALANCE);
+         if(AccountInfoInteger(ACCOUNT_LOGIN) <= 0 || curEq <= 0.0)
          {
-            string resetFile = "HedgeCounterReset_" + ch + ".req";
-            int file = FileOpen(resetFile, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
-            if(file != INVALID_HANDLE)
+            if(g_SlaveDeferredResetLogMs == 0 || nowMs < g_SlaveDeferredResetLogMs || (nowMs - g_SlaveDeferredResetLogMs) >= 15000)
             {
-               FileWriteString(file, requestId);
-               FileFlush(file);
-               FileClose(file);
-               sent = true;
+               g_SlaveDeferredResetLogMs = nowMs;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+                  Print(EmojiWarning(), " Slave reset queued: waiting for account equity sync (> 0.0) before rebaselining.");
             }
          }
-
-         if(sent)
+         else
          {
-            double curEq = AccountInfoDouble(ACCOUNT_EQUITY);
-            double curBal = AccountInfoDouble(ACCOUNT_BALANCE);
-            if(curEq > 0.0)
+            g_SlaveDeferredResetClick = false;
+            g_SlaveLastResetClickMs = nowMs;
+            string requestId = StringFormat("%I64d-%I64u-%I64d", (long)TimeGMT(), nowMs, ChartID());
+            bool sent = false;
+            if(Slave_IsSQLiteRuntimeEnabled())
+               sent = V3_InsertCounterResetRequest(Slave_InpV3_SQLitePath, ch, requestId);
+
+            // Common-files fallback is used only when the configured SQLite IPC
+            // path is unavailable. The master consumes and deletes this request.
+            if(!sent && Slave_InpV3_EnableFileFallback)
+            {
+               string resetFile = "HedgeCounterReset_" + ch + ".req";
+               int file = FileOpen(resetFile, FILE_WRITE|FILE_TXT|FILE_COMMON|FILE_SHARE_READ|FILE_SHARE_WRITE);
+               if(file != INVALID_HANDLE)
+               {
+                  FileWriteString(file, requestId);
+                  FileFlush(file);
+                  FileClose(file);
+                  sent = true;
+               }
+            }
+
+            if(sent)
+            {
                g_SlaveStartEquity = curEq;
-            if(curBal > 0.0)
-               g_SlaveStartBalance = curBal;
-            if(g_SlaveHasCachedMasterState && g_SlaveCachedMasterState.master_current_equity > 0.0)
-            {
-               g_SlaveMasterBaseEquity = g_SlaveCachedMasterState.master_current_equity;
-               GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
+               g_SlaveStartBalance = (curBal > 0.0 ? curBal : curEq);
+               if(g_SlaveHasCachedMasterState && g_SlaveCachedMasterState.master_current_equity > 0.0)
+               {
+                  g_SlaveMasterBaseEquity = g_SlaveCachedMasterState.master_current_equity;
+                  GlobalVariableSet(Slave_AccountGVKey(ch, "SlaveMasterBaseEq"), g_SlaveMasterBaseEquity);
+               }
+               g_SlaveResetPendingAck = true;
+               g_SlaveResetPendingAtMs = nowMs;
+               g_SlaveHasPersistedResetId = true;
+               Slave_ResetAllLotCarries();
+               if(!Slave_HasOpenSlavePositionsOrOrders())
+                  Slave_ClearAllNetLegs();
+               Slave_ClearStopFlagsForReset();
+               Slave_SaveBaseline();
+               forceStateWrite = true;
+               if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
+                     " Slave reset request sent to Master [", ch, "] (request=", requestId,
+                     "). Master counters will rebaseline without closing trades or pausing trading.");
             }
-            g_SlaveResetPendingAck = true;
-            g_SlaveResetPendingAtMs = nowMs;
-            g_SlaveHasPersistedResetId = true;
-            Slave_ResetAllLotCarries();
-            if(!Slave_HasOpenSlavePositionsOrOrders())
-               Slave_ClearAllNetLegs();
-            Slave_ClearStopFlagsForReset();
-            Slave_SaveBaseline();
-            forceStateWrite = true;
-            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiReset(),
-                  " Slave reset request sent to Master [", ch, "] (request=", requestId,
-                  "). Master counters will rebaseline without closing trades or pausing trading.");
+            else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
+                  " Slave reset request could not reach Master [", ch, "]; counters were not reported as reset. Check shared SQLite/file IPC settings.");
          }
-         else if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) Print(EmojiWarning(),
-               " Slave reset request could not reach Master [", ch, "]; counters were not reported as reset. Check shared SQLite/file IPC settings.");
       }
    }
 
@@ -668,21 +701,22 @@ void Slave_OnTimer()
       }
       else
       {
-         g_SlaveResetPendingAck = false;
-         g_SlaveLocalResetID = state.reset_id;
          double curEq = AccountInfoDouble(ACCOUNT_EQUITY);
          double curBal = AccountInfoDouble(ACCOUNT_BALANCE);
-         if(curEq > 0.0)
+         if(AccountInfoInteger(ACCOUNT_LOGIN) > 0 && curEq > 0.0)
+         {
+            g_SlaveResetPendingAck = false;
+            g_SlaveLocalResetID = state.reset_id;
             g_SlaveStartEquity = curEq;
-         if(curBal > 0.0)
-            g_SlaveStartBalance = curBal;
-         Slave_SyncMasterBaseEquity(state, true);
-         Slave_ResetAllLotCarries();
-         if(!Slave_HasOpenSlavePositionsOrOrders())
-            Slave_ClearAllNetLegs();
-         Slave_ClearStopFlagsForReset();
-         Slave_SaveBaseline();
-         forceStateWrite = true;
+            g_SlaveStartBalance = (curBal > 0.0 ? curBal : curEq);
+            Slave_SyncMasterBaseEquity(state, true);
+            Slave_ResetAllLotCarries();
+            if(!Slave_HasOpenSlavePositionsOrOrders())
+               Slave_ClearAllNetLegs();
+            Slave_ClearStopFlagsForReset();
+            Slave_SaveBaseline();
+            forceStateWrite = true;
+         }
       }
    }
 
@@ -2638,6 +2672,77 @@ bool Slave_OpenLinkedHedgeTrades(string sym, ENUM_ORDER_TYPE type, double totalL
    return (executedLots > 0.0);
 }
 
+int Slave_FindCloseBackoffSlot(const string sym, const bool createIfMissing)
+{
+   for(int i = 0; i < ArraySize(g_SlaveCloseBackoffs); i++)
+   {
+      if(StringCompare(g_SlaveCloseBackoffs[i].symbol, sym, false) == 0)
+         return i;
+   }
+   if(!createIfMissing)
+      return -1;
+   int idx = ArraySize(g_SlaveCloseBackoffs);
+   ArrayResize(g_SlaveCloseBackoffs, idx + 1, 16);
+   g_SlaveCloseBackoffs[idx].symbol = sym;
+   g_SlaveCloseBackoffs[idx].retryAfterMs = 0;
+   g_SlaveCloseBackoffs[idx].lastWarnMs = 0;
+   g_SlaveCloseBackoffs[idx].lastRetcode = 0;
+   return idx;
+}
+
+bool Slave_IsMarketClosedRetcode(const uint ret)
+{
+   return (ret == TRADE_RETCODE_MARKET_CLOSED ||
+           ret == TRADE_RETCODE_TRADE_DISABLED ||
+           ret == TRADE_RETCODE_CONNECTION);
+}
+
+void Slave_RecordCloseAttempt(const string sym, const bool ok, const uint retcode)
+{
+   if(sym == "") return;
+   int slot = Slave_FindCloseBackoffSlot(sym, true);
+   if(slot < 0) return;
+   ulong nowMs = GetTickCount64();
+   if(ok)
+   {
+      g_SlaveCloseBackoffs[slot].retryAfterMs = 0;
+      g_SlaveCloseBackoffs[slot].lastRetcode = 0;
+      return;
+   }
+   bool isClosed = Slave_IsMarketClosedRetcode(retcode);
+   ulong backoffMs = isClosed ? 60000 : 2000;
+   g_SlaveCloseBackoffs[slot].retryAfterMs = nowMs + backoffMs;
+   g_SlaveCloseBackoffs[slot].lastRetcode = retcode;
+   if(isClosed &&
+      (g_SlaveCloseBackoffs[slot].lastWarnMs == 0 ||
+       nowMs < g_SlaveCloseBackoffs[slot].lastWarnMs ||
+       (nowMs - g_SlaveCloseBackoffs[slot].lastWarnMs) >= 300000))
+   {
+      g_SlaveCloseBackoffs[slot].lastWarnMs = nowMs;
+      if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+         PrintFormat(EmojiWarning() + " [SlaveClose] Market closed/disabled for %s (ret=%u); pausing close retries for 60s until market reopens.",
+                     sym, retcode);
+   }
+}
+
+bool Slave_IsSymbolCloseBackedOff(const string sym)
+{
+   if(sym == "") return false;
+   ulong nowMs = GetTickCount64();
+   long tradeMode = SymbolInfoInteger(sym, SYMBOL_TRADE_MODE);
+   if(tradeMode == SYMBOL_TRADE_MODE_DISABLED)
+   {
+      Slave_RecordCloseAttempt(sym, false, TRADE_RETCODE_TRADE_DISABLED);
+      return true;
+   }
+   int slot = Slave_FindCloseBackoffSlot(sym, false);
+   if(slot < 0) return false;
+   if(g_SlaveCloseBackoffs[slot].retryAfterMs > 0 &&
+      nowMs < g_SlaveCloseBackoffs[slot].retryAfterMs)
+      return true;
+   return false;
+}
+
 bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong triggerMasterTicket, const string comment)
 {
    if(mySym == "" || !SymbolSelect(mySym, true))
@@ -2695,30 +2800,51 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
 
    // Close opposite-side positions
    bool closeOk = true;
+   bool marketClosedAbort = false;
    if(wantBuy || desiredMag <= 0.0)
    {
       for(int s = 0; s < ArraySize(sellTickets); s++)
       {
-         if(Trade.PositionClose(sellTickets[s]))
+         bool cOk = Trade.PositionClose(sellTickets[s]);
+         uint cRet = Trade.ResultRetcode();
+         Slave_RecordCloseAttempt(mySym, cOk, cRet);
+         if(cOk)
             Slave_RemoveLink(sellTickets[s]);
          else
+         {
             closeOk = false;
+            if(Slave_IsMarketClosedRetcode(cRet))
+            {
+               marketClosedAbort = true;
+               break;
+            }
+         }
       }
       currentSell = 0.0;
    }
-   if(!wantBuy || desiredMag <= 0.0)
+   if(!marketClosedAbort && (!wantBuy || desiredMag <= 0.0))
    {
       for(int b = 0; b < ArraySize(buyTickets); b++)
       {
-         if(Trade.PositionClose(buyTickets[b]))
+         bool cOk = Trade.PositionClose(buyTickets[b]);
+         uint cRet = Trade.ResultRetcode();
+         Slave_RecordCloseAttempt(mySym, cOk, cRet);
+         if(cOk)
             Slave_RemoveLink(buyTickets[b]);
          else
+         {
             closeOk = false;
+            if(Slave_IsMarketClosedRetcode(cRet))
+            {
+               marketClosedAbort = true;
+               break;
+            }
+         }
       }
       currentBuy = 0.0;
    }
 
-   if(desiredMag <= 0.0)
+   if(marketClosedAbort || desiredMag <= 0.0)
       return closeOk;
 
    ENUM_ORDER_TYPE targetSide = wantBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
@@ -2747,18 +2873,28 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
             if(wantBuy) buyTickets[i] = 0; else sellTickets[i] = 0;
             continue;
          }
-         if(Trade.PositionClose(tkt))
+         bool cOk = Trade.PositionClose(tkt);
+         uint cRet = Trade.ResultRetcode();
+         Slave_RecordCloseAttempt(mySym, cOk, cRet);
+         if(cOk)
          {
             Slave_RemoveLink(tkt);
             toClose = MathMax(0.0, toClose - vol);
             if(wantBuy) buyTickets[i] = 0; else sellTickets[i] = 0;
          }
          else
+         {
             closeOk = false;
+            if(Slave_IsMarketClosedRetcode(cRet))
+            {
+               marketClosedAbort = true;
+               break;
+            }
+         }
       }
 
       // Pass 2: General reduction / partial-close fallback on remaining open tickets
-      for(int i = 0; i < posCount && toClose >= minVolume; i++)
+      for(int i = 0; i < posCount && toClose >= minVolume && !marketClosedAbort; i++)
       {
          ulong tkt = wantBuy ? buyTickets[i] : sellTickets[i];
          if(tkt == 0) continue;
@@ -2766,13 +2902,23 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
          if(!PositionSelectByTicket(tkt)) continue;
          if(vol <= toClose + tol)
          {
-            if(Trade.PositionClose(tkt))
+            bool cOk = Trade.PositionClose(tkt);
+            uint cRet = Trade.ResultRetcode();
+            Slave_RecordCloseAttempt(mySym, cOk, cRet);
+            if(cOk)
             {
                Slave_RemoveLink(tkt);
                toClose = MathMax(0.0, toClose - vol);
             }
             else
+            {
                closeOk = false;
+               if(Slave_IsMarketClosedRetcode(cRet))
+               {
+                  marketClosedAbort = true;
+                  break;
+               }
+            }
          }
          else
          {
@@ -2780,7 +2926,10 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
             if(rem < minVolume)
             {
                // Closing partial would leave sub-min dust: close full and reopen desired remainder.
-               if(Trade.PositionClose(tkt))
+               bool cOk = Trade.PositionClose(tkt);
+               uint cRet = Trade.ResultRetcode();
+               Slave_RecordCloseAttempt(mySym, cOk, cRet);
+               if(cOk)
                {
                   Slave_RemoveLink(tkt);
                   double reopenVol = Slave_NormalizeVolumeNearest(rem, minVolume, step);
@@ -2792,17 +2941,34 @@ bool Slave_ReconcileNetExposureForSymbol(const string mySym, const ulong trigger
                   toClose = 0.0;
                }
                else
+               {
                   closeOk = false;
+                  if(Slave_IsMarketClosedRetcode(cRet))
+                  {
+                     marketClosedAbort = true;
+                     break;
+                  }
+               }
             }
             else
             {
                double chunkClose = Slave_NormalizeVolumeDown(toClose, minVolume, step);
                if(chunkClose >= minVolume)
                {
-                  if(Trade.PositionClosePartial(tkt, chunkClose))
+                  bool cOk = Trade.PositionClosePartial(tkt, chunkClose);
+                  uint cRet = Trade.ResultRetcode();
+                  Slave_RecordCloseAttempt(mySym, cOk, cRet);
+                  if(cOk)
                      toClose = MathMax(0.0, toClose - chunkClose);
                   else
+                  {
                      closeOk = false;
+                     if(Slave_IsMarketClosedRetcode(cRet))
+                     {
+                        marketClosedAbort = true;
+                        break;
+                     }
+                  }
                }
             }
          }
@@ -2988,6 +3154,8 @@ void Slave_VerifyCloseAndNetIntegrity()
       bool oppositeExists = (liveBuy > tol && liveSell > tol);
       if(oppositeExists || MathAbs(liveSigned - desiredSigned) > tol)
       {
+         if(Slave_IsSymbolCloseBackedOff(sym))
+            continue;
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
             PrintFormat(EmojiShield() + " [NetIntegrity] Reconciling %s: live=%.2f (B=%.2f/S=%.2f) vs desired=%.2f (legs=%d)",
                         sym, liveSigned, liveBuy, liveSell, desiredSigned, legCount);
@@ -3004,7 +3172,13 @@ bool Slave_CloseTrackedPosition(ulong slaveTicket, ulong masterTicket, int feedb
    if(!PositionSelectByTicket(slaveTicket))
       return false;
 
-   if(!Trade.PositionClose(slaveTicket))
+   string posSym = PositionGetString(POSITION_SYMBOL);
+   if(Slave_IsSymbolCloseBackedOff(posSym))
+      return false;
+
+   bool closed = Trade.PositionClose(slaveTicket);
+   Slave_RecordCloseAttempt(posSym, closed, Trade.ResultRetcode());
+   if(!closed)
    {
       if(MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL)) PrintFormat(EmojiWarning() + " Slave close request failed: slave=%I64u master=%I64u err=%d",
                   slaveTicket, masterTicket, GetLastError());
@@ -3181,11 +3355,17 @@ void Slave_ProcessSignal(HedgeSignal &sig)
          {
             if(legSym == "") legSym = mySym;
             if(g_SlaveDeferNetReconcile)
+            {
                Slave_MarkDirtyNetSymbol(legSym);
+               if(!Slave_HasFeedbackState(sig.ticket))
+                  Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
+            }
             else
-               Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
-            if(!Slave_HasFeedbackState(sig.ticket))
-               Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
+            {
+               bool recOk = Slave_ReconcileNetExposureForSymbol(legSym, sig.ticket, "NetReconcile");
+               if(recOk && !Slave_HasFeedbackState(sig.ticket))
+                  Slave_SendFeedback(sig.ticket, MBP_FEEDBACK_ACTION_ACK, Slave_GetCloseReasonNote(MBP_CLOSE_REASON_MASTER_CLOSE));
+            }
             Slave_RefreshPanelNow();
             return;
          }
