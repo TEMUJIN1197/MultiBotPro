@@ -1048,7 +1048,7 @@ input bool   Slave_InpEnableLateStageSingleSymbolLock = false; // Lock Slave to 
 input bool   Slave_InpUseExposureParity = true; // Size by Exact $/Point Exposure Parity (All Modes)
 input bool   Slave_InpCopyStopsToBroker = false; // Copy Master SL/TP to Slave Broker Orders (Opt-In; Off = Close With Master Only)
 input bool   Slave_InpUseNetExposureHedge = true; // Net-Exposure Hedging (Eliminates Zone/Grid Double Friction)
-input double Slave_InpMaxSyncAdjustPct = 8.0; // Max Dynamic Sync Lot Adjustment (+/- %)
+input double Slave_InpMaxSyncAdjustPct = 20.0; // Max Dynamic Sync Lot Adjustment (+/- %)
 
 
 // ============================================================================

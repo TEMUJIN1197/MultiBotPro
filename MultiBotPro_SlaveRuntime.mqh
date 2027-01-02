@@ -2448,55 +2448,79 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
 
    double frictionPerLot = spreadCostPerLot + estComm;
 
-   // Minimax-Exact Ratio & Drawdown-Convergent Bilateral Friction Parity (Static & Trailing modes)
+   // Dual-Outcome Closed-Loop Lot Controller (tracks drift across both Master DD and Master Profit outcomes)
    double idealSlavePnL = -baseRatio * masterDelta;
-   double syncLag = idealSlavePnL - slaveDelta;
+   double syncDrift = slaveDelta - idealSlavePnL; // negative = Slave behind parity; positive = Slave ahead
+   double syncLag = -syncDrift;
    double userMaxAdj = Slave_ClampDouble(Slave_InpMaxSyncAdjustPct / 100.0, 0.02, 0.25);
 
-   double ddProgress = 0.0;
-   if(masterDelta < 0.0 && state.master_target_risk > 0.0)
-      ddProgress = Slave_ClampDouble((-masterDelta) / state.master_target_risk, 0.0, 1.0);
-   if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 &&
-      state.master_current_equity > state.master_stop_floor_eq &&
-      state.master_target_risk > 0.0 && masterDelta < 0.0)
+   double masterGrossPerLot = (sig.lots > 0.0) ? (sig.risk_money / sig.lots) : exactGrossPerLot;
+   double fullSlFric = 1.0;
+   if(exactGrossPerLot > 0.0 && masterGrossPerLot > 0.0)
    {
-      double remTrail = state.master_current_equity - state.master_stop_floor_eq;
-      double trailProg = Slave_ClampDouble(1.0 - (remTrail / state.master_target_risk), 0.0, 1.0);
-      if(trailProg > ddProgress)
-         ddProgress = trailProg;
+      double slNetDenom = MathMax(0.75 * exactGrossPerLot, exactGrossPerLot - (2.0 * spreadCostPerLot) - estComm);
+      fullSlFric = Slave_ClampDouble(((masterGrossPerLot + estComm) / masterGrossPerLot) * (exactGrossPerLot / slNetDenom), 1.0, 1.24);
    }
 
    double effectiveRatio = baseRatio;
    double nudge = 0.0;
-   if(masterDelta >= 0.0)
+   string outcomeTag = "DD";
+   if(masterDelta < 0.0)
    {
-      // Flat or net profitable Master: pure 1:N minimax parity (no unconditional friction inflation!)
-      double lagFrac = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
-      double combMult = Slave_ClampDouble(1.0 + lagFrac * 0.40, 1.0 - userMaxAdj, 1.0 + MathMin(userMaxAdj, 0.03));
-      effectiveRatio = baseRatio * combMult;
-      nudge = combMult - 1.0;
-   }
-   else
-   {
-      // Master in drawdown: smoothly blend toward remaining-to-target slope + closed-SL bilateral friction
+      // Outcome A: Master in Drawdown (converge remaining Master risk -> remaining Slave gain target)
+      double ddProgress = 0.0;
+      if(state.master_target_risk > 0.0)
+         ddProgress = Slave_ClampDouble((-masterDelta) / state.master_target_risk, 0.0, 1.0);
+      if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 &&
+         state.master_current_equity > state.master_stop_floor_eq &&
+         state.master_target_risk > 0.0)
+      {
+         double remTrail = state.master_current_equity - state.master_stop_floor_eq;
+         double trailProg = Slave_ClampDouble(1.0 - (remTrail / state.master_target_risk), 0.0, 1.0);
+         if(trailProg > ddProgress)
+            ddProgress = trailProg;
+      }
+
       double remMasterRisk = MathMax(0.20 * state.master_target_risk, state.master_target_risk + masterDelta);
       if(state.master_risk_mode == 1 && state.master_stop_floor_eq > 0.0 && state.master_current_equity > state.master_stop_floor_eq)
          remMasterRisk = MathMin(remMasterRisk, MathMax(0.20 * state.master_target_risk, state.master_current_equity - state.master_stop_floor_eq));
       double remSlaveGain = MathMax(0.0, state.slave_target_gain - slaveDelta);
       double reqRatio = (remMasterRisk > 0.0) ? (remSlaveGain / remMasterRisk) : baseRatio;
 
-      double masterGrossPerLot = (sig.lots > 0.0) ? (sig.risk_money / sig.lots) : exactGrossPerLot;
-      double fullSlFric = 1.0;
-      if(exactGrossPerLot > 0.0 && masterGrossPerLot > 0.0)
+      double slopeWeight = Slave_ClampDouble(0.45 + 0.55 * ddProgress, 0.0, 1.0);
+      double ratioMult = 1.0 + ((reqRatio / baseRatio) - 1.0) * slopeWeight;
+      double lagFrac = (state.slave_target_gain > 0.0) ? (syncLag / state.slave_target_gain) : 0.0;
+      double fricWeight = (MathAbs(lagFrac) > 0.02)
+                          ? MathMax(ddProgress, Slave_ClampDouble(lagFrac * 2.5, 0.0, 1.0))
+                          : ddProgress;
+      double fricBlend = 1.0 + (fullSlFric - 1.0) * fricWeight;
+      double combMult = Slave_ClampDouble(ratioMult * fricBlend, 1.0 - userMaxAdj, 1.0 + userMaxAdj);
+      effectiveRatio = baseRatio * combMult;
+      nudge = combMult - 1.0;
+   }
+   else
+   {
+      // Outcome B: Master Flat or in Profit (converge remaining Master profit -> remaining Slave loss budget)
+      outcomeTag = "PROFIT";
+      double masterProfitEndpoint = (state.master_target_profit > 0.0) ? state.master_target_profit : state.master_target_risk;
+      double profitProgress = (masterProfitEndpoint > 0.0) ? Slave_ClampDouble(masterDelta / masterProfitEndpoint, 0.0, 1.0) : 0.0;
+      double remMasterProfit = MathMax(0.20 * masterProfitEndpoint, masterProfitEndpoint - masterDelta);
+      double idealSlaveAtProfitTarget = baseRatio * masterProfitEndpoint;
+      double remSlaveLossBudget = MathMax(0.0, idealSlaveAtProfitTarget + slaveDelta);
+      double reqProfitRatio = (remMasterProfit > 0.0) ? (remSlaveLossBudget / remMasterProfit) : baseRatio;
+
+      double absLagFrac = (state.slave_target_gain > 0.0) ? MathAbs(syncLag / state.slave_target_gain) : 0.0;
+      double slopeWeight = Slave_ClampDouble(MathMax(profitProgress, absLagFrac * 2.0), 0.15, 1.0);
+      double ratioMult = 1.0 + ((reqProfitRatio / baseRatio) - 1.0) * slopeWeight;
+
+      double profitFricTrim = 1.0;
+      if(syncLag > 0.0 && profitProgress > 0.05 && exactGrossPerLot > 0.0 && frictionPerLot > 0.0)
       {
-         double slNetDenom = MathMax(0.75 * exactGrossPerLot, exactGrossPerLot - (2.0 * spreadCostPerLot) - estComm);
-         fullSlFric = Slave_ClampDouble(((masterGrossPerLot + estComm) / masterGrossPerLot) * (exactGrossPerLot / slNetDenom), 1.0, 1.24);
+         double rawTrim = Slave_ClampDouble(exactGrossPerLot / (exactGrossPerLot + frictionPerLot), 0.86, 1.0);
+         profitFricTrim = 1.0 - (1.0 - rawTrim) * Slave_ClampDouble(profitProgress + absLagFrac, 0.0, 1.0);
       }
 
-      double ratioMult = 1.0 + ((reqRatio / baseRatio) - 1.0) * Slave_ClampDouble(0.50 + 0.50 * ddProgress, 0.0, 1.0);
-      double fricBlend = 1.0 + (fullSlFric - 1.0) * ddProgress;
-      double dynUpCap  = MathMax(userMaxAdj, 0.04 + 0.20 * ddProgress);
-      double combMult  = Slave_ClampDouble(ratioMult * fricBlend, 1.0 - userMaxAdj, 1.0 + dynUpCap);
+      double combMult = Slave_ClampDouble(ratioMult * profitFricTrim, 1.0 - userMaxAdj, 1.0 + userMaxAdj);
       effectiveRatio = baseRatio * combMult;
       nudge = combMult - 1.0;
    }
@@ -2571,8 +2595,8 @@ double Slave_CalculateRobustLots(HedgeSignal &sig, string mySym, HedgeState &sta
    if(commitCarry && fittedLots >= minVolume)
       Slave_SetLotCarry(mySym, Slave_ClampDouble(targetLots - fittedLots, -step, step));
 
-   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | mode=%s | master=%s %.2f -> slave=%s %.2f (raw=%.4f carry=%.4f effR=%.4f syncLag=$%.2f nudge=%.2f%%)",
-               stageLabel, sig.ticket, (Slave_InpUseExposureParity ? "PARITY" : "RISK"),
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_DEBUG)) PrintFormat(EmojiCalc() + " Hedge sizing [%s]: ticket=%I64u | mode=%s outcome=%s | master=%s %.2f -> slave=%s %.2f (raw=%.4f carry=%.4f effR=%.4f syncLag=$%.2f nudge=%.2f%%)",
+               stageLabel, sig.ticket, (Slave_InpUseExposureParity ? "PARITY" : "RISK"), outcomeTag,
                Slave_SignalTypeToText(sig.type), sig.lots, Slave_OrderTypeToText(slaveType), fittedLots,
                rawLots, carry, effectiveRatio, syncLag, nudge * 100.0);
    return fittedLots;

@@ -1732,21 +1732,36 @@ bool CreatePanel(string name, bool isMaster)
          ObjectSetString(0, m_prefix+"ValS", OBJPROP_TEXT, s_txt);
          ObjectSetInteger(0, m_prefix+"ValS", OBJPROP_COLOR, st.slave_pnl >= 0 ? C'120,255,120' : C'255,100,100');
          
-         // 3-METRIC PROGRESS LOGIC
-         double m_risk_limit = -(st.master_target_risk);
-         double m_pct = 0.0;
-         if(m_risk_limit != 0) m_pct = st.master_pnl / m_risk_limit;
+         // 3-METRIC PROGRESS LOGIC (Percent + Dollar Progress + Status Tag)
+         double raw_m_pct = (st.master_target_risk > 0.0) ? (-st.master_pnl / st.master_target_risk) : 0.0;
+         double m_dispPct = MathMax(0.0, raw_m_pct);
+         string mValStr = (st.master_pnl >= 0.0 ? "+$" : "-$") + DoubleToString(MathAbs(st.master_pnl), 2);
+         string mLimStr = (st.master_pnl > 0.01 && st.master_target_profit > 0.0)
+                          ? ("+$" + IntegerToString((int)MathRound(st.master_target_profit)))
+                          : ("-$" + IntegerToString((int)MathRound(st.master_target_risk)));
+         string mTag = (st.is_total_stopped || st.is_daily_stopped) ? "STOP"
+                       : (st.master_pnl > 0.01 ? "PROFIT" : (raw_m_pct >= 0.75 ? "HIGH" : "OK"));
 
          double s_target = st.slave_target_gain;
-         double s_pct = 0.0;
-         if(s_target != 0) s_pct = st.slave_pnl / s_target;
+         double s_pct = (s_target != 0.0) ? (st.slave_pnl / s_target) : 0.0;
+         string sValStr = (st.slave_pnl >= 0.0 ? "+$" : "-$") + DoubleToString(MathAbs(st.slave_pnl), 2);
+         string sTgtStr = "+$" + IntegerToString((int)MathRound(s_target));
+         string sTag = (s_pct >= 1.0) ? "HIT"
+                       : (s_pct >= 0.75 ? "NEAR" : (st.slave_pnl < -0.01 ? "NEG" : "OK"));
 
-         double diff = MathAbs(m_pct - s_pct);
+         double diff = MathAbs(raw_m_pct - s_pct);
          double agree_pct = 1.0 - diff;
+         double idealSlave = (st.master_target_risk > 0.0)
+                             ? (-(s_target / st.master_target_risk) * st.master_pnl)
+                             : 0.0;
+         double driftCash = st.slave_pnl - idealSlave;
+         string driftStr = (driftCash >= 0.0 ? "+$" : "-$") + DoubleToString(MathAbs(driftCash), 2);
+         double agreeDisplayPct = agree_pct * 100.0;
+         string hTag = (agreeDisplayPct >= 90.0) ? "OK" : (agreeDisplayPct >= 85.0 ? "WARN" : "DRIFT");
          
-         SetBarState("P1", "Master DD", m_pct, c_bar_master);
-         SetBarState("P2", "Slave Tgt", s_pct, c_bar_slave);
-         SetBarState("P3", "Sync Health", agree_pct, c_bar_sync_good, true);
+         SetBarState("P1", "Master DD", m_dispPct, c_bar_master, "(" + mValStr + " / " + mLimStr + " | " + mTag + ")");
+         SetBarState("P2", "Slave Tgt", s_pct, c_bar_slave, "(" + sValStr + " / " + sTgtStr + " | " + sTag + ")");
+         SetBarState("P3", "Sync Health", agree_pct, c_bar_sync_good, "(Drift " + driftStr + " | " + hTag + ")", true);
          
       } else {
          string s_prefix = (st.slave_pnl >= 0.0) ? "+$" : "-$";
@@ -1769,7 +1784,7 @@ bool CreatePanel(string name, bool isMaster)
       RefreshAdaptiveWidth();
    }
    
-   void SetBarState(string id, string label, double pct, color filCol, bool isSync=false)
+   void SetBarState(string id, string label, double pct, color filCol, const string detail="", bool isSync=false)
    {
       double displayPct = pct * 100.0;
       double widthPct = pct;
@@ -1782,12 +1797,13 @@ bool CreatePanel(string name, bool isMaster)
       
       color finalColor = filCol;
       if(isSync) {
-         if(displayPct < 85.0) finalColor = c_bar_sync_bad;
-         else finalColor = c_bar_sync_good;
+         if(displayPct >= 90.0)      finalColor = c_bar_sync_good;
+         else if(displayPct >= 85.0) finalColor = C'200,140,30';
+         else                        finalColor = c_bar_sync_bad;
       }
       ObjectSetInteger(0, m_prefix+id+"_Fil", OBJPROP_BGCOLOR, finalColor);
       
-      string txt = label + ": " + DoubleToString(displayPct, 1) + "%";
+      string txt = label + ": " + DoubleToString(displayPct, 1) + "%" + (StringLen(detail) > 0 ? (" " + detail) : "");
       ObjectSetString(0, m_prefix+id+"_Txt", OBJPROP_TEXT, txt);
    }
 
