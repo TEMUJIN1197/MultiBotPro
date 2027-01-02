@@ -597,6 +597,7 @@ private:
       else if(buttonName == "Btn_ToggleList") queuedCommand = MBP_UI_CMD_TOGGLE_TRADE_LIST;
       else if(buttonName == "Btn_CloseAll") queuedCommand = MBP_UI_CMD_CLOSE_ALL;
       else if(buttonName == "Btn_Settings_Open") queuedCommand = MBP_UI_CMD_OPEN_SETTINGS_PANEL;
+      else if(buttonName == "Btn_TogglePosTool") queuedCommand = MBP_UI_CMD_TOGGLE_POS_TOOL;
       else if(buttonName == "Btn_Settings_Close") queuedCommand = MBP_UI_CMD_CLOSE_SETTINGS_PANEL;
       else if(buttonName == "Btn_Settings_Scale_P") queuedCommand = MBP_UI_CMD_SETTINGS_SCALE_UP;
       else if(buttonName == "Btn_Settings_Scale_M") queuedCommand = MBP_UI_CMD_SETTINGS_SCALE_DOWN;
@@ -630,6 +631,7 @@ private:
                                       queuedCommand == MBP_UI_CMD_SETTINGS_MODE_NEXT ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_APPLY_MODE ||
                                       queuedCommand == MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE ||
+                                      queuedCommand == MBP_UI_CMD_TOGGLE_POS_TOOL ||
                                       queuedCommand == MBP_UI_CMD_MASTER_RESET ||
                                       queuedCommand == MBP_UI_CMD_CLOSE_ALL ||
                                       queuedCommand == MBP_UI_CMD_CLOSE_SYMBOL);

@@ -669,6 +669,8 @@ void CreateWorkerDashboard()
    CreateBtnObj("Btn_Dash_Scale_M", DashboardX + S_Dash(220), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "-", clrDarkGray);
    CreateBtnObj("Btn_Settings_Open", DashboardX + S_Dash(195), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "S", clrDarkSlateGray);
    ObjectSetString(0, "Btn_Settings_Open", OBJPROP_TOOLTIP, "Chart type settings");
+   CreateBtnObj("Btn_TogglePosTool", DashboardX + S_Dash(170), DashboardY + S_Dash(5), S_Dash(20), S_Dash(20), "P", G_PositionTool.IsVisible() ? clrForestGreen : clrMidnightBlue);
+   ObjectSetString(0, "Btn_TogglePosTool", OBJPROP_TOOLTIP, "Toggle Position Tool");
 
    if(DashboardCollapsed)
    {
@@ -713,6 +715,8 @@ void MoveWorkerDashboard(int x, int y)
    ObjectSetInteger(0, "Btn_Dash_Scale_M", OBJPROP_YDISTANCE, y + S_Dash(5));
    ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_XDISTANCE, x + S_Dash(195));
    ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_YDISTANCE, y + S_Dash(5));
+   ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_XDISTANCE, x + S_Dash(170));
+   ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_YDISTANCE, y + S_Dash(5));
 
    if(DashboardCollapsed)
    {
@@ -907,6 +911,8 @@ void CreateDashboard()
    CreateBtnObj("Btn_Dash_Scale_M", DashboardX + S_Dash(220), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "-", clrDarkGray);
    CreateBtnObj("Btn_Settings_Open", DashboardX + S_Dash(195), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "S", clrDarkSlateGray);
    ObjectSetString(0, "Btn_Settings_Open", OBJPROP_TOOLTIP, "Chart type settings");
+   CreateBtnObj("Btn_TogglePosTool", DashboardX + S_Dash(170), DashboardY + S_Dash(5) + GetDashboardTopInset(), S_Dash(20), S_Dash(20), "P", G_PositionTool.IsVisible() ? clrForestGreen : clrMidnightBlue);
+   ObjectSetString(0, "Btn_TogglePosTool", OBJPROP_TOOLTIP, "Toggle Position Tool");
 
    if(DashboardCollapsed) {
       DestroyManualElements(); 
@@ -1092,6 +1098,8 @@ void MoveDashboard(int x, int y, const bool fastDrag = false)
    ObjectSetInteger(0, "Btn_Dash_Scale_M", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
    ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_XDISTANCE, x + S_Dash(195));
    ObjectSetInteger(0, "Btn_Settings_Open", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
+   ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_XDISTANCE, x + S_Dash(170));
+   ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_YDISTANCE, y + S_Dash(5) + GetDashboardTopInset());
 
    if(DashboardCollapsed) {
       ChartRedraw();
@@ -1321,6 +1329,7 @@ void DestroyDashboard()
    ObjectDelete(0, "Btn_Dash_Scale_P"); // Cleanup Scale +
    ObjectDelete(0, "Btn_Dash_Scale_M"); // Cleanup Scale -
    ObjectDelete(0, "Btn_Settings_Open");
+   ObjectDelete(0, "Btn_TogglePosTool");
    ObjectDelete(0, "Btn_Settings_Close");
    ObjectDelete(0, "Btn_Settings_Scale_P");
    ObjectDelete(0, "Btn_Settings_Scale_M");

@@ -1066,6 +1066,10 @@ void DrawNewsLines()
 //+------------------------------------------------------------------+
 bool IsAppTrade(long tradeMagic)
   {
+// 0. Never touch or manage trades owned by the standalone Position Tool.
+   if(tradeMagic == MBP_GetPositionToolMagic())
+      return false;
+
 // 1. Manual trades pass through in semi-auto/mixed regardless of role
    if(OperationMode != MODE_AUTO && tradeMagic == 0)
       return true;
@@ -1096,6 +1100,9 @@ bool IsAppTrade(long tradeMagic)
 // Check if trade belongs to this bot family regardless of current worker role
 bool IsAnyBotTrade(long tradeMagic)
 {
+   if(tradeMagic == MBP_GetPositionToolMagic())
+      return false;
+
    if(tradeMagic == (long)MagicNumber)
       return true;
 

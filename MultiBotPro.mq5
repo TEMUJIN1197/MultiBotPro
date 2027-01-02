@@ -194,6 +194,34 @@ bool MBP_OwnsCustomSymbol(const string name)
    return StringFind(path, "\\" + MBP_TerminalCustomSymbolGroup() + "\\") >= 0;
 }
 
+#define MBP_WORKER_MAGIC_STRIDE 1000
+#define MBP_WORKER_MAGIC_MAX_OFFSETS 100
+
+#include "PositionTool.mqh"
+CPositionTool G_PositionTool;
+
+long MBP_GetPositionToolMagic()
+{
+   long m = InpPositionToolMagic;
+   if(m <= 0 ||
+      (m >= (long)MagicNumber &&
+       m < (long)MagicNumber + (long)MBP_WORKER_MAGIC_MAX_OFFSETS * MBP_WORKER_MAGIC_STRIDE))
+   {
+      return (long)MagicNumber + 900000;
+   }
+   return m;
+}
+
+void SyncPosToolDashboardButton()
+{
+   if(ObjectFind(0, "Btn_TogglePosTool") >= 0)
+   {
+      ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_STATE, false);
+      ObjectSetInteger(0, "Btn_TogglePosTool", OBJPROP_BGCOLOR,
+                       G_PositionTool.IsVisible() ? clrForestGreen : clrMidnightBlue);
+   }
+}
+
 #include "hedgeBridge.mqh" // Ensure Bridge definitions exist
 // --- BRIDGE DECOUPLING QUEUE ---
 HedgeSignal G_SignalQueue[];
@@ -335,8 +363,6 @@ ENUM_MBP_RUNTIME_ROLE G_RuntimeRole = MBP_RUNTIME_LEGACY;
 // Workers stamp their trades with MagicNumber + workerIndex*MBP_WORKER_MAGIC_STRIDE
 // so a "close-by-magic" emergency on worker N doesn't kill worker M's positions.
 // Coordinator's IsAppTrade still recognises every offset for system-wide enforcement.
-#define MBP_WORKER_MAGIC_STRIDE 1000
-#define MBP_WORKER_MAGIC_MAX_OFFSETS 100
 int  G_RuntimeWorkerIndex     = -1;
 long G_EffectiveMagicNumber   = 0;
 ulong G_LastWorkerHeartbeatPublishMs = 0;
@@ -345,6 +371,7 @@ ulong G_LastWorkerTemplateSaveMs = 0;
 bool  G_WorkerBootstrapCompleted = false;
 bool  G_WorkerDeferredInitialVisuals = false;
 bool  G_CoordinatorReloading = false;
+bool  G_CoordWorkersClosedThisDeinit = false;
 bool  G_InTimerCycle = false;
 string G_WorkerHeartbeatStateOverride = "";
 string G_LastWorkerTemplateSignature = "";
@@ -412,7 +439,8 @@ enum ENUM_MBP_UI_COMMAND
    MBP_UI_CMD_SETTINGS_SCALE_DOWN,
    MBP_UI_CMD_SETTINGS_MODE_NEXT,
    MBP_UI_CMD_SETTINGS_APPLY_MODE,
-   MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE
+   MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE,
+   MBP_UI_CMD_TOGGLE_POS_TOOL
 };
 
 enum ENUM_MBP_CONTROL_JOB_TYPE
@@ -1083,6 +1111,8 @@ input bool ShowDashboard = true; // Show Interactive EA Panel on Chart
 input bool InpShowWorkerPanels = false; // Show Panels on Spawned Worker Charts
 input bool InpLiveDragging = true; // Move Full Panel Live While Dragging
 input bool InpRefreshVisualsPerBar = true; // Refresh Overlays Once Per Bar (Saves CPU)
+sinput string DIV_POS_TOOL = "--- Interactive Position Tool ---";
+input long InpPositionToolMagic = 991234; // Position Tool Dedicated Magic Number (Isolated)
 
 sinput string DIV_BOX_VISUALS = "--- Swing Box Lines ---";
 input bool            ShowBoxLines = true; // Draw Swing High/Low Box Lines
@@ -2615,6 +2645,40 @@ string MBP_CoordShutdownGVName(const string coordinatorKey)
    return "MBP_COORD_SHUTDOWN_" + MBP_SanitizeRuntimeToken(coordinatorKey);
 }
 
+string MBP_CoordReloadingGVName(const string coordinatorKey)
+{
+   return "MBP_COORD_RELOADING_" + MBP_SanitizeRuntimeToken(coordinatorKey);
+}
+
+void MBP_MarkCoordinatorReloading(const string coordinatorKey)
+{
+   if(coordinatorKey == "")
+      return;
+   GlobalVariableSet(MBP_CoordReloadingGVName(coordinatorKey), (double)GetTickCount64());
+   GlobalVariablesFlush();
+}
+
+void MBP_ClearCoordinatorReloading(const string coordinatorKey)
+{
+   if(coordinatorKey == "")
+      return;
+   string gvName = MBP_CoordReloadingGVName(coordinatorKey);
+   if(GlobalVariableCheck(gvName))
+      GlobalVariableDel(gvName);
+}
+
+bool MBP_IsCoordinatorReloadingActive(const string coordinatorKey)
+{
+   if(coordinatorKey == "")
+      return false;
+   string gvName = MBP_CoordReloadingGVName(coordinatorKey);
+   if(!GlobalVariableCheck(gvName))
+      return false;
+   ulong reloadMs = (ulong)GlobalVariableGet(gvName);
+   ulong nowMs = GetTickCount64();
+   return (reloadMs > 0 && nowMs >= reloadMs && (nowMs - reloadMs) <= 15000);
+}
+
 void MBP_SetCoordinatorPaused(const string coordinatorKey, const bool paused)
 {
    if(coordinatorKey == "")
@@ -3312,6 +3376,8 @@ int MBP_CloseDuplicateAssignedWorkerCharts(const string symbol,
    long chartId = ChartFirst();
    while(chartId >= 0)
    {
+      if(IsStopped() || G_IS_DEINIT)
+         return closed;
       long nextChartId = ChartNext(chartId);
       if(chartId != keepChartId && chartId != excludedChartId)
       {
@@ -3414,6 +3480,8 @@ int MBP_CloseDuplicateWorkerChartsForChartSymbol(const string chartSymbol,
    long chartId = ChartFirst();
    while(chartId >= 0)
    {
+      if(IsStopped() || G_IS_DEINIT)
+         return closed;
       long nextChartId = ChartNext(chartId);
       if(chartId != keepChartId && chartId != excludedChartId &&
          StringCompare(ChartSymbol(chartId), chartSymbol, false) == 0)
@@ -4830,6 +4898,7 @@ ENUM_MBP_RUNTIME_ROLE ResolveRuntimeRoleForCurrentChart()
       string shutdownGV = MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey);
       if(GlobalVariableCheck(shutdownGV))
          GlobalVariableDel(shutdownGV);
+      MBP_ClearCoordinatorReloading(G_RuntimeCoordinatorKey);
 
       // The exclusive lease is acquired before the public owner/heartbeat state
       // is published, so workers and sibling charts never see a half-claimed owner.
@@ -5231,6 +5300,8 @@ bool MasterApplyWorkerTemplateWithRecovery(const long chartId,
    // Allow newly opened chart a brief moment to settle in MT5 GUI queue
    for(int attempt = 0; attempt < 2; attempt++)
    {
+      if(IsStopped() || G_IS_DEINIT)
+         return false;
       ResetLastError();
       if(ChartApplyTemplate(chartId, templateName))
          return true;
@@ -5378,6 +5449,8 @@ void MBP_CloseInactiveWorkerCharts(const string coordinatorKey)
    long chartId = ChartFirst();
    while(chartId >= 0)
    {
+      if(IsStopped() || G_IS_DEINIT)
+         return;
       long nextChartId = ChartNext(chartId);
       if(chartId != ChartID())
       {
@@ -5541,6 +5614,8 @@ void MasterEnsureRuntimeWorkers()
    bool refreshedTemplateForSigChange = false;
    for(int i = 0; i < ArraySize(G_WorkerSlots); i++)
    {
+      if(IsStopped() || G_IS_DEINIT)
+         return;
       string baseSymbol = G_WorkerSlots[i].symbol;
       if(baseSymbol == "")
          continue;
@@ -5931,7 +6006,9 @@ void MasterEnsureRuntimeWorkers()
          bool targetNoEaInGrace = targetHadAssignment &&
                                   MBP_IsWorkerNoEaInGrace(targetAssignedAt,
                                                           G_WorkerSlots[i].lastLaunchAttemptMs);
-         bool hasOwnEaOnTarget = MBP_ChartHasOwnExpertAttached(targetChartId);
+         bool hasOwnEaOnTarget = (targetHeartbeatOk || targetNoEaInGrace)
+                                 ? true
+                                 : MBP_ChartHasOwnExpertAttached(targetChartId);
 
          if(!hasOwnEaOnTarget && !targetHeartbeatOk && !targetNoEaInGrace)
          {
@@ -6766,6 +6843,9 @@ void MasterPollDashboardButtons()
 
    if(ConsumeDashboardButtonState("Btn_Settings_GovMode"))
       MasterEnqueueUiCommand(MBP_UI_CMD_SETTINGS_GOV_MODE_CYCLE, -1, "Btn_Settings_GovMode");
+
+   if(ConsumeDashboardButtonState("Btn_TogglePosTool"))
+      MasterEnqueueUiCommand(MBP_UI_CMD_TOGGLE_POS_TOOL, -1, "Btn_TogglePosTool");
 }
 
 bool MasterHasQueuedUiCommands()
@@ -7308,6 +7388,12 @@ void MasterExecuteUiCommand(const SMasterUiCommand &cmd)
          DestroyDashboard();
          CreateDashboard();
          MasterRaiseUiPriorityWindow(1000);
+         break;
+
+      case MBP_UI_CMD_TOGGLE_POS_TOOL:
+         G_PositionTool.Toggle();
+         SyncPosToolDashboardButton();
+         MasterRaiseUiPriorityWindow(500);
          break;
 
       case MBP_UI_CMD_MASTER_RESET:
@@ -8173,6 +8259,169 @@ int Master_OnInit()
 //+------------------------------------------------------------------+
 //| Expert deinitialization function                                 |
 //+------------------------------------------------------------------+
+void MBP_CoordinatorCloseAllWorkersFirst(const int reason)
+{
+   if(G_CoordWorkersClosedThisDeinit || !IsParallelCoordinatorMode())
+      return;
+
+   if(MBP_ShouldMarkWorkerReloadingOnDeinit(reason))
+   {
+      MBP_MarkCoordinatorReloading(G_RuntimeCoordinatorKey);
+      return;
+   }
+
+   G_CoordWorkersClosedThisDeinit = true;
+   ulong closeStartMs = GetTickCount64();
+   const long myChartId = ChartID();
+
+   if(G_RuntimeCoordinatorKey != "")
+   {
+      GlobalVariableSet(MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey), (double)GetTickCount64());
+      MBP_ClearCoordinatorReloading(G_RuntimeCoordinatorKey);
+   }
+   MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
+   GlobalVariablesFlush();
+
+   long workerCharts[];
+   ArrayResize(workerCharts, 0);
+
+   // 1. Tracked worker slots
+   for(int s = 0; s < ArraySize(G_WorkerSlots); s++)
+   {
+      long slotChartId = G_WorkerSlots[s].chartId;
+      if(slotChartId <= 0 || slotChartId == myChartId)
+         continue;
+      bool exists = false;
+      for(int k = 0; k < ArraySize(workerCharts); k++)
+      {
+         if(workerCharts[k] == slotChartId)
+         {
+            exists = true;
+            break;
+         }
+      }
+      if(!exists)
+      {
+         int n = ArraySize(workerCharts);
+         ArrayResize(workerCharts, n + 1);
+         workerCharts[n] = slotChartId;
+      }
+   }
+
+   // 2. Open charts matching worker assignment OR terminal-owned custom symbol with worker marker/EA
+   long scanChartId = ChartFirst();
+   while(scanChartId >= 0)
+   {
+      long nextChartId = ChartNext(scanChartId);
+      if(scanChartId > 0 && scanChartId != myChartId)
+      {
+         bool match = false;
+         string assignedSymbol = "";
+         string assignedSymbolsCsv = "";
+         string assignedChartSymbol = "";
+         string assignedCoordinatorKey = "";
+         long assignedCoordinatorChartId = 0;
+         string assignedSignature = "";
+         datetime assignedAt = 0;
+         if(MBP_ReadWorkerAssignment(scanChartId,
+                                     assignedSymbol,
+                                     assignedSymbolsCsv,
+                                     assignedChartSymbol,
+                                     assignedCoordinatorKey,
+                                     assignedCoordinatorChartId,
+                                     assignedSignature,
+                                     assignedAt))
+         {
+            bool keyMatches = (G_RuntimeCoordinatorKey != "" &&
+                               MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey));
+            bool chartMatches = (assignedCoordinatorChartId > 0 && assignedCoordinatorChartId == myChartId);
+            if(keyMatches || chartMatches)
+               match = true;
+         }
+
+         if(!match)
+         {
+            string cSym = ChartSymbol(scanChartId);
+            if(cSym != "" && MBP_OwnsCustomSymbol(cSym) &&
+               (MBP_HasWorkerLaunchMarker(scanChartId) || MBP_ChartHasOwnExpertAttached(scanChartId)))
+               match = true;
+         }
+
+         if(match)
+         {
+            bool exists = false;
+            for(int k = 0; k < ArraySize(workerCharts); k++)
+            {
+               if(workerCharts[k] == scanChartId)
+               {
+                  exists = true;
+                  break;
+               }
+            }
+            if(!exists)
+            {
+               int n = ArraySize(workerCharts);
+               ArrayResize(workerCharts, n + 1);
+               workerCharts[n] = scanChartId;
+            }
+         }
+      }
+      scanChartId = nextChartId;
+   }
+
+   // 3. Remove assignment/launch markers and close every worker chart immediately
+   int totalWorkers = ArraySize(workerCharts);
+   for(int w = 0; w < totalWorkers; w++)
+   {
+      long workerChartId = workerCharts[w];
+      if(workerChartId <= 0 || workerChartId == myChartId)
+         continue;
+      string assignmentFile = MBP_WorkerAssignmentFile(workerChartId);
+      if(FileIsExist(assignmentFile, FILE_COMMON))
+         FileDelete(assignmentFile, FILE_COMMON);
+      MBP_ClearWorkerLaunchMarker(workerChartId);
+      ResetLastError();
+      ChartClose(workerChartId);
+   }
+
+   // 4. Short bounded verification pass (skip Sleep on REASON_CLOSE)
+   int closedCount = totalWorkers;
+   if(totalWorkers > 0 && reason != REASON_CLOSE)
+   {
+      bool retried = false;
+      while((GetTickCount64() - closeStartMs) < 150)
+      {
+         int aliveCount = 0;
+         bool doRetry = (!retried && (GetTickCount64() - closeStartMs) >= 60);
+         for(int w = 0; w < totalWorkers; w++)
+         {
+            long workerChartId = workerCharts[w];
+            if(workerChartId <= 0 || workerChartId == myChartId)
+               continue;
+            if(MBP_IsChartAlive(workerChartId))
+            {
+               aliveCount++;
+               if(doRetry)
+               {
+                  ResetLastError();
+                  ChartClose(workerChartId);
+               }
+            }
+         }
+         if(doRetry)
+            retried = true;
+         closedCount = totalWorkers - aliveCount;
+         if(aliveCount == 0)
+            break;
+         Sleep(20);
+      }
+   }
+
+   if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+      PrintFormat("%s Coordinator closed %d/%d worker chart(s) before completing deinit; leaving coordinator chart %I64d open.",
+                  EmojiBrain(), closedCount, totalWorkers, myChartId);
+}
+
 void Master_OnDeinit(const int reason)
   {
     ulong deinitStartMs = GetTickCount64();
@@ -8180,109 +8429,10 @@ void Master_OnDeinit(const int reason)
     const bool isCoordShutdown = IsParallelCoordinatorMode() &&
                                  !MBP_ShouldMarkWorkerReloadingOnDeinit(reason);
 
-    // Coordinator MUST close all worker charts FIRST before tearing down its
-    // own analysis engine, dashboard, SQLite bridge, or objects.
-    // Coordinator's own chart window (myChartId) MUST remain open.
-    if(isCoordShutdown)
-    {
-       if(G_RuntimeCoordinatorKey != "")
-          GlobalVariableSet(MBP_CoordShutdownGVName(G_RuntimeCoordinatorKey), (double)GetTickCount64());
-       MBP_DeleteCoordinatorAliveHeartbeat(G_RuntimeCoordinatorKey);
-
-       long workerCharts[];
-       ArrayResize(workerCharts, 0);
-
-       // 1. Collect every tracked worker chart from G_WorkerSlots[]
-       for(int s = 0; s < ArraySize(G_WorkerSlots); s++)
-       {
-          long slotChartId = G_WorkerSlots[s].chartId;
-          if(slotChartId <= 0 || slotChartId == myChartId)
-             continue;
-          bool exists = false;
-          for(int k = 0; k < ArraySize(workerCharts); k++)
-          {
-             if(workerCharts[k] == slotChartId)
-             {
-                exists = true;
-                break;
-             }
-          }
-          if(!exists)
-          {
-             int n = ArraySize(workerCharts);
-             ArrayResize(workerCharts, n + 1);
-             workerCharts[n] = slotChartId;
-          }
-       }
-
-       // 2. Scan all open charts whose assignment matches coordinator key or chart id
-       long scanChartId = ChartFirst();
-       while(scanChartId >= 0)
-       {
-          long nextChartId = ChartNext(scanChartId);
-          if(scanChartId > 0 && scanChartId != myChartId)
-          {
-             string assignedSymbol = "";
-             string assignedSymbolsCsv = "";
-             string assignedChartSymbol = "";
-             string assignedCoordinatorKey = "";
-             long assignedCoordinatorChartId = 0;
-             string assignedSignature = "";
-             datetime assignedAt = 0;
-             if(MBP_ReadWorkerAssignment(scanChartId,
-                                         assignedSymbol,
-                                         assignedSymbolsCsv,
-                                         assignedChartSymbol,
-                                         assignedCoordinatorKey,
-                                         assignedCoordinatorChartId,
-                                         assignedSignature,
-                                         assignedAt))
-             {
-                bool keyMatches = (G_RuntimeCoordinatorKey != "" &&
-                                   MBP_CoordinatorKeyMatchesRuntime(assignedCoordinatorKey, G_RuntimeCoordinatorKey));
-                bool chartMatches = (assignedCoordinatorChartId > 0 && assignedCoordinatorChartId == myChartId);
-                if(keyMatches || chartMatches)
-                {
-                   bool exists = false;
-                   for(int k = 0; k < ArraySize(workerCharts); k++)
-                   {
-                      if(workerCharts[k] == scanChartId)
-                      {
-                         exists = true;
-                         break;
-                      }
-                   }
-                   if(!exists)
-                   {
-                      int n = ArraySize(workerCharts);
-                      ArrayResize(workerCharts, n + 1);
-                      workerCharts[n] = scanChartId;
-                   }
-                }
-             }
-          }
-          scanChartId = nextChartId;
-       }
-
-       // 3. Delete assignment/launch markers and call ChartClose directly on every worker
-       int totalWorkers = ArraySize(workerCharts);
-       for(int w = 0; w < totalWorkers; w++)
-       {
-          long workerChartId = workerCharts[w];
-          if(workerChartId <= 0 || workerChartId == myChartId)
-             continue;
-          string assignmentFile = MBP_WorkerAssignmentFile(workerChartId);
-          if(FileIsExist(assignmentFile, FILE_COMMON))
-             FileDelete(assignmentFile, FILE_COMMON);
-          MBP_ClearWorkerLaunchMarker(workerChartId);
-          ResetLastError();
-          ChartClose(workerChartId);
-       }
-
-       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
-          PrintFormat("%s Coordinator dispatched ChartClose to %d worker chart(s) before completing deinit; leaving coordinator chart %I64d open.",
-                      EmojiBrain(), totalWorkers, myChartId);
-    }
+    // Fallback only: normally MBP_CoordinatorCloseAllWorkersFirst() already ran
+    // at the very first line of OnDeinit() before any DLL/visual teardown.
+    if(isCoordShutdown && !G_CoordWorkersClosedThisDeinit)
+       MBP_CoordinatorCloseAllWorkersFirst(reason);
 
     const bool closeWorkerChartOnDeinit =
        IsParallelWorkerMode() &&
@@ -8470,7 +8620,7 @@ void Master_OnDeinit(const int reason)
          if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
             Print(EmojiBrain(), " Worker closed its chart ", ChartID(), " after coordinator removal.");
       }
-      else if(_LastError != 4102 && MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
+      else if(_LastError != 4102 && _LastError != 4022 && MBP_LogTierEnabled(MBP_LOG_TIER_CRITICAL))
       {
          Print(EmojiWarning(), " Worker could not close its chart ", ChartID(),
                " (error=", _LastError, ").");
@@ -8571,6 +8721,7 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
       MBP_ClearWorkerLaunchMarker(ChartID());
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
          Print("[Worker] Coordinator shutdown detected; removing worker and closing chart ", ChartID(), ".");
+      MBP_ImmediateDestroyAllPanelsAndVisuals();
       bool closedDirect = false;
       if(ChartID() != G_RuntimeAssignedCoordinatorChartId && ChartID() != G_MasterHostChartID)
       {
@@ -8580,6 +8731,64 @@ bool MBP_WorkerShouldStopForMissingCoordinator(const string context)
       if(!closedDirect)
          ExpertRemove();
       return true;
+   }
+
+   // Belt-and-suspenders: if the coordinator died abnormally (e.g. Abnormal termination)
+   // and never wrote the shutdown GV, its exclusive OS file lease is automatically released.
+   static ulong s_leaseMissingSinceMs = 0;
+   bool coordLeaseHeld = MBP_IsCoordinatorLeaseHeldByAnother(G_RuntimeCoordinatorKey);
+   bool coordReloading = MBP_IsCoordinatorReloadingActive(G_RuntimeCoordinatorKey);
+   if(coordLeaseHeld || coordReloading)
+   {
+      s_leaseMissingSinceMs = 0;
+   }
+   else
+   {
+      if(s_leaseMissingSinceMs == 0)
+         s_leaseMissingSinceMs = checkNowMs;
+      if((checkNowMs - s_leaseMissingSinceMs) >= 4000)
+      {
+         string aliveCheckGV = MBP_CoordAliveGVName(G_RuntimeCoordinatorKey);
+         bool hbMissingOrStale = true;
+         if(GlobalVariableCheck(aliveCheckGV))
+         {
+            ulong lastHb = (ulong)GlobalVariableGet(aliveCheckGV);
+            if(lastHb > 0 && checkNowMs >= lastHb && (checkNowMs - lastHb) <= 3000)
+               hbMissingOrStale = false;
+         }
+         if(hbMissingOrStale)
+         {
+            G_WorkerDetachingForShutdown = true;
+            G_WorkerCoordinatorDegraded = true;
+            string detachSymbol = G_RuntimeAssignedWorkerSymbol;
+            if(detachSymbol == "") detachSymbol = GetBaseSymbol(G_RuntimeAssignedChartSymbol);
+            if(detachSymbol == "") detachSymbol = GetBaseSymbol(_Symbol);
+            if(detachSymbol == "") detachSymbol = _Symbol;
+            string detachHbFile = MBP_WorkerHeartbeatFile(detachSymbol, G_RuntimeCoordinatorKey);
+            if(FileIsExist(detachHbFile, FILE_COMMON) &&
+               MBP_IsHeartbeatOwnedByChart(detachSymbol, G_RuntimeCoordinatorKey, G_RuntimeAssignedWorkerSignature, ChartID()))
+               FileDelete(detachHbFile, FILE_COMMON);
+            string staleRestoreTpl = MBP_ReadWorkerRestoreTemplate(ChartID());
+            if(staleRestoreTpl != "" && FileIsExist(staleRestoreTpl, FILE_COMMON))
+               FileDelete(staleRestoreTpl, FILE_COMMON);
+            string ownAssignFile = MBP_WorkerAssignmentFile(ChartID());
+            if(FileIsExist(ownAssignFile, FILE_COMMON))
+               FileDelete(ownAssignFile, FILE_COMMON);
+            MBP_ClearWorkerLaunchMarker(ChartID());
+            if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
+               Print("[Worker] Coordinator lease gone (terminated/removed); closing worker chart ", ChartID(), ".");
+            MBP_ImmediateDestroyAllPanelsAndVisuals();
+            bool closedDirect = false;
+            if(ChartID() != G_RuntimeAssignedCoordinatorChartId && ChartID() != G_MasterHostChartID)
+            {
+               ResetLastError();
+               closedDirect = ChartClose(ChartID());
+            }
+            if(!closedDirect)
+               ExpertRemove();
+            return true;
+         }
+      }
    }
 
    static ulong missingStartedMs = 0;
@@ -11899,6 +12108,7 @@ int OnInit()
    G_InitInProgress = false;
    G_InTimerCycle = false;
    G_CoordinatorReloading = false;
+   G_CoordWorkersClosedThisDeinit = false;
    ChartMode = MBP_DataModeToChartMode(MBP_EffectiveDataMode());
    G_RuntimeRole = ResolveRuntimeRoleForCurrentChart();
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
@@ -11926,7 +12136,11 @@ int OnInit()
       if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT)) Print(EmojiBrain(), " MultiBotPro booting in ", AppModeToText(BotSystemMode),
             " mode | Channel=", slaveCfg.channel);
       int slaveResult = Slave_OnInit();
-      if(slaveResult == INIT_SUCCEEDED) MBP_WriteInstanceLease();
+      if(slaveResult == INIT_SUCCEEDED)
+      {
+         MBP_WriteInstanceLease();
+         G_PositionTool.OnInit(MBP_GetPositionToolMagic(), (int)MathMax(1, Slippage * 10));
+      }
       return slaveResult;
    }
 
@@ -11938,7 +12152,12 @@ int OnInit()
          " mode | Data=", MBP_DataModeToText(MBP_EffectiveDataMode()),
          " | Backend=", ComputeBackendToText(masterCfg.preferred_backend));
    int masterResult = Master_OnInit();
-   if(masterResult == INIT_SUCCEEDED) MBP_WriteInstanceLease();
+   if(masterResult == INIT_SUCCEEDED)
+   {
+      MBP_WriteInstanceLease();
+      G_PositionTool.OnInit(MBP_GetPositionToolMagic(), (int)MathMax(1, Slippage * 10));
+      SyncPosToolDashboardButton();
+   }
    return masterResult;
 }
 
@@ -11962,6 +12181,7 @@ void MBP_ImmediateDestroyAllPanelsAndVisuals()
 {
    G_IS_DEINIT = true;
    EventKillTimer();
+   G_PositionTool.OnDeinit();
    g_SlavePanel.Destroy();
    ObjectsDeleteAll(0, "HedgeSlave_");
    DestroyDashboard();
@@ -11975,10 +12195,12 @@ void MBP_ImmediateDestroyAllPanelsAndVisuals()
 
 void OnDeinit(const int reason)
 {
-   MBP_ImmediateDestroyAllPanelsAndVisuals();
-   TouchLicenseReloadGrace((long)AccountInfoInteger(ACCOUNT_LOGIN), reason);
    bool coordinatorShutdown = IsParallelCoordinatorMode() &&
                               !MBP_ShouldMarkWorkerReloadingOnDeinit(reason);
+   if(IsParallelCoordinatorMode())
+      MBP_CoordinatorCloseAllWorkersFirst(reason);
+   MBP_ImmediateDestroyAllPanelsAndVisuals();
+   TouchLicenseReloadGrace((long)AccountInfoInteger(ACCOUNT_LOGIN), reason);
    if(MBP_LogTierEnabled(MBP_LOG_TIER_IMPORTANT))
       PrintFormat("[Runtime] Deinit requested: reason=%d role=%s coordinator_shutdown=%s chart=%I64d symbol=%s period=%s",
                   reason, RuntimeRoleToText(G_RuntimeRole), coordinatorShutdown ? "true" : "false",
@@ -12098,6 +12320,8 @@ void OnTimer()
    }
 
    MBP_Sched_EndFrame(true);
+   if(G_PositionTool.IsVisible() || G_PositionTool.HasVirtualRecords())
+      G_PositionTool.OnTick();
    G_InTimerCycle = false;
    RecordEventDuration(0,started);
 }
@@ -12110,6 +12334,7 @@ void OnTick()
    ulong started=GetTickCount64();
    G_LastRealTickMs = started;
    MBP_Sched_BeginFrame(IsParallelWorkerMode());
+   G_PositionTool.OnTick();
    if(IsSlaveModeSelected())
       Slave_OnTick();
    else
@@ -12146,6 +12371,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
    if(id == CHARTEVENT_OBJECT_CLICK || id == CHARTEVENT_OBJECT_DRAG ||
       (id == CHARTEVENT_MOUSE_MOVE && (IsDragging || G_DashboardDragArmed)))
       MBP_Gov_RaiseUiLease(350);
+
+   if(G_PositionTool.OnChartEvent(id, lparam, dparam, sparam))
+   {
+      SyncPosToolDashboardButton();
+      return;
+   }
 
    if(!IsParallelCoordinatorMode() &&
       (id==CHARTEVENT_OBJECT_DELETE || id==CHARTEVENT_OBJECT_CHANGE || id==CHARTEVENT_OBJECT_DRAG))
